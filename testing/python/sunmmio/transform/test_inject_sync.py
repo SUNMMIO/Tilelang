@@ -1,3 +1,4 @@
+import pytest
 import tilelang
 from tilelang import tvm
 from tilelang.utils.target import determine_target
@@ -130,6 +131,27 @@ def _apply(mod):
 
 def _call_lines(mod, name):
     return [line.strip() for line in mod.script().splitlines() if name in line]
+
+
+def _calls_in_loop(mod, loop_var, op_name):
+    loops = []
+
+    def collect(node):
+        if isinstance(node, tvm.tir.For) and node.loop_var.name == loop_var:
+            loops.append(node)
+        if isinstance(node, tvm.tir.While) and loop_var == "while":
+            loops.append(node)
+
+    tvm.tir.stmt_functor.post_order_visit(mod["main"].body, collect)
+    assert len(loops) == 1
+    calls = []
+
+    def find(node):
+        if isinstance(node, tvm.tir.Call) and node.op == tvm.ir.Op.get(op_name):
+            calls.append(node)
+
+    tvm.tir.stmt_functor.post_order_visit(loops[0].body, find)
+    return calls
 
 
 def test_non_collective_ops_remain_tokenless():
@@ -425,6 +447,160 @@ def test_loop_drains_pending_units_at_iteration_boundary():
     assert script.index("T.dma_copy") < script.index("T.sunmmio_sync(1)")
     assert "sync_token_id" not in script
     assert "wait_token" not in script
+
+
+def test_independent_if_carries_pending_dma_to_later_consumer():
+    def body(src, dst):
+        return [
+            _dma(src, dst),
+            tvm.tir.IfThenElse(
+                tvm.tir.IntImm("bool", 1),
+                tvm.tir.Evaluate(tvm.tir.IntImm("int32", 0)),
+                None,
+            ),
+            _dma(dst, src, unit="odma1"),
+        ]
+
+    result = _apply(_make_module(body))
+    lines = result.script().splitlines()
+    first_dma, second_dma = [i for i, line in enumerate(lines) if "T.dma_copy" in line]
+    branch = next(i for i, line in enumerate(lines) if line.strip().startswith("if "))
+    sync = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(1)" in line)
+    assert first_dma < branch < sync < second_dma
+
+
+def test_branch_pending_dma_is_merged_at_join():
+    def body(src, dst):
+        return [
+            tvm.tir.IfThenElse(
+                tvm.tir.IntImm("bool", 1),
+                _dma(src, dst),
+                tvm.tir.Evaluate(tvm.tir.IntImm("int32", 0)),
+            ),
+            _dma(dst, src, unit="odma1"),
+        ]
+
+    result = _apply(_make_module(body))
+    lines = result.script().splitlines()
+    branch = next(i for i, line in enumerate(lines) if line.strip().startswith("if "))
+    sync = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(1)" in line)
+    second_dma = max(i for i, line in enumerate(lines) if "T.dma_copy" in line)
+    assert branch < sync < second_dma
+
+
+def test_independent_for_carries_pending_dma_to_later_consumer():
+    def body(src, dst):
+        i = tvm.tir.Var("i", "int32")
+        return [
+            _dma(src, dst),
+            tvm.tir.For(
+                i,
+                0,
+                4,
+                tvm.tir.ForKind.SERIAL,
+                tvm.tir.Evaluate(i),
+            ),
+            _dma(dst, src, unit="odma1"),
+        ]
+
+    result = _apply(_make_module(body))
+    lines = result.script().splitlines()
+    first_dma, second_dma = [i for i, line in enumerate(lines) if "T.dma_copy" in line]
+    loop = next(i for i, line in enumerate(lines) if line.strip().startswith("for i in"))
+    sync = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(1)" in line)
+    assert first_dma < loop < sync < second_dma
+
+
+def test_disjoint_for_iterations_share_one_exit_wait():
+    def body(src, dst):
+        i = tvm.tir.Var("i", "int32")
+        j = tvm.tir.Var("j", "int32")
+        store = tvm.tir.BufferStore(
+            dst,
+            tvm.tir.BufferLoad(src, [i * 8 + j, 0]),
+            [i * 8 + j, 0],
+        )
+        return [
+            tvm.tir.For(
+                i,
+                0,
+                4,
+                tvm.tir.ForKind.SERIAL,
+                tvm.tir.For(
+                    j,
+                    0,
+                    8,
+                    tvm.tir.ForKind.PARALLEL,
+                    store,
+                ),
+            ),
+            _dma(dst, src, unit="odma1"),
+        ]
+
+    result = _apply(_make_module(body))
+    assert not _calls_in_loop(result, "i", "tl.sunmmio_sync")
+    assert _call_lines(result, "T.sunmmio_sync") == ["T.sunmmio_sync(96)"]
+
+
+def test_overlapping_for_iterations_keep_backedge_wait():
+    def body(src, dst):
+        i = tvm.tir.Var("i", "int32")
+        return tvm.tir.For(i, 0, 4, tvm.tir.ForKind.SERIAL, _dma(src, dst))
+
+    result = _apply(_make_module(body))
+    syncs = _calls_in_loop(result, "i", "tl.sunmmio_sync")
+    assert len(syncs) == 1
+    assert syncs[0].args[0].value == 1
+
+
+def test_disjoint_dma_for_keeps_required_backedge_wait():
+    def body(src, dst):
+        i = tvm.tir.Var("i", "int32")
+        return tvm.tir.For(
+            i,
+            0,
+            4,
+            tvm.tir.ForKind.SERIAL,
+            _dma_regions(
+                _region_at(src, 1, i * 8, 0, 8, 32),
+                _region_at(dst, 2, i * 8, 0, 8, 32),
+            ),
+        )
+
+    result = _apply(_make_module(body))
+    syncs = _calls_in_loop(result, "i", "tl.sunmmio_sync")
+    assert len(syncs) == 1
+    assert syncs[0].args[0].value == 1
+
+
+@pytest.mark.parametrize("condition", [tvm.tir.IntImm("bool", 0), tvm.tir.Var("cond", "bool")])
+def test_independent_while_carries_pending_dma_to_later_consumer(condition):
+    def body(src, dst):
+        return [
+            _dma(src, dst),
+            tvm.tir.While(
+                condition,
+                tvm.tir.Evaluate(tvm.tir.IntImm("int32", 0)),
+            ),
+            _dma(dst, src, unit="odma1"),
+        ]
+
+    result = _apply(_make_module(body))
+    lines = result.script().splitlines()
+    first_dma, second_dma = [i for i, line in enumerate(lines) if "T.dma_copy" in line]
+    loop = next(i for i, line in enumerate(lines) if line.strip().startswith("while "))
+    sync = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(1)" in line)
+    assert first_dma < loop < sync < second_dma
+
+
+def test_while_async_body_keeps_backedge_wait():
+    def body(src, dst):
+        return tvm.tir.While(tvm.tir.Var("cond", "bool"), _dma(src, dst))
+
+    result = _apply(_make_module(body))
+    syncs = _calls_in_loop(result, "while", "tl.sunmmio_sync")
+    assert len(syncs) == 1
+    assert syncs[0].args[0].value == 1
 
 
 def test_loop_preserves_explicit_step():

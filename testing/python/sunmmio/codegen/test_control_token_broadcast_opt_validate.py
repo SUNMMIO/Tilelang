@@ -355,6 +355,52 @@ def test_explicit_unit_sync_without_pending_work_is_elided():
     assert "suvm.sync" not in src
 
 
+@pytest.mark.parametrize("control_kind", ["if", "for", "while"])
+def test_independent_control_flow_defers_dma_wait_to_consumer(control_kind, tmp_path):
+    elem_ty = tvm.ir.PrimType("bfloat16")
+    source_data = tvm.tir.Var("source", tvm.ir.PointerType(elem_ty, "global"))
+    stage_data = tvm.tir.Var("stage", tvm.ir.PointerType(elem_ty, "shared.rsram"))
+    output_data = tvm.tir.Var("output", tvm.ir.PointerType(elem_ty, "global"))
+    source = tvm.tir.decl_buffer((32, 32), "bfloat16", name="Source", data=source_data, scope="global")
+    stage = tvm.tir.decl_buffer((32, 32), "bfloat16", name="Stage", data=stage_data, scope="shared.rsram")
+    output = tvm.tir.decl_buffer((32, 32), "bfloat16", name="Output", data=output_data, scope="global")
+    noop = tvm.tir.Evaluate(tvm.tir.IntImm("int32", 0))
+    if control_kind == "if":
+        control = tvm.tir.IfThenElse(tvm.tir.IntImm("bool", 1), noop, None)
+        control_op = "scf.if"
+    elif control_kind == "for":
+        i = tvm.tir.Var("i", "int32")
+        control = tvm.tir.For(i, 0, 4, tvm.tir.ForKind.SERIAL, tvm.tir.Evaluate(i))
+        control_op = "scf.for"
+    else:
+        control = tvm.tir.While(tvm.tir.IntImm("bool", 0), noop)
+        control_op = "scf.while"
+
+    stmt = _with_decl_buffers(
+        tvm.tir.SeqStmt(
+            [
+                tvm.tir.Evaluate(_dma(source, stage)),
+                control,
+                tvm.tir.Evaluate(_dma(stage, output)),
+            ]
+        ),
+        [source, stage, output],
+    )
+    src = _validate_stmt_codegen(
+        stmt,
+        tmp_path,
+        params=[source_data, stage_data, output_data],
+        mlir_filename=f"independent_{control_kind}_sync_placement.mlir",
+        expected_fragments=(control_op, "suvm.copy_async", "suvm.sync"),
+        opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
+    )
+    lines = src.splitlines()
+    copies = [i for i, line in enumerate(lines) if "suvm.copy_async" in line]
+    control_index = next(i for i, line in enumerate(lines) if control_op in line)
+    sync_index = next(i for i, line in enumerate(lines) if "suvm.sync" in line)
+    assert copies[0] < control_index < sync_index < copies[1]
+
+
 def test_one_branch_sync_preserves_pending_state_on_other_branch():
     src_data, dst_data, src_buf, dst_buf = _shared_buffers()
     cond = tvm.tir.Var("cond", "bool")
