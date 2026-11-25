@@ -401,6 +401,70 @@ def test_independent_control_flow_defers_dma_wait_to_consumer(control_kind, tmp_
     assert copies[0] < control_index < sync_index < copies[1]
 
 
+def test_dma_source_offset_inserts_wait_for_physical_overlap(tmp_path):
+    elem_ty = tvm.ir.PrimType("bfloat16")
+    source_data = tvm.tir.Var("source", tvm.ir.PointerType(elem_ty, "global"))
+    backing_data = tvm.tir.Var("backing", tvm.ir.PointerType(elem_ty, "shared.rsram"))
+    sink_data = tvm.tir.Var("sink", tvm.ir.PointerType(elem_ty, "shared.asram"))
+    source = tvm.tir.decl_buffer((1, 32, 32), "bfloat16", name="Source", data=source_data, scope="global")
+    backing = tvm.tir.decl_buffer((2, 32, 32), "bfloat16", name="Backing", data=backing_data, scope="shared.rsram")
+    sink = tvm.tir.decl_buffer((1, 32, 32), "bfloat16", name="Sink", data=sink_data, scope="shared.asram")
+
+    def region(buffer, access, stage):
+        return tvm.tir.call_intrin(
+            "handle",
+            tvm.ir.Op.get("tl.tileop.region"),
+            tvm.tir.BufferLoad(buffer, [stage, 0, 0]),
+            tvm.tir.IntImm("int32", access),
+            tvm.tir.IntImm("int32", 1),
+            tvm.tir.IntImm("int32", 32),
+            tvm.tir.IntImm("int32", 32),
+        )
+
+    first = tvm.tir.Call(
+        "handle",
+        tvm.ir.Op.get("tl.dma_copy"),
+        [region(backing, 1, 0), region(sink, 2, 0), tvm.tir.IntImm("int32", 1024)],
+    )
+    second = tvm.tir.Call(
+        "handle",
+        tvm.ir.Op.get("tl.dma_copy"),
+        [region(source, 1, 0), region(backing, 2, 1), tvm.tir.IntImm("int32", 0)],
+    )
+    body = tvm.tir.SeqStmt([tvm.tir.Evaluate(first), tvm.tir.Evaluate(second)])
+    body = tvm.tir.DeclBuffer(
+        source,
+        tvm.tir.Allocate(
+            backing_data,
+            backing.dtype,
+            backing.shape,
+            tvm.tir.const(True),
+            tvm.tir.DeclBuffer(
+                backing,
+                tvm.tir.Allocate(
+                    sink_data,
+                    sink.dtype,
+                    sink.shape,
+                    tvm.tir.const(True),
+                    tvm.tir.DeclBuffer(sink, body),
+                ),
+            ),
+        ),
+    )
+    src = _validate_stmt_codegen(
+        body,
+        tmp_path,
+        params=[source_data],
+        mlir_filename="dma_source_offset_overlap_sync.mlir",
+        expected_fragments=("suvm.copy_async", "suvm.sync"),
+        opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
+    )
+    lines = src.splitlines()
+    copies = [i for i, line in enumerate(lines) if "suvm.copy_async" in line]
+    sync = next(i for i, line in enumerate(lines) if "suvm.sync" in line and "odma1" in line)
+    assert copies[0] < sync < copies[1]
+
+
 def test_one_branch_sync_preserves_pending_state_on_other_branch():
     src_data, dst_data, src_buf, dst_buf = _shared_buffers()
     cond = tvm.tir.Var("cond", "bool")

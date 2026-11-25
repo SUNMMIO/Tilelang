@@ -72,11 +72,16 @@ def _broadcast_regions(src_region, dst_region, *, direction=0, mask=15, src_core
     return tvm.tir.Evaluate(tvm.tir.Call("handle", tvm.ir.Op.get("tl.broadcast_"), args))
 
 
-def _dma(src, dst, *, unit="odma0"):
-    return _dma_regions(_region(src, 1), _region(dst, 2), unit=unit)
+def _dma(src, dst, *, unit="odma0", src_offset_byte=0):
+    return _dma_regions(
+        _region(src, 1),
+        _region(dst, 2),
+        unit=unit,
+        src_offset_byte=src_offset_byte,
+    )
 
 
-def _dma_regions(src_region, dst_region, *, unit="odma0"):
+def _dma_regions(src_region, dst_region, *, unit="odma0", src_offset_byte=0):
     unit_marker = tvm.tir.Call(
         "handle",
         tvm.ir.Op.get("tl.odma_unit"),
@@ -89,7 +94,7 @@ def _dma_regions(src_region, dst_region, *, unit="odma0"):
             [
                 src_region,
                 dst_region,
-                tvm.tir.IntImm("int32", 0),
+                tvm.tir.IntImm("int32", src_offset_byte),
                 unit_marker,
             ],
         )
@@ -123,6 +128,118 @@ def _make_module(statements, *, with_thread_extent=True, is_global=True):
         func = func.with_attr("tir.is_global_func", True)
     mod = tvm.IRModule({"main": func})
     return tvm.tir.transform.BindTarget(_target())(mod)
+
+
+def _make_physical_view_module(second_offset, *, first_src_offset_byte=0):
+    source_data = _pointer_var("source", scope="global")
+    backing_data = _pointer_var("backing")
+    sink_data = _pointer_var("sink", scope="shared.asram")
+    source = tvm.tir.decl_buffer(
+        (32, 32),
+        "bfloat16",
+        name="source",
+        data=source_data,
+        scope="global",
+    )
+    first = tvm.tir.decl_buffer(
+        (32, 32),
+        "bfloat16",
+        name="first",
+        data=backing_data,
+        elem_offset=0,
+        scope="shared.rsram",
+    )
+    second = tvm.tir.decl_buffer(
+        (32, 32),
+        "bfloat16",
+        name="second",
+        data=backing_data,
+        elem_offset=second_offset,
+        scope="shared.rsram",
+    )
+    sink = tvm.tir.decl_buffer(
+        (32, 32),
+        "bfloat16",
+        name="sink",
+        data=sink_data,
+        scope="shared.asram",
+    )
+    if first_src_offset_byte:
+        operations = [
+            _dma(first, sink, unit="odma1", src_offset_byte=first_src_offset_byte),
+            _dma(source, second, unit="odma0"),
+        ]
+    else:
+        operations = [
+            _dma(source, first, unit="odma0"),
+            _dma(second, sink, unit="odma1"),
+        ]
+    body = tvm.tir.SeqStmt(operations)
+    for buffer in reversed([source, first, second, sink]):
+        body = tvm.tir.DeclBuffer(buffer, body)
+    function = (
+        tvm.tir.PrimFunc([source_data, backing_data, sink_data], body)
+        .with_attr("global_symbol", "main")
+        .with_attr("tir.is_global_func", True)
+    )
+    return tvm.tir.transform.BindTarget(_target())(tvm.IRModule({"main": function}))
+
+
+def _make_same_buffer_offset_module(src_offset_byte, *, stage_stride=None):
+    source_data = _pointer_var("source", scope="global")
+    backing_data = _pointer_var("backing")
+    sink_data = _pointer_var("sink", scope="shared.asram")
+    source = tvm.tir.decl_buffer((1, 32, 32), "bfloat16", name="source", data=source_data, scope="global")
+    backing_kwargs = {
+        "name": "backing",
+        "data": backing_data,
+        "scope": "shared.rsram",
+    }
+    if stage_stride is not None:
+        backing_kwargs["strides"] = [stage_stride, 32, 1]
+    backing = tvm.tir.decl_buffer((2, 32, 32), "bfloat16", **backing_kwargs)
+    sink = tvm.tir.decl_buffer(
+        (1, 32, 32),
+        "bfloat16",
+        name="sink",
+        data=sink_data,
+        scope="shared.asram",
+    )
+
+    def region(buffer, access, stage):
+        return tvm.tir.call_intrin(
+            "handle",
+            tvm.ir.Op.get("tl.tileop.region"),
+            tvm.tir.BufferLoad(buffer, [stage, 0, 0]),
+            tvm.tir.IntImm("int32", access),
+            tvm.tir.IntImm("int32", 1),
+            tvm.tir.IntImm("int32", 32),
+            tvm.tir.IntImm("int32", 32),
+        )
+
+    body = tvm.tir.SeqStmt(
+        [
+            _dma_regions(
+                region(backing, 1, 0),
+                region(sink, 2, 0),
+                unit="odma1",
+                src_offset_byte=src_offset_byte,
+            ),
+            _dma_regions(
+                region(source, 1, 0),
+                region(backing, 2, 1),
+                unit="odma0",
+            ),
+        ]
+    )
+    for buffer in reversed([source, backing, sink]):
+        body = tvm.tir.DeclBuffer(buffer, body)
+    function = (
+        tvm.tir.PrimFunc([source_data, backing_data, sink_data], body)
+        .with_attr("global_symbol", "main")
+        .with_attr("tir.is_global_func", True)
+    )
+    return tvm.tir.transform.BindTarget(_target())(tvm.IRModule({"main": function}))
 
 
 def _apply(mod):
@@ -271,6 +388,52 @@ def test_equivalent_alias_views_preserve_disjoint_region_overlap():
         ]
 
     assert "T.sunmmio_sync" not in _apply(_make_module(body)).script()
+
+
+@pytest.mark.parametrize(
+    "second_offset,expected_syncs",
+    [
+        (1024, []),
+        (512, ["T.sunmmio_sync(1)"]),
+    ],
+)
+def test_physical_view_elem_offset_controls_overlap(second_offset, expected_syncs):
+    result = _apply(_make_physical_view_module(second_offset))
+    assert _call_lines(result, "T.sunmmio_sync") == expected_syncs
+
+
+@pytest.mark.parametrize(
+    "second_offset,expected_syncs",
+    [
+        (1024, ["T.sunmmio_sync(2)"]),
+        (1536, []),
+    ],
+)
+def test_dma_source_byte_offset_controls_physical_overlap(second_offset, expected_syncs):
+    result = _apply(
+        _make_physical_view_module(
+            second_offset,
+            first_src_offset_byte=1024,
+        )
+    )
+    assert _call_lines(result, "T.sunmmio_sync") == expected_syncs
+
+
+@pytest.mark.parametrize(
+    "src_offset_byte,expected_syncs",
+    [
+        (0, []),
+        (1024, ["T.sunmmio_sync(2)"]),
+    ],
+)
+def test_dma_source_byte_offset_shifts_regions_of_same_buffer(src_offset_byte, expected_syncs):
+    result = _apply(_make_same_buffer_offset_module(src_offset_byte))
+    assert _call_lines(result, "T.sunmmio_sync") == expected_syncs
+
+
+def test_noninjective_stride_keeps_wait_for_logically_disjoint_regions():
+    result = _apply(_make_same_buffer_offset_module(0, stage_stride=0))
+    assert _call_lines(result, "T.sunmmio_sync") == ["T.sunmmio_sync(2)"]
 
 
 def test_hidden_async_region_index_inserts_producer_sync():

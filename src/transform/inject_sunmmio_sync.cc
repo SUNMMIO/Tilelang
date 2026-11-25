@@ -47,6 +47,7 @@
 #include "../op/utils.h"
 #include "../target/sunmmio_utils.h"
 #include "common/mx_view.h"
+#include "common/sunmmio_physical_region.h"
 
 namespace tvm {
 namespace tl {
@@ -514,6 +515,7 @@ struct UnitAccess {
   bool write{false};
   AccessProducerKind producer_kind{AccessProducerKind::kAsync};
   SunmmioSyncUnits units{kSunmmioSyncNone};
+  PrimExpr extra_byte_offset;
 };
 
 bool SameUnitAccess(const UnitAccess &lhs, const UnitAccess &rhs) {
@@ -522,7 +524,11 @@ bool SameUnitAccess(const UnitAccess &lhs, const UnitAccess &rhs) {
                       StructuralEqual()(lhs.buffer, rhs.buffer));
   return same_buffer && StructuralEqual()(lhs.region, rhs.region) &&
          lhs.write == rhs.write && lhs.producer_kind == rhs.producer_kind &&
-         lhs.units == rhs.units;
+         lhs.units == rhs.units &&
+         ((!lhs.extra_byte_offset.defined() &&
+           !rhs.extra_byte_offset.defined()) ||
+          (lhs.extra_byte_offset.defined() && rhs.extra_byte_offset.defined() &&
+           StructuralEqual()(lhs.extra_byte_offset, rhs.extra_byte_offset)));
 }
 
 void AppendUniqueAccess(std::vector<UnitAccess> *accesses,
@@ -536,7 +542,12 @@ void AppendUniqueAccess(std::vector<UnitAccess> *accesses,
 }
 
 bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
-                             const MXViewMap &views) {
+                             const MXViewMap &views,
+                             arith::Analyzer *analyzer) {
+  bool no_extra_offsets = (!lhs.extra_byte_offset.defined() ||
+                           analyzer->CanProveEqual(lhs.extra_byte_offset, 0)) &&
+                          (!rhs.extra_byte_offset.defined() ||
+                           analyzer->CanProveEqual(rhs.extra_byte_offset, 0));
   auto left = views.find(lhs.buffer->data.get());
   auto right = views.find(rhs.buffer->data.get());
   if (left != views.end() || right != views.end()) {
@@ -545,20 +556,29 @@ bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
       return false;
     if (left == views.end() || right == views.end())
       return true;
-    if (left->second.field != right->second.field)
+    if (left->second.field != right->second.field && no_extra_offsets)
       return false;
+    if (!no_extra_offsets)
+      return true;
     return RegionIntersect(lhs.region, rhs.region);
   }
   if (!lhs.buffer->data.same_as(rhs.buffer->data)) {
     return false;
   }
-  if (lhs.buffer.same_as(rhs.buffer) ||
-      StructuralEqual()(lhs.buffer, rhs.buffer)) {
-    return RegionIntersect(lhs.region, rhs.region);
+
+  BufferRegion left_region(lhs.buffer, lhs.region);
+  BufferRegion right_region(rhs.buffer, rhs.region);
+  std::optional<SunmmioPhysicalRegion> left_physical =
+      NormalizeSunmmioPhysicalRegion(left_region, lhs.extra_byte_offset,
+                                     analyzer);
+  std::optional<SunmmioPhysicalRegion> right_physical =
+      NormalizeSunmmioPhysicalRegion(right_region, rhs.extra_byte_offset,
+                                     analyzer);
+  if (left_physical && right_physical &&
+      CanProveSunmmioPhysicalRegionsDisjoint(*left_physical, *right_physical,
+                                             analyzer)) {
+    return false;
   }
-  // Different views of the same storage may use unrelated shapes, strides, or
-  // element offsets. Treat them as aliases until their physical address ranges
-  // can be proven disjoint.
   return true;
 }
 
@@ -652,7 +672,7 @@ private:
     SunmmioSyncUnits required = kSunmmioSyncNone;
     for (const UnitAccess &consumer : consumers) {
       for (const UnitAccess &producer : producers) {
-        if (AccessRegionsMayOverlap(producer, consumer, views_) &&
+        if (AccessRegionsMayOverlap(producer, consumer, views_, analyzer_) &&
             NeedsUnitSync(producer, consumer)) {
           required |= producer.units;
         }
@@ -808,8 +828,10 @@ private:
 
   static UnitAccess MakeRegionAccess(const BufferRegion &region, bool write,
                                      AccessProducerKind kind,
-                                     SunmmioSyncUnits units) {
-    return {region->buffer, region->region, write, kind, units};
+                                     SunmmioSyncUnits units,
+                                     PrimExpr extra_byte_offset = PrimExpr()) {
+    return {region->buffer, region->region, write,
+            kind,           units,          std::move(extra_byte_offset)};
   }
 
   static SunmmioSyncUnits OdmaUnits(const CallNode *call) {
@@ -834,9 +856,14 @@ private:
       ICHECK_GE(call->args.size(), 2U);
       CollectRegionArgumentLoads(call, {0, 1}, argument_loads);
       SunmmioSyncUnits units = OdmaUnits(call);
+      PrimExpr source_offset;
+      if (call->op.same_as(dma_copy())) {
+        ICHECK_GE(call->args.size(), 3U);
+        source_offset = call->args[2];
+      }
       accesses->push_back(
           MakeRegionAccess(NormalizeToBufferRegion(call->args[0]), false,
-                           AccessProducerKind::kAsync, units));
+                           AccessProducerKind::kAsync, units, source_offset));
       accesses->push_back(
           MakeRegionAccess(NormalizeToBufferRegion(call->args[1]), true,
                            AccessProducerKind::kAsync, units));
@@ -883,7 +910,8 @@ private:
           direction->value == 0 ? kSunmmioSyncHlink : kSunmmioSyncVlink;
       accesses->push_back(MakeRegionAccess(
           NormalizeToBufferRegion(call->args[kBroadcastArgSrc]), false,
-          AccessProducerKind::kAsync, units));
+          AccessProducerKind::kAsync, units,
+          call->args[kBroadcastArgSrcOffsetByte]));
       accesses->push_back(MakeRegionAccess(
           NormalizeToBufferRegion(call->args[kBroadcastArgDst]), true,
           AccessProducerKind::kAsync, units));
@@ -960,7 +988,7 @@ private:
     SunmmioSyncUnits required = kSunmmioSyncNone;
     for (const UnitAccess &consumer : accesses) {
       for (const UnitAccess &producer : pending_) {
-        if (!AccessRegionsMayOverlap(producer, consumer, views_) ||
+        if (!AccessRegionsMayOverlap(producer, consumer, views_, analyzer_) ||
             !NeedsUnitSync(producer, consumer)) {
           continue;
         }
