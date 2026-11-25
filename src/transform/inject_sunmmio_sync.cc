@@ -915,10 +915,6 @@ private:
       accesses->push_back(MakeRegionAccess(
           NormalizeToBufferRegion(call->args[kBroadcastArgDst]), true,
           AccessProducerKind::kAsync, units));
-      // SUVM codegen keeps multicast and its link sync in the same source-core
-      // branch. Unguarded multicasts remain pending until the post-collective
-      // barrier, which completes the link before all participant cores leave.
-      *completed_inline = BroadcastCallHasSrcCore(call);
       return true;
     }
     return false;
@@ -1105,6 +1101,16 @@ private:
     if (call &&
         GetAsyncAccesses(call, &accesses, &argument_loads, &completed_inline)) {
       SunmmioSyncUnits required = SynchronizeBeforeLoads(argument_loads);
+      if (call->op.same_as(broadcast_())) {
+        const auto *direction =
+            call->args[kBroadcastArgDirection].as<IntImmNode>();
+        ICHECK(direction);
+        SunmmioSyncUnits link =
+            direction->value == 0 ? kSunmmioSyncHlink : kSunmmioSyncVlink;
+        SunmmioSyncUnits occupied_link = PendingUnits() & link;
+        required |= occupied_link;
+        CompleteUnits(occupied_link);
+      }
       if (call->op.same_as(device_lib())) {
         if (active_summary_) {
           active_summary_->forced_units |= kTileMemoryUnits;
@@ -1504,13 +1510,17 @@ private:
       return StmtMutator::VisitStmt_(op);
     }
     BarrierMaskInfo participant_mask = GetBroadcastBarrierMask(call);
-    Array<Stmt> stmts;
-    stmts.push_back(Evaluate(Call(DataType::Handle(), barrier_arrive_and_wait(),
-                                  MakeBarrierArgs(participant_mask))));
-    stmts.push_back(StmtMutator::VisitStmt_(op));
-    stmts.push_back(Evaluate(Call(DataType::Handle(), barrier_arrive_and_wait(),
-                                  MakeBarrierArgs(participant_mask))));
-    return SeqStmt::Flatten(stmts);
+    Call rewritten = ffi::GetRef<Call>(call);
+    auto *node = rewritten.CopyOnWrite();
+    node->annotations.Set(kCommBarrierMaskAttr, participant_mask.expr);
+    if (!participant_mask.candidates.empty()) {
+      Array<Integer> candidates;
+      for (int64_t mask : participant_mask.candidates) {
+        candidates.push_back(Integer(mask));
+      }
+      node->annotations.Set(kCommBarrierCandidateMasksAttr, candidates);
+    }
+    return Evaluate(std::move(rewritten), op->span);
   }
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
@@ -1581,6 +1591,25 @@ private:
               << "dynamic barrier mask depends on a local control-flow "
                  "variable and cannot be initialized in the enclosing entry "
                  "block required by suvm.barrier.init";
+          AddUniqueBarrierMaskInfo(&masks, info);
+        }
+        if (call->op.same_as(broadcast_())) {
+          auto mask = call->annotations.Get(kCommBarrierMaskAttr);
+          ICHECK(mask) << "tl.broadcast_ is missing its planned barrier mask";
+          BarrierMaskInfo info;
+          info.expr = Downcast<PrimExpr>(mask.value());
+          if (auto candidates =
+                  call->annotations.Get(kCommBarrierCandidateMasksAttr)) {
+            for (const Integer &candidate :
+                 Downcast<Array<Integer>>(candidates.value())) {
+              AddUniqueInt64(&info.candidates, candidate.IntValue());
+            }
+          }
+          ICHECK(!info.candidates.empty() ||
+                 !ExprUsesAnyVar(info.expr, scoped_vars_))
+              << "dynamic multicast barrier mask depends on a local "
+                 "control-flow variable and cannot be initialized in the "
+                 "enclosing entry block required by suvm.barrier.init";
           AddUniqueBarrierMaskInfo(&masks, info);
         }
       }

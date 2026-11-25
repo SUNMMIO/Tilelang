@@ -37,6 +37,9 @@ constexpr const char *kTransB = "trans_b";
 constexpr const char *kParticipantMask = "participant_mask";
 constexpr const char *kCandidateMasks = "candidate_masks";
 constexpr const char *kBarrierMaskKey = "barrier_mask_key";
+constexpr const char *kHasLaneMask = "has_lane_mask";
+constexpr const char *kHasDynamicParticipantMask =
+    "has_dynamic_participant_mask";
 constexpr const char *kSyncUnits = "sync_units";
 } // namespace SunMMIOCallAttrKey
 

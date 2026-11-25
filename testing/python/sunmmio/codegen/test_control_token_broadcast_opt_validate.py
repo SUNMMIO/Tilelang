@@ -188,16 +188,24 @@ def test_broadcast_static_mask_codegen_validates_with_npuir_pipeline(tmp_path):
         tmp_path,
         params=params,
         mlir_filename="broadcast_static_mask_suvm.mlir",
-        expected_fragments=("suvm.get_partitioned_tile_view", "suvm.mcast_async", "suvm.sync"),
+        expected_fragments=(
+            "suvm.get_partitioned_tile_view",
+            "suvm.mcast.config",
+            "suvm.mcast.submit",
+            "suvm.sync",
+        ),
         opt_args=MCAST_VERIFY_ARGS,
     )
-    assert src.count("suvm.mcast_async") == 1
-    barrier_indices = [i for i, line in enumerate(src.splitlines()) if "suvm.barrier.arrive_and_wait" in line]
-    mcast_index = next(i for i, line in enumerate(src.splitlines()) if "suvm.mcast_async" in line)
-    sync_index = next(i for i, line in enumerate(src.splitlines()) if "suvm.sync" in line)
+    lines = src.splitlines()
+    assert src.count("suvm.mcast.config") == 1
+    assert src.count("suvm.mcast.submit") == 1
+    barrier_indices = [i for i, line in enumerate(lines) if "suvm.barrier.arrive_and_wait" in line]
+    config_index = next(i for i, line in enumerate(lines) if "suvm.mcast.config" in line)
+    submit_index = next(i for i, line in enumerate(lines) if "suvm.mcast.submit" in line)
+    sync_index = next(i for i, line in enumerate(lines) if "suvm.sync" in line)
     assert len(barrier_indices) == 8
-    assert max(barrier_indices[:4]) < mcast_index < sync_index < min(barrier_indices[4:])
-    assert any("suvm.sync" in line and "hlink" in line for line in src.splitlines())
+    assert config_index < max(barrier_indices[:4]) < submit_index < sync_index < min(barrier_indices[4:])
+    assert any("suvm.sync" in line and "hlink" in line for line in lines)
 
 
 def test_independent_row_col_broadcasts_complete_separately(tmp_path):
@@ -235,15 +243,19 @@ def test_independent_row_col_broadcasts_complete_separately(tmp_path):
         tmp_path,
         params=[src0_data, dst0_data, src1_data, dst1_data],
         mlir_filename="independent_row_col_broadcast_suvm.mlir",
-        expected_fragments=("suvm.mcast_async", "suvm.sync"),
+        expected_fragments=("suvm.mcast.config", "suvm.mcast.submit", "suvm.sync"),
         opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
     )
     sync_lines = [line for line in src.splitlines() if "suvm.sync" in line]
-    assert len(sync_lines) == 2
-    assert "hlink" in sync_lines[0]
-    assert "vlink" in sync_lines[1]
-    assert src.count("suvm.mcast_async") == 2
+    assert len(sync_lines) == 1
+    assert "hlink,vlink" in sync_lines[0].replace(" ", "")
+    assert src.count("suvm.mcast.config") == 2
+    assert src.count("suvm.mcast.submit") == 2
     assert src.count("suvm.barrier.arrive_and_wait") == 16
+    lines = src.splitlines()
+    submit_indices = [i for i, line in enumerate(lines) if "suvm.mcast.submit" in line]
+    sync_index = next(i for i, line in enumerate(lines) if "suvm.sync" in line)
+    assert submit_indices[0] < submit_indices[1] < sync_index
 
 
 def test_broadcast_dynamic_mask_codegen_validates_with_npuir_pipeline(tmp_path):
@@ -265,7 +277,14 @@ def test_broadcast_dynamic_mask_codegen_validates_with_npuir_pipeline(tmp_path):
         tmp_path,
         params=[src_data, dst_data],
         mlir_filename="broadcast_dynamic_mask_suvm.mlir",
-        expected_fragments=("scf.for", "arith.shli", "arith.ori", "suvm.mcast_async", "suvm.sync"),
+        expected_fragments=(
+            "scf.for",
+            "arith.shli",
+            "arith.ori",
+            "suvm.mcast.config",
+            "suvm.mcast.submit",
+            "suvm.sync",
+        ),
         opt_args=MCAST_VERIFY_ARGS,
     )
 
@@ -282,9 +301,9 @@ def test_broadcast_a4e_alignment_fails_during_codegen():
     shape = (16, 16)
     src_data, dst_data, src_buf, dst_buf = _shared_buffers(shape=shape)
     body = tvm.tir.Evaluate(_broadcast(src_buf, dst_buf, extents=shape))
-    stmt = _with_decl_buffers(body, [src_buf, dst_buf])
+    stmt = _with_decl_buffers(_with_thread_extent(body), [src_buf, dst_buf])
     with pytest.raises(Exception, match="violates A4E multicast data-path constraints"):
-        _build_sunmmio_source_from_stmt(stmt, params=[src_data, dst_data])
+        _build_sunmmio_source_from_stmt(stmt, params=[src_data, dst_data], inject_sync=True)
 
 
 def test_broadcast_with_src_core_uses_uniform_mcast_control(tmp_path):
@@ -294,16 +313,24 @@ def test_broadcast_with_src_core_uses_uniform_mcast_control(tmp_path):
         tmp_path,
         params=params,
         mlir_filename="broadcast_src_core_uniform_suvm.mlir",
-        expected_fragments=("suvm.get_core_id", "send_mask", "recv_mask", "suvm.mcast_async", "suvm.sync"),
+        expected_fragments=(
+            "suvm.get_core_id",
+            "send_mask",
+            "recv_mask",
+            "suvm.mcast.config",
+            "suvm.mcast.submit",
+            "suvm.sync",
+        ),
         opt_args=MCAST_VERIFY_ARGS,
     )
     lines = src.splitlines()
     barrier_indices = [i for i, line in enumerate(lines) if "suvm.barrier.arrive_and_wait" in line]
-    mcast_index = next(i for i, line in enumerate(lines) if "suvm.mcast_async" in line)
+    config_index = next(i for i, line in enumerate(lines) if "suvm.mcast.config" in line)
+    submit_index = next(i for i, line in enumerate(lines) if "suvm.mcast.submit" in line)
     sync_index = next(i for i, line in enumerate(lines) if "suvm.sync" in line)
     assert len(barrier_indices) == 2
     assert "scf.if" not in src
-    assert barrier_indices[0] < mcast_index < sync_index < barrier_indices[1]
+    assert config_index < barrier_indices[0] < submit_index < sync_index < barrier_indices[1]
 
 
 def test_broadcast_with_current_core_skips_sender_guard(tmp_path):
@@ -318,11 +345,12 @@ def test_broadcast_with_current_core_skips_sender_guard(tmp_path):
         tmp_path,
         params=[src_data, dst_data],
         mlir_filename="broadcast_current_core_suvm.mlir",
-        expected_fragments=("suvm.get_core_id", "suvm.mcast_async", "suvm.sync"),
+        expected_fragments=("suvm.get_core_id", "suvm.mcast.config", "suvm.mcast.submit", "suvm.sync"),
         opt_args=MCAST_VERIFY_ARGS,
     )
     assert src.count("suvm.get_core_id") == 1
-    assert src.count("suvm.mcast_async") == 1
+    assert src.count("suvm.mcast.config") == 1
+    assert src.count("suvm.mcast.submit") == 1
 
 
 def test_explicit_unit_sync_consumes_pending_codegen_state():

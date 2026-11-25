@@ -237,6 +237,35 @@ def sync_mma_kernel(
 
 
 @target("Sunmmio")
+def independent_mcast_mma_kernel(dtype="bfloat16", accum_dtype="float32"):
+    @T.prim_func
+    def main(
+        A: T.Tensor((32, 32), dtype),
+        B: T.Tensor((32, 32), dtype),
+    ):
+        with T.Kernel():
+            h_src = T.alloc_shared((32, 32), dtype, scope="shared.rsram")
+            h_pong = T.alloc_shared((32, 32), dtype)
+            v_src = T.alloc_shared((32, 32), dtype, scope="shared.rsram")
+            v_pong = T.alloc_shared((32, 32), dtype)
+            a_stage = T.alloc_shared((32, 32), dtype, scope="shared.rsram")
+            b_stage = T.alloc_shared((32, 32), dtype, scope="shared.rsram")
+            a_ping = T.alloc_shared((32, 32), dtype)
+            b_ping = T.alloc_shared((32, 32), dtype)
+            accum = T.alloc_shared((32, 32), accum_dtype, scope="shared.rsram")
+
+            T.copy(A, a_stage)
+            T.copy(a_stage, a_ping)
+            T.copy(B, b_stage)
+            T.copy(b_stage, b_ping)
+            T.comm.broadcast(h_src, h_pong, (0, 0), direction="h")
+            T.comm.broadcast(v_src, v_pong, (0, 0), direction="v")
+            T.gemm(a_ping, b_ping, accum)
+
+    return main
+
+
+@target("Sunmmio")
 def sync_if_broadcast_kernel(
     M=128,
     N=128,
@@ -306,22 +335,23 @@ def test_comm_broadcast_kernel_codegen_validates_with_npuir_opt(tmp_path):
         mlir_filename="comm_broadcast_kernel_suvm.mlir",
         expected_tokens=(
             "suvm.copy_async",
-            "suvm.mcast_async",
+            "suvm.mcast.config",
             "suvm.sync",
             "suvm.barrier.arrive_and_wait",
         ),
     )
 
-    mcast_lines = find_async_op_lines(src, "suvm.mcast_async")
-    assert all("<unit = odma1>" in line for line in mcast_lines)
+    mcast_lines = find_async_op_lines(src, "suvm.mcast.config")
+    assert all("<unit = odma1," in line for line in mcast_lines)
     assert all("send_mask =" in line and "recv_mask =" in line and "lane_mask =" in line for line in mcast_lines)
     lines = src.splitlines()
     barrier_indices = [i for i, line in enumerate(lines) if "suvm.barrier.arrive_and_wait" in line]
-    mcast_index = next(i for i, line in enumerate(lines) if "suvm.mcast_async" in line)
+    config_index = next(i for i, line in enumerate(lines) if "suvm.mcast.config" in line)
+    submit_index = next(i for i, line in enumerate(lines) if "suvm.mcast.submit" in line)
     link_sync_index = next(i for i, line in enumerate(lines) if "suvm.sync" in line and "hlink" in line)
-    consumer_index = next(i for i, line in enumerate(lines) if i > mcast_index and "suvm.copy_async" in line)
+    consumer_index = next(i for i, line in enumerate(lines) if i > submit_index and "suvm.copy_async" in line)
     assert len(barrier_indices) >= 2
-    assert barrier_indices[0] < mcast_index < link_sync_index < barrier_indices[1] < consumer_index
+    assert config_index < barrier_indices[0] < submit_index < link_sync_index < barrier_indices[1] < consumer_index
 
 
 def test_comm_put_kernel_codegen_validates_with_npuir_opt(tmp_path):
@@ -329,10 +359,10 @@ def test_comm_put_kernel_codegen_validates_with_npuir_opt(tmp_path):
         comm_put_kernel(),
         tmp_path,
         mlir_filename="comm_put_kernel_suvm.mlir",
-        expected_tokens=("suvm.copy_async", "suvm.mcast_async", "suvm.sync", "suvm.barrier.arrive_and_wait"),
+        expected_tokens=("suvm.copy_async", "suvm.mcast.config", "suvm.sync", "suvm.barrier.arrive_and_wait"),
     )
 
-    mcast_lines = find_async_op_lines(src, "suvm.mcast_async")
+    mcast_lines = find_async_op_lines(src, "suvm.mcast.config")
     assert len(mcast_lines) >= 2
     assert all("send_mask =" in line and "recv_mask =" in line and "lane_mask =" in line for line in mcast_lines)
 
@@ -342,11 +372,11 @@ def test_comm_dynamic_pair_put_codegen_has_no_sender_guard(tmp_path):
         comm_dynamic_pair_put_kernel(),
         tmp_path,
         mlir_filename="comm_dynamic_pair_put_suvm.mlir",
-        expected_tokens=("suvm.mcast_async", "suvm.sync", "suvm.barrier.arrive_and_wait"),
+        expected_tokens=("suvm.mcast.config", "suvm.sync", "suvm.barrier.arrive_and_wait"),
     )
-    assert src.count("suvm.mcast_async") == 1
+    assert src.count("suvm.mcast.config") == 1
     assert src.count("suvm.get_core_id") == 1
-    assert "lane_mask =" not in find_async_op_lines(src, "suvm.mcast_async")[0]
+    assert "lane_mask =" not in find_async_op_lines(src, "suvm.mcast.config")[0]
 
 
 def test_comm_dynamic_column_pair_put_codegen_has_no_sender_guard(tmp_path):
@@ -354,9 +384,9 @@ def test_comm_dynamic_column_pair_put_codegen_has_no_sender_guard(tmp_path):
         comm_dynamic_column_pair_put_kernel(),
         tmp_path,
         mlir_filename="comm_dynamic_column_pair_put_suvm.mlir",
-        expected_tokens=("suvm.mcast_async", "suvm.sync", "suvm.barrier.arrive_and_wait"),
+        expected_tokens=("suvm.mcast.config", "suvm.sync", "suvm.barrier.arrive_and_wait"),
     )
-    mcast_lines = find_async_op_lines(src, "suvm.mcast_async")
+    mcast_lines = find_async_op_lines(src, "suvm.mcast.config")
     assert len(mcast_lines) == 1
     assert "col" in mcast_lines[0]
     assert "lane_mask =" not in mcast_lines[0]
@@ -368,9 +398,9 @@ def test_comm_dynamic_row_ring_put_codegen_uses_cycle_barriers(tmp_path):
         comm_dynamic_row_ring_put_kernel(),
         tmp_path,
         mlir_filename="comm_dynamic_row_ring_put_suvm.mlir",
-        expected_tokens=("suvm.mcast_async", "suvm.sync", "suvm.barrier.arrive_and_wait"),
+        expected_tokens=("suvm.mcast.config", "suvm.sync", "suvm.barrier.arrive_and_wait"),
     )
-    mcast_lines = find_async_op_lines(src, "suvm.mcast_async")
+    mcast_lines = find_async_op_lines(src, "suvm.mcast.config")
     assert len(mcast_lines) == 1
     assert "row" in mcast_lines[0]
     assert "lane_mask =" not in mcast_lines[0]
@@ -398,15 +428,15 @@ def test_comm_all_gather_kernel_codegen_validates_with_npuir_opt(
         comm_all_gather_kernel(direction=direction, axis=axis),
         tmp_path,
         mlir_filename=f"comm_{case_name}_kernel_suvm.mlir",
-        expected_tokens=("suvm.copy_async", "suvm.mcast_async", "suvm.sync"),
+        expected_tokens=("suvm.copy_async", "suvm.mcast.config", "suvm.sync"),
     )
 
-    mcast_lines = find_async_op_lines(src, "suvm.mcast_async")
+    mcast_lines = find_async_op_lines(src, "suvm.mcast.config")
     assert len(mcast_lines) >= min_mcast_count
     for line in mcast_lines:
         direction = line.split("direction =", 1)[1].lstrip()
         expected_unit = "odma1" if direction.startswith("row") else "odma0"
-        assert f"<unit = {expected_unit}>" in line
+        assert f"<unit = {expected_unit}," in line
         assert "send_mask =" in line and "recv_mask =" in line
         assert "lane_mask =" not in line
 
@@ -416,12 +446,12 @@ def test_comm_all_reduce_horizontal_codegen_validates_with_npuir_opt(tmp_path):
         comm_all_reduce_horizontal_kernel(),
         tmp_path,
         mlir_filename="comm_all_reduce_horizontal_kernel_suvm.mlir",
-        expected_tokens=("suvm.copy_async", "suvm.mcast_async"),
+        expected_tokens=("suvm.copy_async", "suvm.mcast.config"),
         opt_args=STRICT_OPT_ARGS,
     )
 
     # The local payload must stay one direct rank-3 multicast leaf.
-    mcast_lines = find_async_op_lines(src, "suvm.mcast_async")
+    mcast_lines = find_async_op_lines(src, "suvm.mcast.config")
     assert len(mcast_lines) == 1
     assert mcast_lines[0].count("!suvm.tile_view<2x32x32xf32>") == 2
 
@@ -446,10 +476,10 @@ def test_comm_all_reduce_payload_boundary_codegen_validates_with_npuir_opt(
         comm_all_reduce_payload_kernel(shape, dtype),
         tmp_path,
         mlir_filename=f"comm_all_reduce_{dtype}_{'x'.join(map(str, shape))}_suvm.mlir",
-        expected_tokens=("suvm.mcast_async",),
+        expected_tokens=("suvm.mcast.config",),
         opt_args=STRICT_OPT_ARGS,
     )
-    assert len(find_async_op_lines(src, "suvm.mcast_async")) == 1
+    assert len(find_async_op_lines(src, "suvm.mcast.config")) == 1
 
 
 @pytest.mark.parametrize(
@@ -477,11 +507,11 @@ def test_comm_all_reduce_rank3_bitwise_uses_hardware_tile(
         ),
         tmp_path,
         mlir_filename=f"comm_all_reduce_rank3_{dtype}_{reduce_type}_clear_{clear}_suvm.mlir",
-        expected_tokens=("suvm.mcast_async", tile_op),
+        expected_tokens=("suvm.mcast.config", tile_op),
         opt_args=STRICT_OPT_ARGS,
     )
 
-    mcast_lines = find_async_op_lines(src, "suvm.mcast_async")
+    mcast_lines = find_async_op_lines(src, "suvm.mcast.config")
     assert len(mcast_lines) == 1
     assert mcast_lines[0].count("!suvm.tile_view<2x32x32x") == 2
     assert tile_op in src
@@ -524,6 +554,25 @@ def test_sync_mma_kernel_codegen_validates_with_npuir_opt(tmp_path):
     assert all(unit not in final_sync for unit in ("odma1", "tc", "vector", "rsram"))
 
 
+def test_independent_hlink_vlink_and_tc_submit_before_link_completion(tmp_path):
+    src = _validate_kernel(
+        independent_mcast_mma_kernel(),
+        tmp_path,
+        mlir_filename="independent_mcast_mma_overlap_suvm.mlir",
+        expected_tokens=("suvm.mcast.submit", "suvm.tc.mma", "suvm.sync"),
+        opt_args=STRICT_OPT_ARGS,
+    )
+    lines = src.splitlines()
+    submit_indices = [i for i, line in enumerate(lines) if "suvm.mcast.submit" in line]
+    mma_index = next(i for i, line in enumerate(lines) if "suvm.tc.mma" in line)
+    link_sync_indices = [i for i, line in enumerate(lines) if "suvm.sync" in line and "hlink" in line and "vlink" in line]
+    if not link_sync_indices:
+        link_sync_indices = [i for i, line in enumerate(lines) if "suvm.sync" in line and ("hlink" in line or "vlink" in line)]
+    assert len(submit_indices) == 2
+    assert {"hlink", "vlink"} <= {unit for i in link_sync_indices for unit in ("hlink", "vlink") if unit in lines[i]}
+    assert submit_indices[0] < submit_indices[1] < mma_index < min(link_sync_indices)
+
+
 def test_sync_if_broadcast_kernel_codegen_validates_with_npuir_opt(tmp_path):
     src = _validate_kernel(
         sync_if_broadcast_kernel(),
@@ -533,13 +582,13 @@ def test_sync_if_broadcast_kernel_codegen_validates_with_npuir_opt(tmp_path):
             "scf.if",
             "suvm.copy_async",
             "suvm.tc.mma",
-            "suvm.mcast_async",
+            "suvm.mcast.config",
             "suvm.sync",
             "suvm.barrier.arrive_and_wait",
         ),
     )
 
-    assert src.count("suvm.mcast_async") >= 1
+    assert src.count("suvm.mcast.config") >= 1
 
 
 def test_sync_loop_broadcast_kernel_codegen_validates_with_npuir_opt(tmp_path):
@@ -547,10 +596,10 @@ def test_sync_loop_broadcast_kernel_codegen_validates_with_npuir_opt(tmp_path):
         sync_loop_broadcast_kernel(),
         tmp_path,
         mlir_filename="sync_loop_broadcast_kernel_suvm.mlir",
-        expected_tokens=("scf.for", "suvm.copy_async", "suvm.mcast_async", "suvm.sync", "suvm.barrier.arrive_and_wait"),
+        expected_tokens=("scf.for", "suvm.copy_async", "suvm.mcast.config", "suvm.sync", "suvm.barrier.arrive_and_wait"),
     )
 
-    assert src.count("suvm.mcast_async") >= 2
+    assert src.count("suvm.mcast.config") >= 2
 
 
 if __name__ == "__main__":

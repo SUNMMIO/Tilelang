@@ -78,6 +78,9 @@ void SunmmioMlirFunction::EmitReturn() {
       block->back().hasTrait<mlir::OpTrait::IsTerminator>()) {
     return;
   }
+  ICHECK(!ctx_.pending_hlink_epoch && !ctx_.pending_vlink_epoch)
+      << "SunMMIO function reached return with an unfinished multicast epoch; "
+         "run InjectSunmmioSync before SUVM codegen";
   SunmmioMlirContext::SyncUnitMask units_mask = ctx_.PendingSyncUnits();
   if (units_mask != SunmmioMlirContext::kNoSyncUnits) {
     mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
@@ -94,6 +97,8 @@ void SunmmioMlirFunction::BeginFor(
     const SunMMIOValue &step,
     const ffi::Map<ffi::String, ffi::Any> &annotations,
     const std::vector<SunMMIOValue> &live_out_values) {
+  ICHECK(!ctx_.pending_hlink_epoch && !ctx_.pending_vlink_epoch)
+      << "multicast epoch cannot cross an scf.for boundary";
   mlir::Value lb_v =
       type_.EnsureIndex(type_.ResolveValue(lb, ctx_.builder.getIndexType()));
   mlir::Value ub_v =
@@ -201,6 +206,8 @@ void SunmmioMlirFunction::EndFor() {
 
 void SunmmioMlirFunction::BeginWhile(
     const std::vector<SunMMIOValue> &live_out_values) {
+  ICHECK(!ctx_.pending_hlink_epoch && !ctx_.pending_vlink_epoch)
+      << "multicast epoch cannot cross an scf.while boundary";
   mlir::SmallVector<mlir::Value, 8> init_args;
   init_args.reserve(live_out_values.size());
   for (const SunMMIOValue &value : live_out_values) {
@@ -328,6 +335,8 @@ void SunmmioMlirFunction::EndWhile() {
 void SunmmioMlirFunction::BeginIf(
     const SunMMIOValue &cond,
     const std::vector<SunMMIOValue> &live_out_values) {
+  ICHECK(!ctx_.pending_hlink_epoch && !ctx_.pending_vlink_epoch)
+      << "multicast epoch cannot cross an scf.if boundary";
   mlir::Value cond_v =
       type_.EnsureI1(type_.ResolveValue(cond, ctx_.builder.getI1Type()));
   mlir::SmallVector<mlir::Type, 8> result_types;

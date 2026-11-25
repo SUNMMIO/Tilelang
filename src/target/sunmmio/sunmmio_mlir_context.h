@@ -38,6 +38,14 @@ struct SunmmioMlirContext {
     std::unordered_map<mlir::Operation *, SyncUnitMask> operations;
   };
 
+  struct PendingMcastEpoch {
+    SyncUnitMask link{kNoSyncUnits};
+    std::string barrier_key;
+    std::optional<int64_t> participant_mask;
+    std::vector<int64_t> candidate_masks;
+    mlir::Value dynamic_mask;
+  };
+
   mlir::MLIRContext mlir_ctx;
   mlir::OpBuilder builder;
   mlir::OwningOpRef<mlir::ModuleOp> module;
@@ -48,6 +56,8 @@ struct SunmmioMlirContext {
   std::unordered_map<std::string, mlir::Value> barrier_by_mask;
   std::unordered_map<int64_t, mlir::Value> static_barrier_by_mask;
   PendingSyncState pending_sync_state;
+  std::optional<PendingMcastEpoch> pending_hlink_epoch;
+  std::optional<PendingMcastEpoch> pending_vlink_epoch;
 
   static SyncUnitMask ToSyncUnitMask(mlir::suvm::SyncUnits units) {
     return static_cast<SyncUnitMask>(units);
@@ -124,6 +134,8 @@ struct SunmmioMlirContext {
     barrier_by_mask.clear();
     static_barrier_by_mask.clear();
     pending_sync_state.operations.clear();
+    pending_hlink_epoch.reset();
+    pending_vlink_epoch.reset();
     for_stack.clear();
     if_stack.clear();
     while_stack.clear();

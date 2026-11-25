@@ -792,26 +792,26 @@ def test_loop_preserves_explicit_step():
     assert int(steps[0]) == 2
 
 
-def test_source_guarded_broadcast_has_pre_and_post_barriers():
+def test_source_guarded_broadcast_plans_epoch_and_exit_sync():
     mod = _apply(_make_module(lambda src, dst: _broadcast(src, dst, src_core=0)))
     lines = mod.script().splitlines()
     assert len(_call_lines(mod, "T.barrier_init")) == 1
-    barrier_indices = [i for i, line in enumerate(lines) if "T.barrier_arrive_and_wait" in line]
     broadcast_index = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
-    assert len(barrier_indices) == 2
-    assert barrier_indices[0] < broadcast_index < barrier_indices[1]
-    assert "T.sunmmio_sync" not in "\n".join(lines)
+    sync_index = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(8)" in line)
+    assert not _call_lines(mod, "T.barrier_arrive_and_wait")
+    assert broadcast_index < sync_index
+    assert "tl.comm_barrier_mask" in lines[broadcast_index]
     assert "token" not in "\n".join(lines)
 
 
-def test_unguarded_broadcast_completes_link_before_post_barrier():
+def test_unguarded_broadcast_carries_link_to_exit_sync():
     mod = _apply(_make_module(lambda src, dst: _broadcast(src, dst)))
     lines = mod.script().splitlines()
     assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(8)"]
-    barrier_indices = [i for i, line in enumerate(lines) if "T.barrier_arrive_and_wait" in line]
     broadcast_index = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
     sync_index = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(8)" in line)
-    assert barrier_indices[0] < broadcast_index < sync_index < barrier_indices[1]
+    assert not _call_lines(mod, "T.barrier_arrive_and_wait")
+    assert broadcast_index < sync_index
 
 
 def test_repeated_unguarded_broadcasts_complete_each_collective():
@@ -835,13 +835,11 @@ def test_repeated_unguarded_broadcasts_complete_each_collective():
     assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(8)", "T.sunmmio_sync(8)"]
     broadcast_indices = [i for i, line in enumerate(lines) if "T.broadcast_" in line]
     sync_indices = [i for i, line in enumerate(lines) if "T.sunmmio_sync(8)" in line]
-    barrier_indices = [i for i, line in enumerate(lines) if "T.barrier_arrive_and_wait" in line]
-    assert len(barrier_indices) == 4
-    assert barrier_indices[0] < broadcast_indices[0] < sync_indices[0] < barrier_indices[1]
-    assert barrier_indices[2] < broadcast_indices[1] < sync_indices[1] < barrier_indices[3]
+    assert not _call_lines(mod, "T.barrier_arrive_and_wait")
+    assert broadcast_indices[0] < sync_indices[0] < broadcast_indices[1] < sync_indices[1]
 
 
-def test_independent_links_complete_before_their_post_barriers():
+def test_independent_links_share_one_exit_sync():
     mod = _apply(
         _make_module(
             lambda src, dst: [
@@ -859,12 +857,11 @@ def test_independent_links_complete_before_their_post_barriers():
         )
     )
     lines = mod.script().splitlines()
-    assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(8)", "T.sunmmio_sync(16)"]
+    assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(24)"]
     broadcast_indices = [i for i, line in enumerate(lines) if "T.broadcast_" in line]
-    sync_indices = [i for i, line in enumerate(lines) if "T.sunmmio_sync" in line]
-    barrier_indices = [i for i, line in enumerate(lines) if "T.barrier_arrive_and_wait" in line]
-    assert barrier_indices[0] < broadcast_indices[0] < sync_indices[0] < barrier_indices[1]
-    assert barrier_indices[2] < broadcast_indices[1] < sync_indices[1] < barrier_indices[3]
+    sync_index = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(24)" in line)
+    assert not _call_lines(mod, "T.barrier_arrive_and_wait")
+    assert broadcast_indices[0] < broadcast_indices[1] < sync_index
 
 
 def test_broadcast_link_sync_is_placed_before_dependent_consumer():
@@ -880,9 +877,9 @@ def test_broadcast_link_sync_is_placed_before_dependent_consumer():
     assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(8)"]
     broadcast_index = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
     sync_index = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(8)" in line)
-    post_barrier_index = max(i for i, line in enumerate(lines) if "T.barrier_arrive_and_wait" in line)
     dma_index = next(i for i, line in enumerate(lines) if "T.dma_copy" in line)
-    assert broadcast_index < sync_index < post_barrier_index < dma_index
+    assert not _call_lines(mod, "T.barrier_arrive_and_wait")
+    assert broadcast_index < sync_index < dma_index
 
 
 def test_repeated_broadcasts_reuse_barrier_and_wait_each_launch():
@@ -896,27 +893,28 @@ def test_repeated_broadcasts_reuse_barrier_and_wait_each_launch():
     )
     script = mod.script()
     assert len(_call_lines(mod, "T.barrier_init")) == 1
-    assert len(_call_lines(mod, "T.barrier_arrive_and_wait")) == 4
+    assert not _call_lines(mod, "T.barrier_arrive_and_wait")
     assert script.count("T.broadcast_") == 2
+    assert script.count("T.sunmmio_sync(8)") == 2
 
 
 def test_broadcast_without_src_core_uses_current_core_candidates():
     mod = _apply(_make_module(lambda src, dst: _broadcast(src, dst)))
     barrier_init = _call_lines(mod, "T.barrier_init")
-    barrier_wait = _call_lines(mod, "T.barrier_arrive_and_wait")
     assert len(barrier_init) == 1
-    assert len(barrier_wait) == 2
+    assert not _call_lines(mod, "T.barrier_arrive_and_wait")
+    broadcast = _call_lines(mod, "T.broadcast_")[0]
     for mask in (15, 240, 3840, 61440):
         assert str(mask) in barrier_init[0]
-        assert str(mask) in barrier_wait[0]
+        assert str(mask) in broadcast
 
 
 def test_column_broadcast_expands_vertical_participants():
     mod = _apply(_make_module(lambda src, dst: _broadcast(src, dst, direction=1, src_core=0)))
     assert "4369" in _call_lines(mod, "T.barrier_init")[0]
-    barrier_wait = _call_lines(mod, "T.barrier_arrive_and_wait")
-    assert len(barrier_wait) == 2
-    assert all("4369" in line for line in barrier_wait)
+    assert not _call_lines(mod, "T.barrier_arrive_and_wait")
+    assert "4369" in _call_lines(mod, "T.broadcast_")[0]
+    assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(16)"]
 
 
 def test_non_global_function_is_unchanged():
