@@ -839,7 +839,7 @@ def test_repeated_unguarded_broadcasts_complete_each_collective():
     assert broadcast_indices[0] < sync_indices[0] < broadcast_indices[1] < sync_indices[1]
 
 
-def test_independent_links_share_one_exit_sync():
+def test_multicast_pre_barrier_completes_an_independent_link():
     mod = _apply(
         _make_module(
             lambda src, dst: [
@@ -857,11 +857,36 @@ def test_independent_links_share_one_exit_sync():
         )
     )
     lines = mod.script().splitlines()
-    assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(24)"]
+    assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(8)", "T.sunmmio_sync(16)"]
     broadcast_indices = [i for i, line in enumerate(lines) if "T.broadcast_" in line]
-    sync_index = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(24)" in line)
+    sync_indices = [i for i, line in enumerate(lines) if "T.sunmmio_sync" in line]
     assert not _call_lines(mod, "T.barrier_arrive_and_wait")
-    assert broadcast_indices[0] < broadcast_indices[1] < sync_index
+    assert broadcast_indices[0] < sync_indices[0] < broadcast_indices[1] < sync_indices[1]
+
+
+def test_multicast_pre_barrier_completes_unrelated_odma():
+    mod = _apply(
+        _make_module(
+            lambda src, dst: [
+                _dma_regions(
+                    _region_slice(src, 1, 0, 8),
+                    _region_slice(dst, 2, 0, 8),
+                    unit="odma0",
+                ),
+                _broadcast_regions(
+                    _region_slice(src, 1, 16, 8),
+                    _region_slice(dst, 2, 16, 8),
+                    direction=0,
+                ),
+            ]
+        )
+    )
+    lines = mod.script().splitlines()
+    assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(1)", "T.sunmmio_sync(8)"]
+    dma_index = next(i for i, line in enumerate(lines) if "T.dma_copy" in line)
+    odma_sync = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(1)" in line)
+    broadcast_index = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
+    assert dma_index < odma_sync < broadcast_index
 
 
 def test_broadcast_link_sync_is_placed_before_dependent_consumer():

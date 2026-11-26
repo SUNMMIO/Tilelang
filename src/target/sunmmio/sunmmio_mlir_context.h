@@ -40,6 +40,7 @@ struct SunmmioMlirContext {
 
   struct PendingMcastEpoch {
     SyncUnitMask link{kNoSyncUnits};
+    SyncUnitMask sending_odma{kNoSyncUnits};
     std::string barrier_key;
     std::optional<int64_t> participant_mask;
     std::vector<int64_t> candidate_masks;

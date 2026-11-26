@@ -623,6 +623,10 @@ private:
       kSunmmioSyncVector | kSunmmioSyncRsram;
   static constexpr SunmmioSyncUnits kLinkUnits =
       kSunmmioSyncHlink | kSunmmioSyncVlink;
+  static constexpr SunmmioSyncUnits kAllUnits =
+      kSunmmioSyncOdma0 | kSunmmioSyncOdma1 | kSunmmioSyncTc |
+      kSunmmioSyncHlink | kSunmmioSyncVlink | kSunmmioSyncVector |
+      kSunmmioSyncRsram;
 
   static SunmmioSyncUnits UnitsInState(const std::vector<UnitAccess> &state) {
     SunmmioSyncUnits units = kSunmmioSyncNone;
@@ -1088,11 +1092,10 @@ private:
 
     if (call && call->op.same_as(barrier_arrive_and_wait())) {
       if (active_summary_) {
-        active_summary_->forced_units |= kLinkUnits;
+        active_summary_->forced_units |= kAllUnits;
       }
-      SunmmioSyncUnits completed_links = PendingUnits() & kLinkUnits;
-      CompleteUnits(completed_links);
-      return PrependSync(StmtMutator::VisitStmt_(op), completed_links);
+      SunmmioSyncUnits completed = DrainPending();
+      return PrependSync(StmtMutator::VisitStmt_(op), completed);
     }
 
     std::vector<UnitAccess> accesses;
@@ -1102,14 +1105,13 @@ private:
         GetAsyncAccesses(call, &accesses, &argument_loads, &completed_inline)) {
       SunmmioSyncUnits required = SynchronizeBeforeLoads(argument_loads);
       if (call->op.same_as(broadcast_())) {
-        const auto *direction =
-            call->args[kBroadcastArgDirection].as<IntImmNode>();
-        ICHECK(direction);
-        SunmmioSyncUnits link =
-            direction->value == 0 ? kSunmmioSyncHlink : kSunmmioSyncVlink;
-        SunmmioSyncUnits occupied_link = PendingUnits() & link;
-        required |= occupied_link;
-        CompleteUnits(occupied_link);
+        if (active_summary_) {
+          active_summary_->forced_units |= kAllUnits;
+        }
+        // SUVM codegen emits multicast config followed by its pre-barrier and
+        // submit. The barrier contract requires every older async transfer to
+        // be complete, regardless of buffer overlap or hardware unit.
+        required |= DrainPending();
       }
       if (call->op.same_as(device_lib())) {
         if (active_summary_) {

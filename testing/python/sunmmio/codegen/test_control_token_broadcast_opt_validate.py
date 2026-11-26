@@ -247,15 +247,18 @@ def test_independent_row_col_broadcasts_complete_separately(tmp_path):
         opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
     )
     sync_lines = [line for line in src.splitlines() if "suvm.sync" in line]
-    assert len(sync_lines) == 1
-    assert "hlink,vlink" in sync_lines[0].replace(" ", "")
+    assert len(sync_lines) == 2
+    assert "hlink" in sync_lines[0]
+    assert "vlink" not in sync_lines[0]
+    assert "vlink" in sync_lines[1]
+    assert "hlink" not in sync_lines[1]
     assert src.count("suvm.mcast.config") == 2
     assert src.count("suvm.mcast.submit") == 2
     assert src.count("suvm.barrier.arrive_and_wait") == 16
     lines = src.splitlines()
     submit_indices = [i for i, line in enumerate(lines) if "suvm.mcast.submit" in line]
-    sync_index = next(i for i, line in enumerate(lines) if "suvm.sync" in line)
-    assert submit_indices[0] < submit_indices[1] < sync_index
+    sync_indices = [i for i, line in enumerate(lines) if "suvm.sync" in line]
+    assert submit_indices[0] < sync_indices[0] < submit_indices[1] < sync_indices[1]
 
 
 def test_broadcast_dynamic_mask_codegen_validates_with_npuir_pipeline(tmp_path):

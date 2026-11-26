@@ -266,6 +266,21 @@ def independent_mcast_mma_kernel(dtype="bfloat16", accum_dtype="float32"):
 
 
 @target("Sunmmio")
+def mcast_then_same_odma_copy_kernel(dtype="bfloat16"):
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), dtype)):
+        with T.Kernel():
+            mcast_src = T.alloc_shared((32, 32), dtype, scope="shared.rsram")
+            mcast_dst = T.alloc_shared((32, 32), dtype, scope="shared.rsram")
+            copy_dst = T.alloc_shared((32, 32), dtype, scope="shared.rsram")
+
+            T.comm.broadcast(mcast_src, mcast_dst, (0, 0), direction="v")
+            T.copy(A, copy_dst)
+
+    return main
+
+
+@target("Sunmmio")
 def sync_if_broadcast_kernel(
     M=128,
     N=128,
@@ -554,7 +569,7 @@ def test_sync_mma_kernel_codegen_validates_with_npuir_opt(tmp_path):
     assert all(unit not in final_sync for unit in ("odma1", "tc", "vector", "rsram"))
 
 
-def test_independent_hlink_vlink_and_tc_submit_before_link_completion(tmp_path):
+def test_multicast_barriers_complete_all_pending_async_before_wait(tmp_path):
     src = _validate_kernel(
         independent_mcast_mma_kernel(),
         tmp_path,
@@ -564,13 +579,33 @@ def test_independent_hlink_vlink_and_tc_submit_before_link_completion(tmp_path):
     )
     lines = src.splitlines()
     submit_indices = [i for i, line in enumerate(lines) if "suvm.mcast.submit" in line]
-    mma_index = next(i for i, line in enumerate(lines) if "suvm.tc.mma" in line)
-    link_sync_indices = [i for i, line in enumerate(lines) if "suvm.sync" in line and "hlink" in line and "vlink" in line]
-    if not link_sync_indices:
-        link_sync_indices = [i for i, line in enumerate(lines) if "suvm.sync" in line and ("hlink" in line or "vlink" in line)]
+    mma_indices = [i for i, line in enumerate(lines) if "suvm.tc.mma" in line]
+    barrier_indices = [i for i, line in enumerate(lines) if "suvm.barrier.arrive_and_wait" in line]
+    hlink_sync = next(i for i, line in enumerate(lines) if "suvm.sync" in line and "hlink" in line)
+    vlink_sync = next(i for i, line in enumerate(lines) if "suvm.sync" in line and "vlink" in line)
+    tc_sync_indices = [i for i, line in enumerate(lines) if "suvm.sync" in line and "tc" in line]
     assert len(submit_indices) == 2
-    assert {"hlink", "vlink"} <= {unit for i in link_sync_indices for unit in ("hlink", "vlink") if unit in lines[i]}
-    assert submit_indices[0] < submit_indices[1] < mma_index < min(link_sync_indices)
+    assert submit_indices[0] < hlink_sync < submit_indices[1] < min(mma_indices)
+    assert max(mma_indices) < max(tc_sync_indices) < vlink_sync
+    assert any(hlink_sync < index < submit_indices[1] for index in barrier_indices)
+    assert any(index > vlink_sync for index in barrier_indices)
+
+
+def test_same_odma_copy_completes_pending_multicast_epoch(tmp_path):
+    src = _validate_kernel(
+        mcast_then_same_odma_copy_kernel(),
+        tmp_path,
+        mlir_filename="mcast_then_same_odma_copy_suvm.mlir",
+        expected_tokens=("suvm.mcast.submit", "suvm.copy_async", "suvm.sync vlink"),
+        opt_args=STRICT_OPT_ARGS,
+    )
+    lines = src.splitlines()
+    submit_index = next(i for i, line in enumerate(lines) if "suvm.mcast.submit" in line)
+    vlink_sync = next(i for i, line in enumerate(lines) if "suvm.sync" in line and "vlink" in line)
+    post_barrier = next(i for i, line in enumerate(lines) if i > vlink_sync and "suvm.barrier.arrive_and_wait" in line)
+    copy_index = next(i for i, line in enumerate(lines) if "suvm.copy_async" in line)
+    assert "unit = odma0" in lines[copy_index]
+    assert submit_index < vlink_sync < post_barrier < copy_index
 
 
 def test_sync_if_broadcast_kernel_codegen_validates_with_npuir_opt(tmp_path):
