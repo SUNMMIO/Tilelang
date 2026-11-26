@@ -923,15 +923,32 @@ def test_repeated_broadcasts_reuse_barrier_and_wait_each_launch():
     assert script.count("T.sunmmio_sync(8)") == 2
 
 
-def test_broadcast_without_src_core_uses_current_core_candidates():
+def test_broadcast_without_src_core_uses_one_dynamic_barrier():
     mod = _apply(_make_module(lambda src, dst: _broadcast(src, dst)))
     barrier_init = _call_lines(mod, "T.barrier_init")
     assert len(barrier_init) == 1
     assert not _call_lines(mod, "T.barrier_arrive_and_wait")
     broadcast = _call_lines(mod, "T.broadcast_")[0]
-    for mask in (15, 240, 3840, 61440):
-        assert str(mask) in barrier_init[0]
-        assert str(mask) in broadcast
+    assert "blockIdx_x" in barrier_init[0]
+    assert "tl.comm_barrier_candidate_masks" not in barrier_init[0]
+    assert "tl.comm_barrier_candidate_masks" not in broadcast
+
+
+def test_barrier_budget_rejects_more_than_a4e_limit():
+    def body(_src, _dst):
+        return [
+            tvm.tir.Evaluate(
+                tvm.tir.Call(
+                    "handle",
+                    tvm.ir.Op.get("tl.barrier_arrive_and_wait"),
+                    [tvm.tir.IntImm("int64", 1 << core)],
+                )
+            )
+            for core in range(15)
+        ]
+
+    with pytest.raises(Exception, match="requires 15 unique barriers.*only 14"):
+        _apply(_make_module(body, with_thread_extent=False))
 
 
 def test_column_broadcast_expands_vertical_participants():

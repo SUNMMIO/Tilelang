@@ -181,20 +181,20 @@ def test_unit_sync_marker_codegen_validates_with_original_npuir(tmp_path):
     assert "suvm.wait_token" not in src
 
 
-def test_broadcast_static_mask_codegen_validates_with_npuir_pipeline(tmp_path):
+def test_broadcast_dynamic_row_mask_uses_one_barrier_id(tmp_path):
     stmt, params = _broadcast_stmt()
     src = _validate_stmt_codegen(
         stmt,
         tmp_path,
         params=params,
-        mlir_filename="broadcast_static_mask_suvm.mlir",
+        mlir_filename="broadcast_dynamic_row_mask_suvm.mlir",
         expected_fragments=(
             "suvm.get_partitioned_tile_view",
             "suvm.mcast.config",
             "suvm.mcast.submit",
             "suvm.sync",
         ),
-        opt_args=MCAST_VERIFY_ARGS,
+        opt_args=("--verify-each", "--suvm-resolve-barriers"),
     )
     lines = src.splitlines()
     assert src.count("suvm.mcast.config") == 1
@@ -203,8 +203,10 @@ def test_broadcast_static_mask_codegen_validates_with_npuir_pipeline(tmp_path):
     config_index = next(i for i, line in enumerate(lines) if "suvm.mcast.config" in line)
     submit_index = next(i for i, line in enumerate(lines) if "suvm.mcast.submit" in line)
     sync_index = next(i for i, line in enumerate(lines) if "suvm.sync" in line)
-    assert len(barrier_indices) == 8
-    assert config_index < max(barrier_indices[:4]) < submit_index < sync_index < min(barrier_indices[4:])
+    assert src.count("suvm.barrier.init") == 1
+    assert "suvm.barrier.init mask = %" in src
+    assert len(barrier_indices) == 2
+    assert config_index < barrier_indices[0] < submit_index < sync_index < barrier_indices[1]
     assert any("suvm.sync" in line and "hlink" in line for line in lines)
 
 
@@ -254,14 +256,15 @@ def test_independent_row_col_broadcasts_complete_separately(tmp_path):
     assert "hlink" not in sync_lines[1]
     assert src.count("suvm.mcast.config") == 2
     assert src.count("suvm.mcast.submit") == 2
-    assert src.count("suvm.barrier.arrive_and_wait") == 16
+    assert src.count("suvm.barrier.init") == 2
+    assert src.count("suvm.barrier.arrive_and_wait") == 4
     lines = src.splitlines()
     submit_indices = [i for i, line in enumerate(lines) if "suvm.mcast.submit" in line]
     sync_indices = [i for i, line in enumerate(lines) if "suvm.sync" in line]
     assert submit_indices[0] < sync_indices[0] < submit_indices[1] < sync_indices[1]
 
 
-def test_broadcast_dynamic_mask_codegen_validates_with_npuir_pipeline(tmp_path):
+def test_broadcast_local_dynamic_mask_exceeding_barrier_budget_fails_early():
     src_data, dst_data, src_buf, dst_buf = _shared_buffers()
     bx = tvm.tir.Var("bx", "int32")
     bx_i64 = tvm.tir.Cast("int64", bx)
@@ -275,21 +278,8 @@ def test_broadcast_dynamic_mask_codegen_validates_with_npuir_pipeline(tmp_path):
         _with_thread_extent(tvm.tir.For(bx, 0, 3, tvm.tir.ForKind.SERIAL, body)),
         [src_buf, dst_buf],
     )
-    _validate_stmt_codegen(
-        stmt,
-        tmp_path,
-        params=[src_data, dst_data],
-        mlir_filename="broadcast_dynamic_mask_suvm.mlir",
-        expected_fragments=(
-            "scf.for",
-            "arith.shli",
-            "arith.ori",
-            "suvm.mcast.config",
-            "suvm.mcast.submit",
-            "suvm.sync",
-        ),
-        opt_args=MCAST_VERIFY_ARGS,
-    )
+    with pytest.raises(Exception, match="requires 36 unique barriers.*only 14"):
+        _build_sunmmio_source_from_stmt(stmt, params=[src_data, dst_data], inject_sync=True)
 
 
 def test_broadcast_missing_dynamic_mask_fails_loudly():

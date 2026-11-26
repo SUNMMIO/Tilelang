@@ -39,6 +39,7 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1459,6 +1460,58 @@ private:
     return current_kernel_core_id_;
   }
 
+  bool CanUseEntryDynamicBarrier(const PrimExpr &expr, int direction) const {
+    if (!current_kernel_core_id_.defined() ||
+        current_kernel_core_extent_ <= 0) {
+      return false;
+    }
+
+    VarCollector collector;
+    collector(expr);
+    if (collector.vars.empty()) {
+      return false;
+    }
+    for (const Var &var : collector.vars) {
+      if (!var.same_as(current_kernel_core_id_)) {
+        return false;
+      }
+    }
+
+    int active_cores = current_kernel_core_extent_;
+    uint64_t active_mask =
+        active_cores == 64 ? ~uint64_t{0} : (uint64_t{1} << active_cores) - 1;
+    std::vector<uint64_t> masks;
+    masks.reserve(active_cores);
+    for (int core = 0; core < active_cores; ++core) {
+      Map<Var, PrimExpr> replacements;
+      replacements.Set(current_kernel_core_id_,
+                       IntImm(current_kernel_core_id_.dtype(), core));
+      PrimExpr value = Substitute(expr, replacements);
+      std::optional<int64_t> evaluated = EvalInt64(value, analyzer_);
+      if (!evaluated) {
+        return false;
+      }
+      uint64_t mask = UnsignedMask(*evaluated);
+      if ((mask & ~active_mask) != 0 || (mask & (uint64_t{1} << core)) == 0 ||
+          !MaskAlignedWithDirection(mask, direction, mesh_nrow_, mesh_ncol_)) {
+        return false;
+      }
+      masks.push_back(mask);
+    }
+
+    // A dynamic barrier ID can be shared by disjoint participant groups only
+    // when every member of a group computes exactly the same group mask.
+    for (int core = 0; core < active_cores; ++core) {
+      for (int participant = 0; participant < active_cores; ++participant) {
+        if ((masks[core] & (uint64_t{1} << participant)) != 0 &&
+            masks[participant] != masks[core]) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   BarrierMaskInfo GetBroadcastBarrierMask(const CallNode *call) const {
     const auto *direction_imm =
         call->args[kBroadcastArgDirection].as<IntImmNode>();
@@ -1478,7 +1531,7 @@ private:
                                         mesh_nrow_, mesh_ncol_))
             << "Validated tl.broadcast_ barrier mask is incompatible with "
                "its communication direction";
-      } else {
+      } else if (!CanUseEntryDynamicBarrier(info.expr, direction)) {
         info.candidates = EnumerateMaskCandidates(
             info.expr, direction, mesh_nrow_, mesh_ncol_, analyzer_);
         ICHECK(!info.candidates.empty())
@@ -1496,7 +1549,8 @@ private:
     if (analyzer_) {
       info.expr = analyzer_->Simplify(info.expr);
     }
-    if (!info.expr.as<IntImmNode>()) {
+    if (!info.expr.as<IntImmNode>() &&
+        !CanUseEntryDynamicBarrier(info.expr, direction)) {
       info.candidates = EnumerateMaskCandidates(
           info.expr, direction, mesh_nrow_, mesh_ncol_, analyzer_);
       ICHECK(!info.candidates.empty())
@@ -1521,27 +1575,38 @@ private:
         candidates.push_back(Integer(mask));
       }
       node->annotations.Set(kCommBarrierCandidateMasksAttr, candidates);
+    } else {
+      node->annotations.erase(kCommBarrierCandidateMasksAttr);
     }
     return Evaluate(std::move(rewritten), op->span);
   }
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
-    PrimExpr old_kernel_core_id = current_kernel_core_id_;
+    Var old_kernel_core_id = current_kernel_core_id_;
+    int old_kernel_core_extent = current_kernel_core_extent_;
     if (op->attr_key == tir::attr::thread_extent) {
       IterVar iv = Downcast<IterVar>(op->node);
       if (iv->thread_tag == "blockIdx.x") {
         current_kernel_core_id_ = iv->var;
+        const auto *extent = op->value.as<IntImmNode>();
+        int max_cores = mesh_nrow_ * mesh_ncol_;
+        current_kernel_core_extent_ =
+            extent && extent->value > 0 && extent->value <= max_cores
+                ? static_cast<int>(extent->value)
+                : -1;
       }
     }
     Stmt stmt = StmtMutator::VisitStmt_(op);
     current_kernel_core_id_ = old_kernel_core_id;
+    current_kernel_core_extent_ = old_kernel_core_extent;
     return stmt;
   }
 
   int mesh_nrow_{0};
   int mesh_ncol_{0};
   arith::Analyzer *analyzer_;
-  PrimExpr current_kernel_core_id_;
+  Var current_kernel_core_id_;
+  int current_kernel_core_extent_{-1};
 };
 
 class InitReusableBarriersRewriter : public StmtMutator {
@@ -1637,6 +1702,24 @@ private:
     if (collector.masks.empty()) {
       return body;
     }
+
+    std::unordered_set<int64_t> static_masks;
+    size_t dynamic_barriers = 0;
+    for (const BarrierMaskInfo &mask : collector.masks) {
+      if (!mask.candidates.empty()) {
+        static_masks.insert(mask.candidates.begin(), mask.candidates.end());
+      } else if (const auto *imm = mask.expr.as<IntImmNode>()) {
+        static_masks.insert(imm->value);
+      } else {
+        ++dynamic_barriers;
+      }
+    }
+    constexpr size_t kA4EUsableBarrierIds = 14;
+    size_t required_barriers = static_masks.size() + dynamic_barriers;
+    ICHECK_LE(required_barriers, kA4EUsableBarrierIds)
+        << "SunMMIO A4E function requires " << required_barriers
+        << " unique barriers, but only " << kA4EUsableBarrierIds
+        << " compiler-managed barrier IDs are available";
 
     Array<Stmt> stmts;
     for (const BarrierMaskInfo &mask : collector.masks) {
