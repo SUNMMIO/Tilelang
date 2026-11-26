@@ -3242,9 +3242,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     attrs[SunMMIOCallAttrKey::kDirection] =
         std::string(direction == 0 ? "row" : "col");
   } else if (callee == "tl.mma_sunmmio") {
-    ICHECK_EQ(op->args.size(), 7) << "tl.mma_sunmmio expects A/B/C regions, "
-                                     "three flag operands, and "
-                                     "acc_offset_byte";
+    bool has_final_out = tl::MmaSunmmioHasFinalOut(op);
     auto parse_bool_arg = [&](const PrimExpr &arg,
                               const char *arg_name) -> bool {
       const auto *imm = arg.as<IntImmNode>();
@@ -3252,14 +3250,16 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
       ICHECK(imm->dtype.is_bool()) << arg_name << " must have bool dtype";
       return imm->value != 0;
     };
-
-    const auto *acc_offset_imm = op->args[6].as<IntImmNode>();
-    ICHECK(acc_offset_imm)
-        << "tl.mma_sunmmio acc_offset_byte must be a constant IntImm";
-    int64_t acc_offset_byte = static_cast<int64_t>(acc_offset_imm->value);
-    ICHECK_GE(acc_offset_byte, 0)
-        << "tl.mma_sunmmio acc_offset_byte must be non-negative";
-    MarkVisitedNodeType(acc_offset_imm->GetTypeKey());
+    auto parse_byte_offset = [&](const PrimExpr &arg, const char *name) {
+      const auto *imm = arg.as<IntImmNode>();
+      ICHECK(imm) << "tl.mma_sunmmio " << name << " must be a constant IntImm";
+      int64_t offset = static_cast<int64_t>(imm->value);
+      ICHECK_GE(offset, 0) << "tl.mma_sunmmio " << name
+                           << " must be non-negative";
+      MarkVisitedNodeType(imm->GetTypeKey());
+      return offset;
+    };
+    int64_t acc_offset_byte = parse_byte_offset(op->args[6], "acc_offset_byte");
 
     operands.reserve(4);
     operands.push_back(EmitRegionCall(op->args[0], /*byte_offset=*/0,
@@ -3283,6 +3283,56 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
         parse_bool_arg(op->args[3], "tl.mma_sunmmio transA");
     attrs[SunMMIOCallAttrKey::kTransB] =
         parse_bool_arg(op->args[4], "tl.mma_sunmmio transB");
+
+    if (has_final_out) {
+      const PrimExpr &out_region = op->args[tl::kMmaSunmmioArgFinalOut];
+      const PrimExpr &write_final_out =
+          op->args[tl::kMmaSunmmioArgWriteFinalOut];
+      ICHECK(write_final_out.dtype().is_bool() &&
+             write_final_out.dtype().is_scalar())
+          << "tl.mma_sunmmio write_final_out must have scalar bool dtype";
+      int64_t final_out_offset_byte = parse_byte_offset(
+          op->args[tl::kMmaSunmmioArgFinalOutOffset], "final_out_offset_byte");
+      MarkVisitedExprTree(write_final_out);
+      PrimExpr condition = analyzer.Simplify(write_final_out);
+      const auto *write_imm = condition.as<IntImmNode>();
+      if (write_imm && write_imm->value == 0) {
+        MarkVisitedExprTree(out_region);
+      } else {
+        DataType ret_dtype = CanonicalizeSuvmDType(op->dtype);
+        SunMMIOType ret_ty = MapType(ret_dtype);
+        auto emit_dispatch = [&](const std::vector<SunMMIOValue> &args) {
+          return builder_->Call(op->dtype.is_void() ? "" : NewValueName(),
+                                callee, args, attrs, CallBucketName(bucket),
+                                ret_dtype, ret_ty);
+        };
+        auto emit_final_dispatch = [&]() {
+          std::vector<SunMMIOValue> final_operands = operands;
+          final_operands[2] = EmitRegionCall(out_region, final_out_offset_byte,
+                                             /*use_layout_covered_shape=*/false,
+                                             /*preserve_region_rank=*/true);
+          const auto *accumulate_imm = accumulate.as<IntImmNode>();
+          if (!accumulate_imm || accumulate_imm->value != 0) {
+            final_operands.push_back(operands[2]);
+          }
+          return emit_dispatch(final_operands);
+        };
+        if (write_imm) {
+          return emit_final_dispatch();
+        }
+
+        // Keep one MMA visible to the TIR scheduler. The two SUVM branches
+        // can use different store tile types and merge their pending TC work.
+        SunMMIOValue cond =
+            EnsureType(EvalExpr(condition), bool_ty, DataType::Bool());
+        builder_->BeginIf(cond, {});
+        SunMMIOValue result = emit_final_dispatch();
+        builder_->BeginElse();
+        emit_dispatch(operands);
+        builder_->EndIf();
+        return result;
+      }
+    }
 
   } else {
     for (int i = 0, e = static_cast<int>(op->args.size()); i < e; ++i) {

@@ -6,6 +6,7 @@
 #include "cost_model.h"
 #include "../../op/comm.h"
 #include "../../op/utils.h"
+#include "../sunmmio_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -310,27 +311,34 @@ float CostModel::EstimateTensorCoreDelay(const tir::Stmt &stmt) {
   /**
    * The effective inner-loop gap is bounded by the activation path's reduction
    * throughput and a minimum block count implied by the tile shape. The
-   * accumulator dtype contributes a small fixed latency difference between
-   * bf16 accumulation and fp32 accumulation.
+   * output dtype contributes a small fixed latency difference between BF16
+   * and FP32 stores.
    */
   int min_blk_num = (row_size <= 16 && col_size <= 32) ? 1 : 4;
   int reduction_elems_per_cycle = IsMXDType(input_dtype) ? 128 : 32;
   int gap =
       std::max(ceil_div(acc_size, reduction_elems_per_cycle), min_blk_num);
-  int st_dtype_delay = 0;
-  if (output_dtype.is_bfloat16()) {
-    st_dtype_delay = 8;
-  } else if (output_dtype.is_float() && output_dtype.bits() == 32) {
-    st_dtype_delay = 7;
-  } else {
-    ICHECK(0) << "Unsupported TensorCore accumulator dtype in cost model: "
-              << output_dtype;
+  auto store_delay = [](DataType dtype) {
+    if (dtype.is_bfloat16()) {
+      return 8;
+    }
+    ICHECK(dtype.is_float() && dtype.bits() == 32)
+        << "Unsupported TensorCore output dtype in cost model: " << dtype;
+    return 7;
+  };
+  int st_dtype_delay = store_delay(output_dtype);
+  if (MmaSunmmioHasFinalOut(call) &&
+      !is_zero(call->args[kMmaSunmmioArgWriteFinalOut])) {
+    BufferRegion final_out =
+        NormalizeToBufferRegion(call->args[kMmaSunmmioArgFinalOut]);
+    DataType final_dtype = final_out->buffer->dtype;
+    st_dtype_delay = std::max(st_dtype_delay, store_delay(final_dtype));
   }
 
   /**
    * The final TensorCore delay is modeled as:
    * - fixed frontend/setup terms (11 + 5 + 5)
-   * - dtype-dependent accumulator term
+   * - dtype-dependent store term
    * - tile compute term scaled by ceil(m / 16) * ceil(n / 32) * gap
    * - fixed tail latency (70)
    */

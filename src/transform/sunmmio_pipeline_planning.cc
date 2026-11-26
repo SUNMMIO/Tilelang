@@ -20,6 +20,7 @@
 #include "../target/sunmmio/hardware_types.h"
 #include "../target/sunmmio_utils.h"
 #include "common/mx_view.h"
+#include "sunmmio_pipeline_planning/final_out.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "sunmmio_pipeline_planning/resource_types_for_ilp.h"
 #include "sunmmio_pipeline_planning/stmt_read_write_collector.h"
@@ -1053,7 +1054,8 @@ class MultiversioningIdentifier {
 public:
   static std::unordered_set<const BufferNode *> Identify(
       const std::vector<PipelineInstruction> &single_iteration_instructions,
-      const LocalDDG &local_ddg) {
+      const LocalDDG &local_ddg,
+      const std::unordered_set<const VarNode *> &fixed_storage) {
     std::unordered_set<const BufferNode *> versioned_buffers;
 
     // Step 1: every output buffer of a prefetch instruction is a versioning
@@ -1063,7 +1065,8 @@ public:
         continue;
       }
       for (const BufferRegion &write_region : instruction.writes) {
-        if (IsGlobalBuffer(write_region->buffer)) {
+        if (IsGlobalBuffer(write_region->buffer) ||
+            fixed_storage.count(write_region->buffer->data.get())) {
           continue;
         }
         versioned_buffers.insert(write_region->buffer.get());
@@ -1080,7 +1083,7 @@ public:
           continue;
         }
         const BufferAccessInfo &access_info = access_info_it->second;
-        if (access_info.is_global ||
+        if (access_info.is_global || fixed_storage.count(buffer->data.get()) ||
             access_info.write_instruction_indices.empty()) {
           continue;
         }
@@ -1793,8 +1796,12 @@ public:
   }
 
   SunmmioPipelinePlanner(const PrimFunc &f, bool debug)
-      : stmt_rw_collector_(f), debug_(debug) {}
+      : func_body_(f->body), fixed_final_out_storage_(CollectFinalOutStorage(
+                                 CollectFinalOutMmas(f->body))),
+        stmt_rw_collector_(f), debug_(debug) {}
 
+  Stmt func_body_;
+  std::unordered_set<const VarNode *> fixed_final_out_storage_;
   StmtReadWriteCollector stmt_rw_collector_;
   bool debug_ = false;
 
@@ -1822,6 +1829,16 @@ public:
           PipelineDiagnostic{false, "greedy", "planning",
                              "dynamic_version_count_unsupported",
                              "dynamic Greedy currently requires num_stages=2"});
+    }
+
+    auto final_out_mmas = CollectFinalOutMmas(op->body);
+    auto fixed_storage = CollectFinalOutStorage(final_out_mmas);
+    if (const char *error = CheckFinalOutPipeline(
+            op, func_body_, final_out_mmas, fixed_storage)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(
+          fallback, PipelineDiagnostic{false, "greedy", "planning",
+                                       "unsupported_final_out", error});
     }
 
     // 2. Peel off the outer layers to find the true body sequence
@@ -1941,8 +1958,8 @@ public:
 
     // 6. Stage 2.3: Identify multiversion buffers on the local DDG.
     std::unordered_set<const BufferNode *> versioned_buffers =
-        MultiversioningIdentifier::Identify(single_iteration_instructions,
-                                            local_ddg);
+        MultiversioningIdentifier::Identify(
+            single_iteration_instructions, local_ddg, fixed_final_out_storage_);
     MaybeWriteGreedyGraphJson(single_iteration_instructions, local_ddg,
                               versioned_buffers);
 

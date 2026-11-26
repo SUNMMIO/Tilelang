@@ -421,6 +421,24 @@ scope 对应关系：
 3. 调用 `T.gemm`。
 4. 将 C 的本地结果写回 MeshTensor shard。
 
+在 SunMMIO A4E 上，GEMM v2 可以用 FP32 保存部分和，并在最后一个 K 块直接写入独立的 BF16 tile。
+
+```python
+C_fp32 = T.alloc_shared((block_M, block_N), T.float32)
+D_bf16 = T.alloc_shared((block_M, block_N), T.bfloat16)
+
+for k in T.Pipelined(num_k_blocks, num_stages=2):
+    # 准备当前 K 块的 BF16 操作数。
+    T.gemm(
+        A_shared, B_shared, C_fp32,
+        clear_accum=(k == 0),
+        final_out=D_bf16,
+        write_final_out=(k == num_k_blocks - 1),
+    )
+```
+
+在 K 循环结束后读取 `D_bf16`。当编译器能证明只有最后一个逻辑 K 块写入 D 时，Greedy 和 ILP 都可对该模式进行流水规划。
+
 ### 2.11 Pipeline
 
 用户一般通过 `T.Pipelined` 表达循环流水线意图：
@@ -899,6 +917,8 @@ T.gemm(
     k_pack=1,
     wg_wait=0,
     mbar=None,
+    final_out=None,
+    write_final_out=None,
 )
 ```
 
@@ -906,14 +926,16 @@ T.gemm(
 
 - `A`：左操作数 buffer 或 region，硬件路径对应 ASRAM。
 - `B`：右操作数 buffer 或 region，硬件路径对应 WSRAM。
-- `C`：结果操作数 buffer 或 region，硬件路径对应 RSRAM，承担累加和输出角色。
+- `C` 是 RSRAM 中的累加区，也是默认写回目标。
 - `transpose_A`：是否按转置方式解释左操作数，默认 `False`。
 - `transpose_B`：是否按转置方式解释右操作数，默认 `False`。
 - `policy`：GEMM warp 分配策略，SunMMIO 常用默认值。
-- `clear_accum`：是否由 GEMM 操作清空结果操作数，默认 `False`。常见写法是在 GEMM 前显式 `T.clear(C)`。
+- `clear_accum=True` 从零开始计算，默认值 `False` 会读取 `C` 中已有的部分和。
 - `k_pack`：packed K 参数，SunMMIO 普通用户保持默认 `1`。
 - `wg_wait`：等待批次参数，SunMMIO 普通用户保持默认 `0`。
 - `mbar`：barrier 参数，SunMMIO 普通用户保持默认 `None`。
+- `final_out` 和 `write_final_out` 是成对传入的可选关键字参数，支持 A4E GEMM v2 的 BF16 输入和二维 FP32 累加区。启用最终写回时，`final_out` 必须覆盖独立的完整 BF16 RSRAM buffer，tile 形状和布局与 `C` 一致。
+- `write_final_out` 是标量布尔表达式。为 `True` 时只写 `final_out`，为 `False` 时写 `C`。
 - 返回值：表达 GEMM 的语句。
 
 scope 可以根据 `A/B/C` 参数角色推断；显式 scope 写法主要用于说明或需要稳定控制数据路径的场景。

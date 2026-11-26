@@ -20,6 +20,7 @@
 #include "../layout/utils.h"
 #include "../op/builtin.h"
 #include "../op/copy.h"
+#include "../op/gemm_py.h"
 #include "../op/parallel.h"
 #include "../op/region.h"
 #include "../op/utils.h"
@@ -399,8 +400,34 @@ private:
                         kSunmmioScopeASRAM);
     CollectOperandScope(NormalizeToBufferRegion(call->args[1]),
                         kSunmmioScopeWSRAM);
-    CollectOperandScope(NormalizeToBufferRegion(call->args[2]),
-                        kSunmmioScopeRSRAM);
+    BufferRegion c_region = NormalizeToBufferRegion(call->args[2]);
+    CollectOperandScope(c_region, kSunmmioScopeRSRAM);
+    if (GemmPyHasFinalOut(call)) {
+      BufferRegion out_region =
+          NormalizeToBufferRegion(call->args[kGemmPyArgFinalOut]);
+      // The frontend defers comparisons involving mesh symbols. Check the
+      // resolved logical regions before SRAM layouts can pad their extents.
+      auto extent = [&](const Range &range) {
+        return analyzer_->Simplify(range->extent);
+      };
+      auto c_shape = c_region->region.Map(extent);
+      auto out_shape = out_region->region.Map(extent);
+      ICHECK(std::equal(c_shape.begin(), c_shape.end(), out_shape.begin(),
+                        out_shape.end(),
+                        [&](const PrimExpr &lhs, const PrimExpr &rhs) {
+                          return analyzer_->CanProveEqual(lhs, rhs);
+                        }))
+          << "T.gemm final_out shape must match C: C=" << c_shape
+          << ", final_out=" << out_shape;
+      CollectOperandScope(out_region, kSunmmioScopeRSRAM);
+      const Buffer &buffer = out_region->buffer;
+      if (buffer_remap_.count(buffer) &&
+          buffer_remap_[buffer].scope() != kSunmmioScopeRSRAM) {
+        // A final output must be written in RSRAM. Stage its other uses as
+        // GEMM inputs rather than staging or reading an output region.
+        buffer_remap_.Set(buffer, RemapBufferScope(buffer, kSunmmioScopeRSRAM));
+      }
+    }
   }
 
   Stmt ResolveGemmConflicts(const CallNode *call) {
@@ -422,18 +449,18 @@ private:
       return Evaluate(tvm::ffi::GetRef<Call>(call));
     }
 
-    ICHECK_EQ(call->args.size(), 19U) << "GEMM should have 19 parameters.";
-    Array<PrimExpr> new_gemm_args;
-    new_gemm_args.push_back(new_args.count("A") ? new_args.at("A")
-                                                : call->args[0]);
-    new_gemm_args.push_back(new_args.count("B") ? new_args.at("B")
-                                                : call->args[1]);
-    new_gemm_args.push_back(new_args.count("C") ? new_args.at("C")
-                                                : call->args[2]);
-    for (size_t i = 3; i < call->args.size(); ++i) {
-      new_gemm_args.push_back(call->args[i]);
+    Array<PrimExpr> new_gemm_args = call->args;
+    if (new_args.count("A")) {
+      new_gemm_args.Set(0, new_args.at("A"));
     }
-    seq.push_back(Evaluate(Call(DataType::Handle(), call->op, new_gemm_args)));
+    if (new_args.count("B")) {
+      new_gemm_args.Set(1, new_args.at("B"));
+    }
+    if (new_args.count("C")) {
+      new_gemm_args.Set(2, new_args.at("C"));
+    }
+    seq.push_back(Evaluate(
+        Call(call->dtype, call->op, new_gemm_args, call->annotations)));
     return SeqStmt::Flatten(seq);
   }
 

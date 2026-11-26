@@ -9,6 +9,7 @@
 #include "common/ast_traverser.h"
 #include "common/mx_view.h"
 #include "common/sunmmio_pipeline_utils.h"
+#include "sunmmio_pipeline_planning/final_out.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "sunmmio_pipeline_planning/resource_types_for_ilp.h"
 #include "tvm/arith/pattern.h"
@@ -1228,6 +1229,10 @@ private:
         BufferRegion c_region = NormalizeToBufferRegion(call->args[2]);
         AddAccess(c_region, false);
         AddAccess(c_region, true);
+        if (MmaSunmmioHasFinalOut(call)) {
+          AddAccess(NormalizeToBufferRegion(call->args[kMmaSunmmioArgFinalOut]),
+                    true);
+        }
         return;
       }
       if (call->op.same_as(Op::Get("tl.broadcast_"))) {
@@ -2296,8 +2301,9 @@ BufferRegion MaterializeBufferRegion(const BufferRegion &region,
   return BufferRegion(region->buffer, materialized);
 }
 
-std::vector<Buffer>
-DetectVersionedBuffers(const std::vector<TemplateCommand> &commands) {
+std::vector<Buffer> DetectVersionedBuffers(
+    const std::vector<TemplateCommand> &commands,
+    const std::unordered_set<const VarNode *> &fixed_storage) {
   std::set<Buffer> used_buffers;
   std::unordered_set<const BufferNode *> consumer_used;
   std::unordered_set<const BufferNode *> producer_used;
@@ -2354,7 +2360,8 @@ DetectVersionedBuffers(const std::vector<TemplateCommand> &commands) {
 
   for (const Buffer &buffer : used_buffers) {
     const BufferNode *buf = buffer.get();
-    if (self_dependent_buffers.count(buf)) {
+    if (self_dependent_buffers.count(buf) ||
+        fixed_storage.count(buffer->data.get())) {
       continue;
     }
     auto it_w = first_write_index.find(buf);
@@ -2390,7 +2397,8 @@ DetectVersionedBuffers(const std::vector<TemplateCommand> &commands) {
         continue;
       }
       const BufferNode *buf = buffer.get();
-      if (self_dependent_buffers.count(buf)) {
+      if (self_dependent_buffers.count(buf) ||
+          fixed_storage.count(buffer->data.get())) {
         continue;
       }
       auto it_writes = write_indexes.find(buf);
@@ -3541,7 +3549,9 @@ public:
 
 private:
   SunmmioPipelinePlannerILP(const PrimFunc &f, bool debug)
-      : func_(f), traverser_(f), debug_(debug) {}
+      : func_(f), fixed_final_out_storage_(
+                      CollectFinalOutStorage(CollectFinalOutMmas(f->body))),
+        traverser_(f), debug_(debug) {}
 
   Optional<For> FindPipelineLoop(const Stmt &stmt) {
     Optional<For> result;
@@ -3721,7 +3731,8 @@ private:
     for (const TemplateCommand &cmd : result.commands) {
       result.prob.P[cmd.id] = cmd.spec;
     }
-    result.versioned_buffers = DetectVersionedBuffers(result.commands);
+    result.versioned_buffers =
+        DetectVersionedBuffers(result.commands, fixed_final_out_storage_);
     std::sort(
         result.versioned_buffers.begin(), result.versioned_buffers.end(),
         [](const Buffer &a, const Buffer &b) { return a->name < b->name; });
@@ -4075,6 +4086,16 @@ private:
                                   "short_extent_unsupported");
     }
 
+    auto final_out_mmas = CollectFinalOutMmas(loop->body);
+    auto fixed_storage = CollectFinalOutStorage(final_out_mmas);
+    if (const char *error = CheckFinalOutPipeline(
+            op, func_->body, final_out_mmas, fixed_storage)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(
+          fallback, PipelineDiagnostic{false, "ilp", "planning",
+                                       "unsupported_final_out", error});
+    }
+
     const SeqStmtNode *pipeline_body_seq = GetPipelineBodySeq(loop);
     ICHECK(pipeline_body_seq != nullptr)
         << "Pipeline body must normalize to SeqStmt.";
@@ -4373,6 +4394,7 @@ private:
   }
 
   PrimFunc func_;
+  std::unordered_set<const VarNode *> fixed_final_out_storage_;
   ASTTraverser traverser_;
   bool debug_{false};
 };

@@ -421,6 +421,26 @@ In MeshTensor GEMM / SUMMA-style kernels, the common pattern is:
 3. Call `T.gemm`.
 4. Write the local result of C back to the MeshTensor shard.
 
+On SunMMIO A4E, GEMM v2 can keep partial sums in FP32 and write the last K
+block directly to a separate BF16 tile.
+
+```python
+C_fp32 = T.alloc_shared((block_M, block_N), T.float32)
+D_bf16 = T.alloc_shared((block_M, block_N), T.bfloat16)
+
+for k in T.Pipelined(num_k_blocks, num_stages=2):
+    # Prepare the BF16 operands for this K block.
+    T.gemm(
+        A_shared, B_shared, C_fp32,
+        clear_accum=(k == 0),
+        final_out=D_bf16,
+        write_final_out=(k == num_k_blocks - 1),
+    )
+```
+
+Consume `D_bf16` after the K loop. Greedy and ILP can pipeline this pattern
+when the compiler can prove that only the last logical K block writes D.
+
 ### 2.11 Pipeline
 
 Users generally use `T.Pipelined` to express loop pipelining intent:
@@ -903,6 +923,8 @@ T.gemm(
     k_pack=1,
     wg_wait=0,
     mbar=None,
+    final_out=None,
+    write_final_out=None,
 )
 ```
 
@@ -910,14 +932,16 @@ T.gemm(
 
 - `A`: left operand buffer or region. The hardware path corresponds to ASRAM.
 - `B`: right operand buffer or region. The hardware path corresponds to WSRAM.
-- `C`: result operand buffer or region. The hardware path corresponds to RSRAM, and it carries the accumulation and output role.
+- `C` is the RSRAM accumulator and the default write destination.
 - `transpose_A`: whether to interpret the left operand as transposed. The default is `False`.
 - `transpose_B`: whether to interpret the right operand as transposed. The default is `False`.
 - `policy`: GEMM warp allocation policy. SunMMIO usually uses the default.
-- `clear_accum`: whether the GEMM operation clears the result operand. The default is `False`. A common pattern is to explicitly call `T.clear(C)` before GEMM.
+- `clear_accum=True` starts from zero. The default `False` reads the existing accumulator in `C`.
 - `k_pack`: packed K parameter. Ordinary SunMMIO users keep the default `1`.
 - `wg_wait`: wait batch parameter. Ordinary SunMMIO users keep the default `0`.
 - `mbar`: barrier parameter. Ordinary SunMMIO users keep the default `None`.
+- `final_out` and `write_final_out` are optional keyword-only arguments supplied together. They support A4E GEMM v2 with BF16 inputs and a two-dimensional FP32 accumulator. When selected, `final_out` must cover a separate, complete BF16 RSRAM buffer with the same tile shape and layout as `C`.
+- `write_final_out` is a scalar Boolean expression. `True` writes only to `final_out` and `False` writes to `C`.
 - Return value: a statement expressing GEMM.
 
 Scopes can be inferred from the parameter roles of `A/B/C`. Explicit scope usage is mainly for explanation or for scenarios that need stable control of data paths.

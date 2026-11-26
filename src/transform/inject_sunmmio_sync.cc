@@ -593,16 +593,28 @@ private:
       return true;
     }
     if (call->op.same_as(mma_sunmmio())) {
-      ICHECK_GE(call->args.size(), 3U);
-      CollectRegionArgumentLoads(call, {0, 1, 2}, argument_loads);
+      bool has_final_out = MmaSunmmioHasFinalOut(call);
+      if (has_final_out) {
+        CollectRegionArgumentLoads(call, {0, 1, 2, kMmaSunmmioArgFinalOut},
+                                   argument_loads);
+      } else {
+        CollectRegionArgumentLoads(call, {0, 1, 2}, argument_loads);
+      }
       for (int index : {0, 1, 2}) {
         accesses->push_back(
             MakeRegionAccess(NormalizeToBufferRegion(call->args[index]), false,
                              AccessProducerKind::kAsync, kSunmmioSyncTc));
       }
-      accesses->push_back(
-          MakeRegionAccess(NormalizeToBufferRegion(call->args[2]), true,
-                           AccessProducerKind::kAsync, kSunmmioSyncTc));
+      if (!has_final_out || !is_one(call->args[kMmaSunmmioArgWriteFinalOut])) {
+        accesses->push_back(
+            MakeRegionAccess(NormalizeToBufferRegion(call->args[2]), true,
+                             AccessProducerKind::kAsync, kSunmmioSyncTc));
+      }
+      if (has_final_out && !is_zero(call->args[kMmaSunmmioArgWriteFinalOut])) {
+        accesses->push_back(MakeRegionAccess(
+            NormalizeToBufferRegion(call->args[kMmaSunmmioArgFinalOut]), true,
+            AccessProducerKind::kAsync, kSunmmioSyncTc));
+      }
       return true;
     }
     if (call->op.same_as(broadcast_())) {
