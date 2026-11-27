@@ -570,6 +570,12 @@ private:
   }
 
   VectorStmtFlopCost AnalyzeStmt(const Stmt &stmt) {
+    if (const auto *let = stmt.as<LetStmtNode>()) {
+      VectorStmtFlopCost value_cost = AnalyzeExpr(let->value);
+      VectorStmtFlopCost body_cost = AnalyzeStmt(let->body);
+      return {value_cost.repeated + body_cost.repeated,
+              value_cost.once + body_cost.once};
+    }
     if (const auto *for_node = stmt.as<ForNode>()) {
       ICHECK(for_node->extent.as<IntImmNode>())
           << "VectorCore loop extent must be IntImm: " << stmt;
