@@ -11,6 +11,7 @@
 #include "common/loop_fusion_utils.h"
 #include "common/remap_buffer_rewriter.h"
 #include "common/sunmmio_pipeline_utils.h"
+#include "sunmmio_pipeline_planning/mx_pipeline.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "tir/transforms/ir_utils.h"
 #include "tvm/ir/attrs.h"
@@ -944,6 +945,10 @@ private:
     current_stmt_id_ = logical_stmt_cursor_;
     logical_stmt_cursor_ += 1;
     BufferStore store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
+    if (store->predicate) {
+      PrimExpr predicate = VisitExpr(store->predicate.value());
+      store.CopyOnWrite()->predicate = predicate;
+    }
     current_stmt_id_ = prev_stmt_id;
     if (!rewritten_buffers_.count(store->buffer.get())) {
       return store;
@@ -956,7 +961,7 @@ private:
       indices.Set(version_axis,
                   EffectiveVersionExpr(store->buffer, access_iter_offset));
     }
-    return BufferStore(target_buffer, store->value, indices);
+    return BufferStore(target_buffer, store->value, indices, store->predicate);
   }
 
   PrimExpr VisitExpr_(const BufferLoadNode *op) final {
@@ -977,6 +982,10 @@ private:
     current_stmt_id_ = logical_stmt_cursor_;
     logical_stmt_cursor_ += 1;
     BufferLoad load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
+    if (load->predicate) {
+      PrimExpr predicate = VisitExpr(load->predicate.value());
+      load.CopyOnWrite()->predicate = predicate;
+    }
     current_stmt_id_ = prev_stmt_id;
     if (!rewritten_buffers_.count(load->buffer.get())) {
       return load;
@@ -988,7 +997,7 @@ private:
       indices.Set(version_axis,
                   EffectiveVersionExpr(load->buffer, access_iter_offset));
     }
-    return BufferLoad(target_buffer, indices);
+    return BufferLoad(target_buffer, indices, load->predicate);
   }
 
   PrimExpr VisitExpr_(const CallNode *op) final {
@@ -1036,9 +1045,9 @@ private:
 
 class SunmmioILPPipelineInjector : public StmtExprMutator {
 public:
-  static Stmt Inject(const PrimFunc &func) {
+  static Stmt Inject(const PrimFunc &func, const MXPipelineSlots &mx_slots) {
     auto global_symbol = func->GetAttr<String>(tvm::attr::kGlobalSymbol);
-    SunmmioILPPipelineInjector injector(global_symbol, func);
+    SunmmioILPPipelineInjector injector(global_symbol, func, mx_slots);
     for (const auto &kv : func->buffer_map) {
       const Buffer &buffer = kv.second;
       injector.buffer_data_to_buffer_.Set(buffer->data, buffer);
@@ -1048,8 +1057,10 @@ public:
 
 private:
   explicit SunmmioILPPipelineInjector(Optional<String> global_symbol,
-                                      const PrimFunc &f)
-      : global_symbol_(std::move(global_symbol)), traverser_(f) {
+                                      const PrimFunc &f,
+                                      const MXPipelineSlots &mx_slots)
+      : global_symbol_(std::move(global_symbol)), traverser_(f),
+        mx_slots_(mx_slots) {
     traverser_.clear();
   }
 
@@ -1265,7 +1276,10 @@ private:
       bank_peer_buffers =
           Downcast<Map<Buffer, Buffer>>(bank_peer_buffers_anno.value());
     }
-    bool requires_parity_specialization = false;
+    auto mx_allocations = op->annotations.Get(kMXPipelineSlots);
+    bool requires_parity_specialization =
+        mx_allocations &&
+        !Downcast<Array<Buffer>>(mx_allocations.value()).empty();
     for (const Buffer &buffer : banked_buffers) {
       auto it = bank_flip_modes.find(buffer);
       if (it == bank_flip_modes.end()) {
@@ -1295,7 +1309,7 @@ private:
       } else {
         rewriter.clear_logical_iter_parity_override();
       }
-      Stmt rewritten = rewriter(stmt);
+      Stmt rewritten = mx_slots_.Rewrite(rewriter(stmt), op, parity);
       rewriter.clear_current_stmt_id();
       rewriter.clear_parity_overrides();
       return rewritten;
@@ -1309,9 +1323,9 @@ private:
 
       PrimExpr logical_iter =
           analyzer.Simplify(replaced_loop_var - for_node->min);
-      if (logical_iter.as<IntImmNode>()) {
-        return rewrite_stmt_with_logical_iter_parity(stmt, stmt_id,
-                                                     replaced_loop_var, -1);
+      if (const auto *iter = logical_iter.as<IntImmNode>()) {
+        return rewrite_stmt_with_logical_iter_parity(
+            stmt, stmt_id, replaced_loop_var, (iter->value % 2 + 2) % 2);
       }
 
       Stmt even_stmt = rewrite_stmt_with_logical_iter_parity(
@@ -1390,7 +1404,7 @@ private:
           variant.push_back(
               rewrite_stmt(pipeline_body_seq->seq[id], id, replaced_loop_var));
         }
-        return SeqStmt::Flatten(variant);
+        return mx_slots_.Finish(SeqStmt::Flatten(variant), op);
       }
 
       PrimExpr even_base = Integer(2) * for_node->loop_var;
@@ -1430,7 +1444,7 @@ private:
             pipeline_body_seq->seq[id], id, replaced_loop_var,
             logical_iter_parity));
       }
-      return SeqStmt::Flatten(variant);
+      return mx_slots_.Finish(SeqStmt::Flatten(variant), op);
     };
 
     if (static_extent != nullptr) {
@@ -1464,6 +1478,7 @@ private:
   Map<Var, Buffer> buffer_data_to_buffer_;
   Optional<String> global_symbol_;
   ASTTraverser traverser_;
+  const MXPipelineSlots &mx_slots_;
 };
 
 class ResidentPingPongInitializer : public StmtMutator {
@@ -1485,8 +1500,7 @@ public:
         ICHECK(it != peer_map.end())
             << "Resident banked buffer " << buffer->name
             << " must have a ping/pong peer";
-        rewriter.resident_buffers_.insert(buffer.get());
-        rewriter.peer_remap_.Set(buffer, (*it).second);
+        rewriter.peer_remap_.emplace(buffer->data.get(), (*it).second);
       }
     });
     if (rewriter.peer_remap_.empty())
@@ -1499,7 +1513,7 @@ private:
     bool writes = false;
     PostOrderVisit(stmt, [&](const ObjectRef &node) {
       if (const auto *store = node.as<BufferStoreNode>()) {
-        writes = writes || resident_buffers_.count(store->buffer.get());
+        writes = writes || peer_remap_.count(store->buffer->data.get());
         return;
       }
       const auto *call = node.as<CallNode>();
@@ -1507,7 +1521,7 @@ private:
         return;
       RegionOp region(call->args);
       if ((region->GetAccessMask() & 2) != 0) {
-        writes = writes || resident_buffers_.count(region->GetBuffer().get());
+        writes = writes || peer_remap_.count(region->GetBuffer()->data.get());
       }
     });
     return writes;
@@ -1530,15 +1544,16 @@ private:
       rewritten.push_back(stmt);
       if (pipeline_depth_ == 0 && !stmt.as<ForNode>() &&
           WritesResidentBuffer(stmt)) {
-        rewritten.push_back(RemapBufferRewriter::Substitute(stmt, peer_remap_));
+        // tl.region carries the destination through a BufferLoad. Replace
+        // that buffer as well as any ordinary stores to the resident bank.
+        rewritten.push_back(RewritePipelineStorage(stmt, peer_remap_));
       }
     }
     return SeqStmt::Flatten(rewritten);
   }
 
   int pipeline_depth_{0};
-  std::unordered_set<const BufferNode *> resident_buffers_;
-  Map<Buffer, Buffer> peer_remap_;
+  std::unordered_map<const VarNode *, Buffer> peer_remap_;
 };
 
 tvm::transform::Pass InjectSunmmioPipelineILP() {
@@ -1550,7 +1565,10 @@ tvm::transform::Pass InjectSunmmioPipelineILP() {
       auto *fptr = candidate.CopyOnWrite();
       fptr->body = SunmmioILPMultiVersionBufferRewriter::Substitute(candidate);
       fptr->body = ResidentPingPongInitializer::Substitute(fptr->body);
-      fptr->body = SunmmioILPPipelineInjector::Inject(candidate);
+      MXPipelineSlots mx_slots(candidate);
+      mx_slots.Allocate(&candidate);
+      fptr = candidate.CopyOnWrite();
+      fptr->body = SunmmioILPPipelineInjector::Inject(candidate, mx_slots);
       fptr->body = ConvertSSA(std::move(fptr->body));
       Optional<String> disallowed =
           PipelineFallbackValidator::FindDisallowed(fptr->body);

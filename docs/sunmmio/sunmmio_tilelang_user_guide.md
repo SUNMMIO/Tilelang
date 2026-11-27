@@ -1104,7 +1104,7 @@ for block, row in T.Tiles(scale.shape):
 - Fields support legal Tiles accesses and copies with RSRAM buffers of the same dtype, including fields of another MX allocation. Cast quantized fields to BF16/F32 for ordinary arithmetic; conversions between F32 and quantized types go through BF16.
 - Standalone scalar field access outside Tiles is unsupported. Indices used only to describe copy regions remain valid; actual accesses must satisfy layout, alignment, and bounds constraints.
 - Declare views once per parent allocation and reuse the returned buffers. Derived storage aliases, independent field layout/scope changes, raw pointer export, direct global DMA, and collectives are unsupported.
-- Automatic pipelining involving the parent or its fields is rejected. Unrelated pipelines remain available.
+- Greedy and ILP support `T.Pipelined(num_stages=2)` for local static rank-2 MXFP8 parents with MXZZ layout. Allocate the parent outside the pipelined loop. Both fields follow the same parent slot. Initialize any loop-invariant field before the loop, and write every element that a later command in the same iteration reads. A full MX read consumes both fields.
 - `T.annotate_safe_value` is currently unsupported in functions using `T.mx_view`, including annotations on ordinary buffers in the same function.
 
 `T.mx_pack` and `T.mx_unpack` retain their copying semantics. Initialize values before reading them and prepare the corresponding payload and scales before consuming the complete MX buffer.

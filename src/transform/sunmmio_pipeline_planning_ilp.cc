@@ -10,6 +10,7 @@
 #include "common/mx_view.h"
 #include "common/sunmmio_pipeline_utils.h"
 #include "sunmmio_pipeline_planning/final_out.h"
+#include "sunmmio_pipeline_planning/mx_pipeline.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "sunmmio_pipeline_planning/resource_types_for_ilp.h"
 #include "tvm/arith/pattern.h"
@@ -3551,7 +3552,7 @@ private:
   SunmmioPipelinePlannerILP(const PrimFunc &f, bool debug)
       : func_(f), fixed_final_out_storage_(
                       CollectFinalOutStorage(CollectFinalOutMmas(f->body))),
-        traverser_(f), debug_(debug) {}
+        traverser_(f), mx_accesses_(f), debug_(debug) {}
 
   Optional<For> FindPipelineLoop(const Stmt &stmt) {
     Optional<For> result;
@@ -3651,6 +3652,14 @@ private:
       cmd.spec.latency = static_cast<int>(
           std::clamp(latency, 1.0, static_cast<double>(max_command_latency)));
       cmd.spec.resources = BuildIlpResources(stmt, cmd.type, cmd.accesses);
+      auto &accesses = cmd.accesses;
+      accesses.erase(std::remove_if(accesses.begin(), accesses.end(),
+                                    [&](const AccessInfo &access) {
+                                      return mx_accesses_.Owns(access.buffer());
+                                    }),
+                     accesses.end());
+      for (const auto &access : mx_accesses_.Collect(stmt))
+        accesses.push_back({access.region, access.write, 0});
       cmd.spec.name = cmd.name + ": " + SummarizeStmtForName(stmt);
       for (int resource : cmd.spec.resources) {
         resource_set.insert(resource);
@@ -3733,6 +3742,16 @@ private:
     }
     result.versioned_buffers =
         DetectVersionedBuffers(result.commands, fixed_final_out_storage_);
+    auto &versions = result.versioned_buffers;
+    versions.erase(std::remove_if(versions.begin(), versions.end(),
+                                  [&](const Buffer &buffer) {
+                                    return mx_accesses_.IsField(buffer);
+                                  }),
+                   versions.end());
+    if (num_stages == 2) {
+      for (const Buffer &field : mx_accesses_.VersionedFields(loop.get()))
+        versions.push_back(field);
+    }
     std::sort(
         result.versioned_buffers.begin(), result.versioned_buffers.end(),
         [](const Buffer &a, const Buffer &b) { return a->name < b->name; });
@@ -4097,6 +4116,11 @@ private:
     }
 
     const SeqStmtNode *pipeline_body_seq = GetPipelineBodySeq(loop);
+    if (!pipeline_body_seq && mx_accesses_.Touches(op->body)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(fallback, "ilp", "planning", "single_command",
+                                  false);
+    }
     ICHECK(pipeline_body_seq != nullptr)
         << "Pipeline body must normalize to SeqStmt.";
     for (const Stmt &stmt : pipeline_body_seq->seq) {
@@ -4131,7 +4155,7 @@ private:
     int threads = GetEnvInt("HIGHS_THREADS", 20);
     IlpLoopAnalysis analysis;
     SolveResult sol;
-    if (ShouldEnableStageShrink()) {
+    if (ShouldEnableStageShrink() && !mx_accesses_.Touches(loop->body)) {
       StageShrinkResult shrink_result =
           SolveWithStageShrink(loop, pipeline_body_seq, threads);
       analysis = std::move(shrink_result.analysis);
@@ -4232,6 +4256,8 @@ private:
         analysis.runtime_bank_read_delta_parities,
         analysis.runtime_bank_writer_phases,
         analysis.runtime_bank_reader_phases, analysis.runtime_bank_flip_modes);
+    if (analysis.iterations == 2)
+      mx_accesses_.Annotate(op, &annotations);
     annotations.Set("iterations", Integer(analysis.iterations));
     annotations.Set("ii", Integer(sol.II));
     annotations.Set("makespan", Integer(sol.makespan));
@@ -4320,12 +4346,21 @@ private:
     annotations.Set("used_buffers", used_buffers_array);
     Array<Buffer> versioned_buffers_array(analysis.versioned_buffers.begin(),
                                           analysis.versioned_buffers.end());
+    auto remove_mx_fields = [&](const Array<Buffer> &buffers) {
+      Array<Buffer> filtered;
+      for (const Buffer &buffer : buffers) {
+        if (!mx_accesses_.IsField(buffer))
+          filtered.push_back(buffer);
+      }
+      return filtered;
+    };
+    versioned_buffers_array = remove_mx_fields(versioned_buffers_array);
     annotations.Set("versioned_buffers", versioned_buffers_array);
     Array<Buffer> runtime_multiversion_buffers_array(
         analysis.runtime_multiversion_buffers.begin(),
         analysis.runtime_multiversion_buffers.end());
     annotations.Set("runtime_multiversion_buffers",
-                    runtime_multiversion_buffers_array);
+                    remove_mx_fields(runtime_multiversion_buffers_array));
     Array<Buffer> runtime_banked_buffers_array(
         analysis.runtime_banked_buffers.begin(),
         analysis.runtime_banked_buffers.end());
@@ -4396,6 +4431,7 @@ private:
   PrimFunc func_;
   std::unordered_set<const VarNode *> fixed_final_out_storage_;
   ASTTraverser traverser_;
+  MXPipelineAccesses mx_accesses_;
   bool debug_{false};
 };
 
@@ -4403,6 +4439,7 @@ tvm::transform::Pass SunmmioPipelinePlanningILP(bool debug = false) {
   using namespace tir::transform;
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
     CheckMXViewPipeline(f);
+    f = PrepareMXPipelineBindings(std::move(f));
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = SunmmioPipelinePlannerILP::Substitute(f, debug);
     return f;

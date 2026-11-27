@@ -1098,7 +1098,7 @@ for block, row in T.Tiles(scale.shape):
 - 支持合法的 Tiles 读写和同 dtype 的 RSRAM region copy，包括跨 MX 字段 copy。量化字段参与普通算术前须显式转换到 BF16/F32；F32 与量化类型之间使用 BF16 中转。
 - 不支持 Tiles 外的字段独立标量读写。copy 参数中仅用于描述 region 的索引仍可使用，实际访存须满足布局、对齐和有效范围约束。
 - 每个父 allocation 只允许一处 view 声明，字段可反复使用。不支持字段再派生存储别名、独立改变布局/scope、裸指针导出、直接全局 DMA 或 collective。
-- 涉及父 MX 或字段的自动 pipeline 会报错；不涉及这些存储的流水线可正常使用。
+- 本地静态二维 MXFP8 父 Buffer 采用 MXZZ 布局时，Greedy 和 ILP 均支持 `T.Pipelined(num_stages=2)`。父 Buffer 须在流水循环外分配。两个字段使用同一个父槽。循环不变量须在循环前初始化。每轮须写入后续命令会读取的所有元素。读取整个 MX 时会消费两个字段。
 - 含 `T.mx_view` 的函数当前不支持 `T.annotate_safe_value`，包括对同一函数内普通 Buffer 的该项注解。
 
 `T.mx_pack` 和 `T.mx_unpack` 保持原有复制语义。用户仍需保证读前初始化，并在消费完整 MX 前准备好对应 payload 和 scale。

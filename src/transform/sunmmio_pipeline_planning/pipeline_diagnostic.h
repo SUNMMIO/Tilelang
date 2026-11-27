@@ -102,6 +102,9 @@ inline bool IsPipelineScheduleAnnotation(const String &key) {
       "runtime_bank_writer_phases",
       "runtime_bank_reader_phases",
       "runtime_bank_flip_modes",
+      "mx_pipeline_slots",
+      "mx_pipeline_initial_fields",
+      "mx_pipeline_live_out_regions",
   };
   return keys.count(std::string(key)) != 0;
 }
@@ -169,7 +172,7 @@ private:
     auto reason = op->annotations.Get(kPipelineFallbackReason);
     if (reason && !reason_) {
       String value = Downcast<String>(reason.value());
-      if (value != "runtime_short_extent") {
+      if (value != "runtime_short_extent" && value != "single_command") {
         reason_ = value;
       }
     }

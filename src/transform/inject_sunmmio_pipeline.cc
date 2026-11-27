@@ -10,6 +10,7 @@
 #include "../tileview/tileview.h"
 #include "common/loop_fusion_utils.h"
 #include "common/remap_buffer_rewriter.h"
+#include "sunmmio_pipeline_planning/mx_pipeline.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "sunmmio_pipeline_planning/stmt_read_write_collector.h"
 #include "sunmmio_pipeline_planning/sunmmio_pipeline_utils.h"
@@ -570,6 +571,10 @@ private:
 
   Stmt VisitStmt_(const BufferStoreNode *op) final {
     BufferStore store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
+    if (store->predicate) {
+      PrimExpr predicate = VisitExpr(store->predicate.value());
+      store.CopyOnWrite()->predicate = predicate;
+    }
     bool count = false;
     for (auto it : used_buffers_) {
       if (StructuralEqual()(it, store->buffer))
@@ -581,11 +586,15 @@ private:
     Buffer target = ResolveTargetBuffer(store->buffer, true);
     Array<PrimExpr> indices = store->indices;
     RewriteIndices(store->buffer, target, &indices);
-    return BufferStore(target, store->value, indices);
+    return BufferStore(target, store->value, indices, store->predicate);
   }
 
   PrimExpr VisitExpr_(const BufferLoadNode *op) final {
     BufferLoad load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
+    if (load->predicate) {
+      PrimExpr predicate = VisitExpr(load->predicate.value());
+      load.CopyOnWrite()->predicate = predicate;
+    }
     bool count = false;
     for (auto it : used_buffers_) {
       if (StructuralEqual()(it, load->buffer))
@@ -597,7 +606,7 @@ private:
     Buffer target = ResolveTargetBuffer(load->buffer, false);
     Array<PrimExpr> indices = load->indices;
     RewriteIndices(load->buffer, target, &indices);
-    return BufferLoad(target, indices);
+    return BufferLoad(target, indices, load->predicate);
   }
 
   PrimExpr VisitExpr_(const CallNode *op) final {
@@ -724,9 +733,9 @@ private:
 
 class SunmmioPipelineInjector : public StmtExprMutator {
 public:
-  static Stmt Inject(const PrimFunc &func) {
+  static Stmt Inject(const PrimFunc &func, const MXPipelineSlots &mx_slots) {
     auto global_symbol = func->GetAttr<String>(tvm::attr::kGlobalSymbol);
-    SunmmioPipelineInjector injector(global_symbol, func);
+    SunmmioPipelineInjector injector(global_symbol, func, mx_slots);
     for (const auto &kv : func->buffer_map) {
       const Buffer &buffer = kv.second;
       injector.buffer_data_to_buffer_.Set(buffer->data, buffer);
@@ -736,8 +745,10 @@ public:
 
 private:
   explicit SunmmioPipelineInjector(Optional<String> global_symbol,
-                                   const PrimFunc &f)
-      : global_symbol_(std::move(global_symbol)), stmt_rw_collector(f) {
+                                   const PrimFunc &f,
+                                   const MXPipelineSlots &mx_slots)
+      : global_symbol_(std::move(global_symbol)), stmt_rw_collector(f),
+        mx_slots_(mx_slots) {
     stmt_rw_collector.clear();
   }
 
@@ -923,6 +934,10 @@ private:
       int slot = iter % iterations;
       return slot < 0 ? slot + iterations : slot;
     };
+    auto rewrite_command = [&](const Stmt &stmt, int iter) {
+      return mx_slots_.Rewrite(rewriter(stmt), op, version_slot(iter));
+    };
+    bool uses_mx_slots = op->annotations.count(kMXPipelineSlots);
     Array<Stmt> for_body;
     // Step 3.1: Rewrite prologue
     for (const auto &order_str : prologue_orders) {
@@ -933,7 +948,7 @@ private:
       rewriter.set_current_version(version_slot(iter));
       PrimExpr replaced_loop_var = 0 + iter + for_node->min;
       rewriter.set_loop_var_replacement(replaced_loop_var);
-      stmt = rewriter(stmt);
+      stmt = rewrite_command(stmt, iter);
       for_body.push_back(stmt);
     }
 
@@ -948,7 +963,7 @@ private:
       rewriter.set_current_command(id);
       rewriter.set_current_version(version_slot(iter));
       rewriter.set_loop_var_replacement(replaced_loop_var);
-      stmt = rewriter(stmt);
+      stmt = rewrite_command(stmt, iter);
       body.push_back(stmt);
     }
 
@@ -979,7 +994,7 @@ private:
         rewriter.set_current_version(version_slot(iter));
         PrimExpr replaced_loop_var = extent * iterations + iter + for_node->min;
         rewriter.set_loop_var_replacement(replaced_loop_var);
-        stmt = rewriter(stmt);
+        stmt = rewrite_command(stmt, iter);
         for_body.push_back(stmt);
       }
     } else {
@@ -999,7 +1014,7 @@ private:
           rewriter.set_current_command(id);
           rewriter.set_current_version(version_slot(iter));
           rewriter.set_loop_var_replacement(replaced_loop_var);
-          stmt = rewriter(stmt);
+          stmt = rewrite_command(stmt, iter);
           PrimExpr valid = And(GE(logical_iter, Integer(0)),
                                LT(logical_iter, for_node->extent));
           epilogue_body.push_back(IfThenElse(valid, stmt));
@@ -1032,12 +1047,19 @@ private:
       ICHECK(dispatched_epilogue.defined());
       for_body.push_back(dispatched_epilogue);
     }
-    return SeqStmt::Flatten(for_body);
+    Stmt injected = mx_slots_.Finish(SeqStmt::Flatten(for_body), op);
+    if (uses_mx_slots && static_extent == nullptr) {
+      Stmt sequential = make_sequential_fallback("runtime_short_extent", false);
+      return IfThenElse(GT(for_node->extent, Integer(max_body_iter_offset)),
+                        injected, sequential);
+    }
+    return injected;
   }
 
   Map<Var, Buffer> buffer_data_to_buffer_;
   Optional<String> global_symbol_;
   StmtReadWriteCollector stmt_rw_collector;
+  const MXPipelineSlots &mx_slots_;
 };
 
 tvm::transform::Pass InjectSunmmioPipeline() {
@@ -1048,7 +1070,10 @@ tvm::transform::Pass InjectSunmmioPipeline() {
       PrimFunc candidate = f;
       auto *fptr = candidate.CopyOnWrite();
       fptr->body = SunmmioMultiVersionBufferRewriter::Substitute(candidate);
-      fptr->body = SunmmioPipelineInjector::Inject(candidate);
+      MXPipelineSlots mx_slots(candidate);
+      mx_slots.Allocate(&candidate);
+      fptr = candidate.CopyOnWrite();
+      fptr->body = SunmmioPipelineInjector::Inject(candidate, mx_slots);
       fptr->body = ConvertSSA(std::move(fptr->body));
       Optional<String> disallowed =
           PipelineFallbackValidator::FindDisallowed(fptr->body);
