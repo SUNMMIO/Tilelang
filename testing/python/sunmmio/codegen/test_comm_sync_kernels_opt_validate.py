@@ -365,8 +365,9 @@ def test_comm_broadcast_kernel_codegen_validates_with_npuir_opt(tmp_path):
     submit_index = next(i for i, line in enumerate(lines) if "suvm.mcast.submit" in line)
     link_sync_index = next(i for i, line in enumerate(lines) if "suvm.sync" in line and "hlink" in line)
     consumer_index = next(i for i, line in enumerate(lines) if i > submit_index and "suvm.copy_async" in line)
+    consumer_sync_index = next(i for i, line in enumerate(lines) if i > consumer_index and "suvm.sync" in line and "odma0" in line)
     assert len(barrier_indices) >= 2
-    assert config_index < barrier_indices[0] < submit_index < link_sync_index < barrier_indices[1] < consumer_index
+    assert config_index < barrier_indices[0] < submit_index < link_sync_index < consumer_index < consumer_sync_index < barrier_indices[1]
 
 
 def test_comm_put_kernel_codegen_validates_with_npuir_opt(tmp_path):

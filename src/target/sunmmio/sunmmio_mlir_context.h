@@ -41,6 +41,7 @@ struct SunmmioMlirContext {
   struct PendingMcastEpoch {
     SyncUnitMask link{kNoSyncUnits};
     SyncUnitMask sending_odma{kNoSyncUnits};
+    bool link_complete{false};
     std::string barrier_key;
     std::optional<int64_t> participant_mask;
     std::vector<int64_t> candidate_masks;
@@ -77,6 +78,7 @@ struct SunmmioMlirContext {
   SyncUnitMask PendingSyncUnits() const;
   bool HasPendingSyncUnits(SyncUnitMask units) const;
   void CompletePendingSyncUnits(SyncUnitMask units);
+  void CloseCompletedMcastEpochs(SyncUnitMask links, mlir::Location loc);
   void CompleteConsumedTileLoads(mlir::Operation *consumer);
 
   struct ForFrame {
