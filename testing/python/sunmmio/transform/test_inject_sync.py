@@ -566,6 +566,81 @@ def test_mx_compound_write_is_synchronized_before_async_consumer():
         assert script.index(f"T.{op_name.removeprefix('tl.')}") < script.index("T.sunmmio_sync") < script.index("T.dma_copy")
 
 
+@pytest.mark.parametrize(
+    "scale_offset,source_offset,expected_syncs",
+    [(4096, 64, []), (0, 0, ["T.sunmmio_sync(1)"])],
+)
+def test_mx_fields_use_layout_offsets_for_alias_analysis(scale_offset, source_offset, expected_syncs):
+    make_cute = tvm.ffi.get_global_func("tl.make_cute_layout")
+
+    def i32(value):
+        return tvm.tir.IntImm("int32", value)
+
+    layout = make_cute([i32(32), i32(32)], [i32(32), i32(32)], [i32(32), i32(1)], [1, 1])
+
+    parent_data = _pointer_var("mx_parent", dtype="uint8")
+    data_handle = _pointer_var("mx_data", dtype="uint8")
+    scale_handle = _pointer_var("mx_scale", dtype="uint8")
+    source_data = _pointer_var("source", dtype="uint8", scope="global")
+    sink_data = _pointer_var("sink", dtype="uint8", scope="shared.asram")
+    parent = tvm.tir.decl_buffer((8192,), "uint8", name="parent", data=parent_data, scope="shared.rsram")
+    data = tvm.tir.decl_buffer((32, 32), "uint8", name="data", data=data_handle, scope="shared.rsram")
+    scale = tvm.tir.decl_buffer((32, 32), "uint8", name="scale", data=scale_handle, scope="shared.rsram")
+    source = tvm.tir.decl_buffer((32, 32), "uint8", name="source", data=source_data, scope="global")
+    sink = tvm.tir.decl_buffer((32, 32), "uint8", name="sink", data=sink_data, scope="shared.asram")
+    declaration = tvm.tir.Var("mx_declaration", "int32")
+
+    def field_binding(role, offset):
+        return tvm.tir.Call(
+            "handle",
+            tvm.ir.Op.get("tl.mx_field_handle"),
+            [parent.data, tvm.tir.IntImm("int32", role)],
+            annotations={
+                "tl.mx_parent": parent,
+                "tl.mx_declaration": declaration,
+                "tl.mx_field_layout": layout,
+                "tl.mx_parent_layout": layout,
+                "tl.mx_field_offset": tvm.tir.IntImm("int64", offset),
+            },
+        )
+
+    body = tvm.tir.SeqStmt(
+        [
+            _dma_regions(_region(source, 1), _region(data, 2), unit="odma0"),
+            _dma_regions(
+                _region(scale, 1),
+                _region(sink, 2),
+                unit="odma1",
+                src_offset_byte=source_offset,
+            ),
+        ]
+    )
+    body = tvm.tir.LetStmt(
+        data.data,
+        field_binding(0, 0),
+        tvm.tir.DeclBuffer(
+            data,
+            tvm.tir.LetStmt(
+                scale.data,
+                field_binding(1, scale_offset),
+                tvm.tir.DeclBuffer(scale, body),
+            ),
+        ),
+    )
+    for buffer in reversed([parent, source, sink]):
+        body = tvm.tir.DeclBuffer(buffer, body)
+    function = (
+        tvm.tir.PrimFunc(
+            [parent_data, source_data, sink_data],
+            body,
+        )
+        .with_attr("global_symbol", "main")
+        .with_attr("tir.is_global_func", True)
+    )
+    mod = tvm.tir.transform.BindTarget(_target())(tvm.IRModule({"main": function}))
+    assert _call_lines(_apply(mod), "T.sunmmio_sync") == expected_syncs
+
+
 def test_predicated_store_synchronizes_condition_load():
     input_data = _pointer_var("input", dtype="int32", scope="global")
     mask_data = _pointer_var("mask", dtype="int32")

@@ -545,10 +545,6 @@ void AppendUniqueAccess(std::vector<UnitAccess> *accesses,
 bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
                              const MXViewMap &views,
                              arith::Analyzer *analyzer) {
-  bool no_extra_offsets = (!lhs.extra_byte_offset.defined() ||
-                           analyzer->CanProveEqual(lhs.extra_byte_offset, 0)) &&
-                          (!rhs.extra_byte_offset.defined() ||
-                           analyzer->CanProveEqual(rhs.extra_byte_offset, 0));
   auto left = views.find(lhs.buffer->data.get());
   auto right = views.find(rhs.buffer->data.get());
   if (left != views.end() || right != views.end()) {
@@ -557,11 +553,43 @@ bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
       return false;
     if (left == views.end() || right == views.end())
       return true;
+    auto normalize_field = [&](const UnitAccess &access,
+                               const MXViewInfo &info) {
+      if (!info.binding->annotations.count(kMXFieldLayout) ||
+          !info.binding->annotations.count(kMXFieldOffset)) {
+        return std::optional<SunmmioPhysicalRegion>();
+      }
+      const ffi::Any &offset_value =
+          info.binding->annotations.at(kMXFieldOffset);
+      int64_t field_offset = 0;
+      if (auto offset = offset_value.as<Integer>()) {
+        field_offset = offset.value().IntValue();
+      } else if (const auto *offset = offset_value.as<IntImmNode>()) {
+        field_offset = offset->value;
+      } else {
+        return std::optional<SunmmioPhysicalRegion>();
+      }
+      return NormalizeSunmmioLayoutPhysicalRegion(
+          BufferRegion(access.buffer, access.region),
+          Downcast<Layout>(info.binding->annotations.at(kMXFieldLayout)),
+          info.parent->data, field_offset, access.extra_byte_offset, analyzer);
+    };
+    std::optional<SunmmioPhysicalRegion> left_physical =
+        normalize_field(lhs, left->second);
+    std::optional<SunmmioPhysicalRegion> right_physical =
+        normalize_field(rhs, right->second);
+    if (left_physical && right_physical) {
+      return !CanProveSunmmioPhysicalRegionsDisjoint(*left_physical,
+                                                     *right_physical, analyzer);
+    }
+    bool no_extra_offsets =
+        (!lhs.extra_byte_offset.defined() ||
+         analyzer->CanProveEqual(lhs.extra_byte_offset, 0)) &&
+        (!rhs.extra_byte_offset.defined() ||
+         analyzer->CanProveEqual(rhs.extra_byte_offset, 0));
     if (left->second.field != right->second.field && no_extra_offsets)
       return false;
-    if (!no_extra_offsets)
-      return true;
-    return RegionIntersect(lhs.region, rhs.region);
+    return true;
   }
   if (!lhs.buffer->data.same_as(rhs.buffer->data)) {
     return false;

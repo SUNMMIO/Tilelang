@@ -106,6 +106,61 @@ NormalizeSunmmioPhysicalRegion(const tir::BufferRegion &region,
   return SunmmioPhysicalRegion{buffer->data, min_bit, max_bit};
 }
 
+std::optional<SunmmioPhysicalRegion> NormalizeSunmmioLayoutPhysicalRegion(
+    const tir::BufferRegion &region, const Layout &layout,
+    const tir::Var &storage_root, int64_t base_byte_offset,
+    const PrimExpr &extra_byte_offset, arith::Analyzer *analyzer) {
+  const tir::Buffer &buffer = region->buffer;
+  if (!analyzer || !layout.defined() ||
+      region->region.size() != buffer->shape.size() ||
+      layout->InputDim() != region->region.size() || layout->OutputDim() != 1 ||
+      buffer->dtype.is_void() || buffer->dtype.is_handle() ||
+      (buffer->elem_offset.defined() &&
+       !analyzer->CanProveEqual(buffer->elem_offset, 0))) {
+    return std::nullopt;
+  }
+
+  int64_t element_bits = static_cast<int64_t>(buffer->dtype.bits()) *
+                         static_cast<int64_t>(buffer->dtype.lanes());
+  if (element_bits <= 0 || base_byte_offset < 0) {
+    return std::nullopt;
+  }
+
+  Array<PrimExpr> indices;
+  ffi::Map<tir::Var, arith::IntSet> domains;
+  Array<PrimExpr> layout_vars = layout->GetForwardVars();
+  for (size_t i = 0; i < region->region.size(); ++i) {
+    const Range &range = region->region[i];
+    DataType index_dtype = layout_vars[i].dtype();
+    PrimExpr extent = tir::Cast(index_dtype, range->extent);
+    if (analyzer->CanProve(extent <= tir::make_zero(index_dtype))) {
+      return std::nullopt;
+    }
+    tir::Var index("layout_physical_region_index", index_dtype);
+    indices.push_back(index);
+    domains.Set(index, arith::IntSet::FromRange(Range::FromMinExtent(
+                           tir::Cast(index_dtype, range->min), extent)));
+  }
+
+  Array<PrimExpr> physical = layout->Forward(indices);
+  if (physical.size() != 1) {
+    return std::nullopt;
+  }
+  arith::IntSet element_set = arith::EvalSet(AsI64(physical[0]), domains);
+  PrimExpr eight = tir::make_const(DataType::Int(64), 8);
+  PrimExpr base_bits =
+      tir::make_const(DataType::Int(64), base_byte_offset) * eight;
+  PrimExpr extra_bits = extra_byte_offset.defined()
+                            ? AsI64(extra_byte_offset) * eight
+                            : tir::make_const(DataType::Int(64), 0);
+  PrimExpr bits = tir::make_const(DataType::Int(64), element_bits);
+  PrimExpr min_bit =
+      analyzer->Simplify(base_bits + extra_bits + element_set.min() * bits);
+  PrimExpr max_bit = analyzer->Simplify(base_bits + extra_bits +
+                                        (element_set.max() + 1) * bits);
+  return SunmmioPhysicalRegion{storage_root, min_bit, max_bit};
+}
+
 bool CanProveSunmmioPhysicalRegionsDisjoint(const SunmmioPhysicalRegion &lhs,
                                             const SunmmioPhysicalRegion &rhs,
                                             arith::Analyzer *analyzer) {

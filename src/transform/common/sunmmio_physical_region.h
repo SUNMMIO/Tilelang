@@ -20,6 +20,8 @@
 #ifndef TVM_TL_TRANSFORM_COMMON_SUNMMIO_PHYSICAL_REGION_H_
 #define TVM_TL_TRANSFORM_COMMON_SUNMMIO_PHYSICAL_REGION_H_
 
+#include "../../layout/layout.h"
+
 #include <tvm/arith/analyzer.h>
 #include <tvm/tir/stmt.h>
 
@@ -38,6 +40,11 @@ std::optional<SunmmioPhysicalRegion>
 NormalizeSunmmioPhysicalRegion(const tir::BufferRegion &region,
                                const PrimExpr &extra_byte_offset,
                                arith::Analyzer *analyzer);
+
+std::optional<SunmmioPhysicalRegion> NormalizeSunmmioLayoutPhysicalRegion(
+    const tir::BufferRegion &region, const Layout &layout,
+    const tir::Var &storage_root, int64_t base_byte_offset,
+    const PrimExpr &extra_byte_offset, arith::Analyzer *analyzer);
 
 bool CanProveSunmmioPhysicalRegionsDisjoint(const SunmmioPhysicalRegion &lhs,
                                             const SunmmioPhysicalRegion &rhs,
