@@ -530,9 +530,10 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
       return SunMMIOValue{ret_dtype, result_name, ret_type};
     }
     mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
-    mlir::suvm::SyncOp::create(
-        ctx_.builder, type.MakeDebugLoc("sunmmio_sync"),
-        mlir::suvm::SyncUnitsAttr::get(&ctx_.mlir_ctx, units));
+    if (units != (mlir::suvm::SyncUnits::vector | mlir::suvm::SyncUnits::rsram))
+      mlir::suvm::SyncOp::create(
+          ctx_.builder, type.MakeDebugLoc("sunmmio_sync"),
+          mlir::suvm::SyncUnitsAttr::get(&ctx_.mlir_ctx, units));
     ctx_.CompletePendingSyncUnits(units_mask);
     return SunMMIOValue{ret_dtype, result_name, ret_type};
   } else if (callee == "tl.dma_copy") {

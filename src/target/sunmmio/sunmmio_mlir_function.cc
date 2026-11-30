@@ -80,9 +80,10 @@ void SunmmioMlirFunction::EmitReturn() {
   SunmmioMlirContext::SyncUnitMask units_mask = ctx_.PendingSyncUnits();
   if (units_mask != SunmmioMlirContext::kNoSyncUnits) {
     mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
-    mlir::suvm::SyncOp::create(
-        ctx_.builder, type_.MakeDebugLoc("function_exit_sync"),
-        mlir::suvm::SyncUnitsAttr::get(&ctx_.mlir_ctx, units));
+    if (units != (mlir::suvm::SyncUnits::vector | mlir::suvm::SyncUnits::rsram))
+      mlir::suvm::SyncOp::create(
+          ctx_.builder, type_.MakeDebugLoc("function_exit_sync"),
+          mlir::suvm::SyncUnitsAttr::get(&ctx_.mlir_ctx, units));
     ctx_.CompletePendingSyncUnits(units_mask);
   }
   mlir::func::ReturnOp::create(ctx_.builder, type_.Loc());
