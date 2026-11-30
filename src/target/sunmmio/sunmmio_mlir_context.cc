@@ -65,6 +65,59 @@ void SunmmioMlirContext::CompletePendingSyncUnits(SyncUnitMask units) {
   mark_link_complete(mlir::suvm::SyncUnits::vlink, &pending_vlink_epoch);
 }
 
+SunmmioMlirContext::SyncUnitMask
+SunmmioMlirContext::PreparedMcastLinks() const {
+  SyncUnitMask links = kNoSyncUnits;
+  for (const PreparedMcastEpoch &prepared : prepared_mcast_epochs) {
+    links |= prepared.epoch.link;
+  }
+  return links;
+}
+
+SunmmioMlirContext::SyncUnitMask
+SunmmioMlirContext::PreparedMcastOdmas() const {
+  SyncUnitMask odmas = kNoSyncUnits;
+  for (const PreparedMcastEpoch &prepared : prepared_mcast_epochs) {
+    odmas |= prepared.epoch.sending_odma;
+  }
+  return odmas;
+}
+
+void SunmmioMlirContext::AddPreparedMcast(mlir::Value config,
+                                          PendingMcastEpoch epoch) {
+  ICHECK(config) << "cannot prepare a multicast without a config handle";
+  ICHECK_EQ((PreparedMcastLinks() & epoch.link), 0U)
+      << "cannot prepare two multicasts for the same link";
+  ICHECK_EQ((PreparedMcastOdmas() & epoch.sending_odma), 0U)
+      << "cannot prepare two multicasts for the same sending ODMA";
+  prepared_mcast_epochs.push_back({config, std::move(epoch)});
+}
+
+void SunmmioMlirContext::SubmitPreparedMcasts(mlir::Location loc) {
+  for (PreparedMcastEpoch &prepared : prepared_mcast_epochs) {
+    auto submit =
+        mlir::suvm::MulticastSubmitOp::create(builder, loc, prepared.config);
+    auto config =
+        prepared.config.getDefiningOp<mlir::suvm::MulticastConfigOp>();
+    ICHECK(config && llvm::succeeded(config.verify()))
+        << "tl.broadcast_ generated an invalid SUVM config";
+    ICHECK(llvm::succeeded(config.verifyWithDeviceArch(
+        mlir::suvm::symbolizeDeviceArch("a4e").value())))
+        << "tl.broadcast_ violates A4E multicast data-path constraints";
+    ICHECK(llvm::succeeded(submit.verify()))
+        << "prepared multicast generated an invalid submit";
+    AddPendingSyncOperation(submit.getOperation(), prepared.epoch.link);
+    std::optional<PendingMcastEpoch> *pending =
+        prepared.epoch.link == ToSyncUnitMask(mlir::suvm::SyncUnits::hlink)
+            ? &pending_hlink_epoch
+            : &pending_vlink_epoch;
+    ICHECK(!pending->has_value())
+        << "cannot submit a prepared multicast while its link is in flight";
+    *pending = std::move(prepared.epoch);
+  }
+  prepared_mcast_epochs.clear();
+}
+
 void SunmmioMlirContext::CloseCompletedMcastEpochs(SyncUnitMask links,
                                                    mlir::Location loc) {
   auto emit_epoch_barrier = [&](const PendingMcastEpoch &epoch) {

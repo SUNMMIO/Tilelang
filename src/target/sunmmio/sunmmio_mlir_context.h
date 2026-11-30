@@ -48,6 +48,11 @@ struct SunmmioMlirContext {
     mlir::Value dynamic_mask;
   };
 
+  struct PreparedMcastEpoch {
+    mlir::Value config;
+    PendingMcastEpoch epoch;
+  };
+
   mlir::MLIRContext mlir_ctx;
   mlir::OpBuilder builder;
   mlir::OwningOpRef<mlir::ModuleOp> module;
@@ -60,6 +65,7 @@ struct SunmmioMlirContext {
   PendingSyncState pending_sync_state;
   std::optional<PendingMcastEpoch> pending_hlink_epoch;
   std::optional<PendingMcastEpoch> pending_vlink_epoch;
+  std::vector<PreparedMcastEpoch> prepared_mcast_epochs;
 
   static SyncUnitMask ToSyncUnitMask(mlir::suvm::SyncUnits units) {
     return static_cast<SyncUnitMask>(units);
@@ -78,6 +84,10 @@ struct SunmmioMlirContext {
   SyncUnitMask PendingSyncUnits() const;
   bool HasPendingSyncUnits(SyncUnitMask units) const;
   void CompletePendingSyncUnits(SyncUnitMask units);
+  SyncUnitMask PreparedMcastLinks() const;
+  SyncUnitMask PreparedMcastOdmas() const;
+  void AddPreparedMcast(mlir::Value config, PendingMcastEpoch epoch);
+  void SubmitPreparedMcasts(mlir::Location loc);
   void CloseCompletedMcastEpochs(SyncUnitMask links, mlir::Location loc);
   void CompleteConsumedTileLoads(mlir::Operation *consumer);
 
@@ -145,6 +155,7 @@ struct SunmmioMlirContext {
     pending_sync_state.operations.clear();
     pending_hlink_epoch.reset();
     pending_vlink_epoch.reset();
+    prepared_mcast_epochs.clear();
     for_stack.clear();
     if_stack.clear();
     while_stack.clear();

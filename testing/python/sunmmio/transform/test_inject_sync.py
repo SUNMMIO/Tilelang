@@ -914,29 +914,31 @@ def test_repeated_unguarded_broadcasts_complete_each_collective():
     assert broadcast_indices[0] < sync_indices[0] < broadcast_indices[1] < sync_indices[1]
 
 
-def test_multicast_pre_barrier_completes_an_independent_link():
-    mod = _apply(
-        _make_module(
-            lambda src, dst: [
-                _broadcast_regions(
-                    _region_slice(src, 1, 0, 16),
-                    _region_slice(dst, 2, 0, 16),
-                    direction=0,
-                ),
-                _broadcast_regions(
-                    _region_slice(src, 1, 16, 16),
-                    _region_slice(dst, 2, 16, 16),
-                    direction=1,
-                ),
-            ]
-        )
+def test_independent_links_share_one_launch_batch():
+    mod = _make_module(
+        lambda src, dst: [
+            _broadcast_regions(
+                _region_slice(src, 1, 0, 16),
+                _region_slice(dst, 2, 0, 16),
+                direction=0,
+            ),
+            _broadcast_regions(
+                _region_slice(src, 1, 16, 16),
+                _region_slice(dst, 2, 16, 16),
+                direction=1,
+            ),
+        ]
     )
+    mod = tilelang.transform.ResolveSunmmioUnit()(mod)
+    mod = _apply(mod)
     lines = mod.script().splitlines()
-    assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(8)", "T.sunmmio_sync(16)"]
+    assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(24)"]
     broadcast_indices = [i for i, line in enumerate(lines) if "T.broadcast_" in line]
-    sync_indices = [i for i, line in enumerate(lines) if "T.sunmmio_sync" in line]
+    sync_index = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(24)" in line)
     assert not _call_lines(mod, "T.barrier_arrive_and_wait")
-    assert broadcast_indices[0] < sync_indices[0] < broadcast_indices[1] < sync_indices[1]
+    assert broadcast_indices[0] < broadcast_indices[1] < sync_index
+    assert "tl.comm_mcast_batch_end" not in lines[broadcast_indices[0]]
+    assert "tl.comm_mcast_batch_end" in lines[broadcast_indices[1]]
 
 
 def test_multicast_pre_barrier_completes_unrelated_odma():

@@ -53,14 +53,6 @@ template <typename OpType> void VerifyAsyncOp(OpType op, const char *callee) {
       << callee << " generated an invalid SUVM operation";
 }
 
-template <typename OpType>
-void VerifyA4EMulticastOp(OpType op, const char *callee) {
-  VerifyAsyncOp(op, callee);
-  ICHECK(llvm::succeeded(
-      op.verifyWithDeviceArch(mlir::suvm::symbolizeDeviceArch("a4e").value())))
-      << callee << " violates A4E multicast data-path constraints";
-}
-
 SunmmioMlirContext::SyncUnitMask MapSyncUnits(int64_t mask) {
   constexpr tl::SunmmioSyncUnits kKnownUnits =
       tl::kSunmmioSyncOdma0 | tl::kSunmmioSyncOdma1 | tl::kSunmmioSyncTc |
@@ -300,6 +292,9 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
                                    DataType ret_dtype,
                                    const SunMMIOType &ret_type) {
   SunmmioMlirType type(ctx_);
+  if (callee != "tl.broadcast_") {
+    ctx_.SubmitPreparedMcasts(type.MakeDebugLoc("broadcast_submit"));
+  }
   auto get_int_attr = [&](const char *key) -> std::optional<int64_t> {
     auto it = attrs.find(key);
     if (it == attrs.end()) {
@@ -803,6 +798,20 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     mlir::suvm::Unit sending_unit = require_odma_unit();
     SunmmioMlirContext::SyncUnitMask sending_odma =
         odma_sync_unit(sending_unit);
+    mlir::suvm::SyncUnits link = direction == mlir::suvm::McastDirection::row
+                                     ? mlir::suvm::SyncUnits::hlink
+                                     : mlir::suvm::SyncUnits::vlink;
+    SunmmioMlirContext::SyncUnitMask link_mask =
+        SunmmioMlirContext::ToSyncUnitMask(link);
+    if ((ctx_.PreparedMcastLinks() & link_mask) != 0 ||
+        (ctx_.PreparedMcastOdmas() & sending_odma) != 0) {
+      SunmmioMlirContext::SyncUnitMask prepared_links =
+          ctx_.PreparedMcastLinks();
+      ctx_.SubmitPreparedMcasts(type.MakeDebugLoc("broadcast_submit"));
+      emit_sync(prepared_links);
+      ctx_.CloseCompletedMcastEpochs(
+          prepared_links, type.MakeDebugLoc("multicast_post_barrier"));
+    }
     // Preserve the sending ODMA's single config slot, but allow this config to
     // overlap unrelated work before the pre-barrier drains all pending units.
     complete_mcast_using_odma(sending_odma);
@@ -817,17 +826,6 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     drain_pending_before_barrier();
     emit_planned_barrier_wait(barrier_key, participant_mask, candidates,
                               dynamic_participant_mask);
-    auto submit_op = mlir::suvm::MulticastSubmitOp::create(
-        ctx_.builder, type.MakeDebugLoc("broadcast_submit"),
-        config_op.getConfig());
-    VerifyA4EMulticastOp(config_op, "tl.broadcast_");
-    VerifyAsyncOp(submit_op, "tl.broadcast_");
-    mlir::suvm::SyncUnits link = direction == mlir::suvm::McastDirection::row
-                                     ? mlir::suvm::SyncUnits::hlink
-                                     : mlir::suvm::SyncUnits::vlink;
-    SunmmioMlirContext::SyncUnitMask link_mask =
-        SunmmioMlirContext::ToSyncUnitMask(link);
-    ctx_.AddPendingSyncOperation(submit_op.getOperation(), link_mask);
     SunmmioMlirContext::PendingMcastEpoch epoch{link_mask,
                                                 sending_odma,
                                                 false,
@@ -835,13 +833,10 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
                                                 participant_mask,
                                                 candidates,
                                                 dynamic_participant_mask};
-    std::optional<SunmmioMlirContext::PendingMcastEpoch> *pending_epoch =
-        direction == mlir::suvm::McastDirection::row
-            ? &ctx_.pending_hlink_epoch
-            : &ctx_.pending_vlink_epoch;
-    ICHECK(!pending_epoch->has_value())
-        << "cannot submit a multicast while the same link is in flight";
-    *pending_epoch = std::move(epoch);
+    ctx_.AddPreparedMcast(config_op.getConfig(), std::move(epoch));
+    if (get_bool_attr(SunMMIOCallAttrKey::kMcastBatchEnd).value_or(true)) {
+      ctx_.SubmitPreparedMcasts(type.MakeDebugLoc("broadcast_submit"));
+    }
 
     return SunMMIOValue{ret_dtype, result_name, ret_type};
   } else if (callee == "tl.mma_sunmmio") {

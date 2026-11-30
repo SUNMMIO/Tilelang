@@ -523,6 +523,7 @@ struct UnitAccess {
   bool write{false};
   AccessProducerKind producer_kind{AccessProducerKind::kAsync};
   SunmmioSyncUnits units{kSunmmioSyncNone};
+  SunmmioSyncUnits resource_units{kSunmmioSyncNone};
   PrimExpr extra_byte_offset;
 };
 
@@ -532,7 +533,7 @@ bool SameUnitAccess(const UnitAccess &lhs, const UnitAccess &rhs) {
                       StructuralEqual()(lhs.buffer, rhs.buffer));
   return same_buffer && StructuralEqual()(lhs.region, rhs.region) &&
          lhs.write == rhs.write && lhs.producer_kind == rhs.producer_kind &&
-         lhs.units == rhs.units &&
+         lhs.units == rhs.units && lhs.resource_units == rhs.resource_units &&
          ((!lhs.extra_byte_offset.defined() &&
            !rhs.extra_byte_offset.defined()) ||
           (lhs.extra_byte_offset.defined() && rhs.extra_byte_offset.defined() &&
@@ -866,12 +867,18 @@ private:
     return SeqStmt::Flatten(Array<Stmt>{std::move(stmt), MakeSync(units)});
   }
 
-  static UnitAccess MakeRegionAccess(const BufferRegion &region, bool write,
-                                     AccessProducerKind kind,
-                                     SunmmioSyncUnits units,
-                                     PrimExpr extra_byte_offset = PrimExpr()) {
-    return {region->buffer, region->region, write,
-            kind,           units,          std::move(extra_byte_offset)};
+  static UnitAccess
+  MakeRegionAccess(const BufferRegion &region, bool write,
+                   AccessProducerKind kind, SunmmioSyncUnits units,
+                   PrimExpr extra_byte_offset = PrimExpr(),
+                   SunmmioSyncUnits resource_units = kSunmmioSyncNone) {
+    return {region->buffer,
+            region->region,
+            write,
+            kind,
+            units,
+            resource_units == kSunmmioSyncNone ? units : resource_units,
+            std::move(extra_byte_offset)};
   }
 
   static SunmmioSyncUnits OdmaUnits(const CallNode *call) {
@@ -948,13 +955,14 @@ private:
           << "tl.broadcast_ requires a constant row/column direction";
       SunmmioSyncUnits units =
           direction->value == 0 ? kSunmmioSyncHlink : kSunmmioSyncVlink;
+      SunmmioSyncUnits sending_odma = OdmaUnits(call);
       accesses->push_back(MakeRegionAccess(
           NormalizeToBufferRegion(call->args[kBroadcastArgSrc]), false,
           AccessProducerKind::kAsync, units,
-          call->args[kBroadcastArgSrcOffsetByte]));
+          call->args[kBroadcastArgSrcOffsetByte], sending_odma));
       accesses->push_back(MakeRegionAccess(
           NormalizeToBufferRegion(call->args[kBroadcastArgDst]), true,
-          AccessProducerKind::kAsync, units));
+          AccessProducerKind::kAsync, units, PrimExpr(), sending_odma));
       return true;
     }
     return false;
@@ -1148,10 +1156,20 @@ private:
         if (active_summary_) {
           active_summary_->forced_units |= kAllUnits;
         }
-        // SUVM codegen emits multicast config followed by its pre-barrier and
-        // submit. The barrier contract requires every older async transfer to
-        // be complete, regardless of buffer overlap or hardware unit.
-        required |= DrainPending();
+        const auto *direction =
+            call->args[kBroadcastArgDirection].as<IntImmNode>();
+        ICHECK(direction);
+        SunmmioSyncUnits link =
+            direction->value == 0 ? kSunmmioSyncHlink : kSunmmioSyncVlink;
+        SunmmioSyncUnits sending_odma = OdmaUnits(call);
+        for (const UnitAccess &pending : pending_) {
+          bool pending_link = (pending.units & kLinkUnits) != 0;
+          if (!pending_link || (pending.units & link) != 0 ||
+              (pending.resource_units & sending_odma) != 0) {
+            required |= pending.units;
+          }
+        }
+        CompleteUnits(required);
       }
       if (call->op.same_as(device_lib())) {
         if (active_summary_) {
@@ -1421,6 +1439,53 @@ private:
   }
 
   std::vector<UnitAccess> pending_;
+};
+
+class MarkMulticastBatchesRewriter : public StmtMutator {
+private:
+  static bool IsBroadcast(const Stmt &stmt) {
+    const auto *evaluate = stmt.as<EvaluateNode>();
+    const auto *call = evaluate ? evaluate->value.as<CallNode>() : nullptr;
+    return call && call->op.same_as(broadcast_());
+  }
+
+  static Stmt SetBatchEnd(const Stmt &stmt, bool is_end) {
+    const auto *evaluate = stmt.as<EvaluateNode>();
+    ICHECK(evaluate);
+    Call call = Downcast<Call>(evaluate->value);
+    auto *node = call.CopyOnWrite();
+    if (is_end) {
+      node->annotations.Set(kCommMcastBatchEndAttr, Integer(1));
+    } else {
+      node->annotations.erase(kCommMcastBatchEndAttr);
+    }
+    return Evaluate(std::move(call), evaluate->span);
+  }
+
+  Stmt VisitStmt_(const EvaluateNode *op) final {
+    Stmt stmt = StmtMutator::VisitStmt_(op);
+    return IsBroadcast(stmt) ? SetBatchEnd(stmt, true) : stmt;
+  }
+
+  Stmt VisitStmt_(const SeqStmtNode *op) final {
+    Array<Stmt> sequence;
+    for (const Stmt &stmt : op->seq) {
+      Stmt rewritten = VisitStmt(stmt);
+      if (const auto *nested = rewritten.as<SeqStmtNode>()) {
+        for (const Stmt &child : nested->seq) {
+          sequence.push_back(child);
+        }
+      } else {
+        sequence.push_back(rewritten);
+      }
+    }
+    for (size_t i = 0; i + 1 < sequence.size(); ++i) {
+      if (IsBroadcast(sequence[i]) && IsBroadcast(sequence[i + 1])) {
+        sequence.Set(i, SetBatchEnd(sequence[i], false));
+      }
+    }
+    return SeqStmt::Flatten(sequence);
+  }
 };
 
 class InjectBroadcastBarriersRewriter : public StmtMutator {
@@ -1907,6 +1972,8 @@ PrimFunc RewriteSunmmioSync(PrimFunc func, arith::Analyzer *analyzer) {
   func.CopyOnWrite()->body = inject_barriers(func->body);
   InjectUnitSyncRewriter inject_unit_sync(analyzer);
   func.CopyOnWrite()->body = inject_unit_sync(func->body);
+  MarkMulticastBatchesRewriter mark_mcast_batches;
+  func.CopyOnWrite()->body = mark_mcast_batches(func->body);
   InitReusableBarriersRewriter init_barriers;
   func.CopyOnWrite()->body = init_barriers(func->body);
   return func;

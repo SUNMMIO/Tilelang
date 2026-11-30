@@ -210,7 +210,7 @@ def test_broadcast_dynamic_row_mask_uses_one_barrier_id(tmp_path):
     assert any("suvm.sync" in line and "hlink" in line for line in lines)
 
 
-def test_independent_row_col_broadcasts_complete_separately(tmp_path):
+def test_independent_row_col_broadcasts_share_launch_batch(tmp_path):
     def make_rsram_buffer(name):
         elem_ty = tvm.ir.PrimType("bfloat16")
         data = tvm.tir.Var(
@@ -249,19 +249,19 @@ def test_independent_row_col_broadcasts_complete_separately(tmp_path):
         opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
     )
     sync_lines = [line for line in src.splitlines() if "suvm.sync" in line]
-    assert len(sync_lines) == 2
-    assert "hlink" in sync_lines[0]
-    assert "vlink" not in sync_lines[0]
-    assert "vlink" in sync_lines[1]
-    assert "hlink" not in sync_lines[1]
+    assert len(sync_lines) == 1
+    assert "hlink" in sync_lines[0] and "vlink" in sync_lines[0]
     assert src.count("suvm.mcast.config") == 2
     assert src.count("suvm.mcast.submit") == 2
     assert src.count("suvm.barrier.init") == 2
     assert src.count("suvm.barrier.arrive_and_wait") == 4
     lines = src.splitlines()
+    config_indices = [i for i, line in enumerate(lines) if "suvm.mcast.config" in line]
+    pre_barriers = [i for i, line in enumerate(lines) if "suvm.barrier.arrive_and_wait" in line][:2]
     submit_indices = [i for i, line in enumerate(lines) if "suvm.mcast.submit" in line]
-    sync_indices = [i for i, line in enumerate(lines) if "suvm.sync" in line]
-    assert submit_indices[0] < sync_indices[0] < submit_indices[1] < sync_indices[1]
+    sync_index = next(i for i, line in enumerate(lines) if "suvm.sync" in line)
+    assert max(config_indices) < max(pre_barriers) < min(submit_indices)
+    assert submit_indices[0] < submit_indices[1] < sync_index
 
 
 @pytest.mark.parametrize("control_kind", ["if", "for", "while"])

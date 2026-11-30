@@ -24,6 +24,7 @@ SunmmioMlirContext::SyncUnitMask LinkUnits() {
 }
 
 void CloseMcastEpochsAtBoundary(SunmmioMlirContext *ctx, mlir::Location loc) {
+  ctx->SubmitPreparedMcasts(loc);
   if (!ctx->pending_hlink_epoch && !ctx->pending_vlink_epoch) {
     return;
   }
@@ -60,6 +61,7 @@ bool SameEpoch(
 
 void CloseCompletedEpochsBeforeControl(SunmmioMlirContext *ctx,
                                        mlir::Location loc) {
+  ctx->SubmitPreparedMcasts(loc);
   SunmmioMlirContext::SyncUnitMask completed = SunmmioMlirContext::kNoSyncUnits;
   for (const auto *epoch :
        {&ctx->pending_hlink_epoch, &ctx->pending_vlink_epoch}) {
@@ -86,6 +88,7 @@ void VerifyPreservedEpochs(
     const std::optional<SunmmioMlirContext::PendingMcastEpoch> &hlink,
     const std::optional<SunmmioMlirContext::PendingMcastEpoch> &vlink,
     mlir::Location loc) {
+  ctx->SubmitPreparedMcasts(loc);
   if (!hlink && !vlink) {
     CloseMcastEpochsAtBoundary(ctx, loc);
     return;

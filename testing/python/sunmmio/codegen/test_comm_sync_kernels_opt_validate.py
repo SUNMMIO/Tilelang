@@ -585,7 +585,7 @@ def test_sync_mma_kernel_codegen_validates_with_npuir_opt(tmp_path):
     assert all(unit not in final_sync for unit in ("odma1", "tc", "vector", "rsram"))
 
 
-def test_multicast_barriers_complete_all_pending_async_before_wait(tmp_path):
+def test_multicast_batch_submits_both_links_before_independent_tc(tmp_path):
     src = _validate_kernel(
         independent_mcast_mma_kernel(),
         tmp_path,
@@ -594,6 +594,7 @@ def test_multicast_barriers_complete_all_pending_async_before_wait(tmp_path):
         opt_args=STRICT_OPT_ARGS,
     )
     lines = src.splitlines()
+    config_indices = [i for i, line in enumerate(lines) if "suvm.mcast.config" in line]
     submit_indices = [i for i, line in enumerate(lines) if "suvm.mcast.submit" in line]
     mma_indices = [i for i, line in enumerate(lines) if "suvm.tc.mma" in line]
     barrier_indices = [i for i, line in enumerate(lines) if "suvm.barrier.arrive_and_wait" in line]
@@ -601,9 +602,10 @@ def test_multicast_barriers_complete_all_pending_async_before_wait(tmp_path):
     vlink_sync = next(i for i, line in enumerate(lines) if "suvm.sync" in line and "vlink" in line)
     tc_sync_indices = [i for i, line in enumerate(lines) if "suvm.sync" in line and "tc" in line]
     assert len(submit_indices) == 2
-    assert submit_indices[0] < hlink_sync < submit_indices[1] < min(mma_indices)
+    assert max(config_indices) < max(barrier_indices[:2]) < min(submit_indices)
+    assert submit_indices[0] < submit_indices[1] < min(mma_indices) < hlink_sync
     assert max(mma_indices) < max(tc_sync_indices) < vlink_sync
-    assert any(hlink_sync < index < submit_indices[1] for index in barrier_indices)
+    assert any(index > hlink_sync for index in barrier_indices)
     assert any(index > vlink_sync for index in barrier_indices)
 
 
