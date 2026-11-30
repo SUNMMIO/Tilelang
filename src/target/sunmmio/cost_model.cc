@@ -45,6 +45,7 @@ struct VectorCoreCost {
     kAddSubFlops = 1,
     kMinMaxFlops = 1,
     kCastFlops = 1,
+    kAbsFlops = 1,
     kExp2Flops = 3,
     kBitwiseAndFlops = 1,
     kCompareFlops = 1,
@@ -54,6 +55,7 @@ struct VectorCoreCost {
     kConstantMaterializeFlops = 1,
     kReduceMinMaxFlops = 1,
     kReduceSumFlops = 3,
+    kScalarTileReadCycles = 1,
     kFlopsPerCycle = 250,
   };
 };
@@ -184,6 +186,9 @@ private:
   void VisitExpr_(const CallNode *op) final {
     if (op->op.same_as(Op::Get("tir.exp2"))) {
       flops_ += VectorCoreCost::kExp2Flops;
+      StmtExprVisitor::VisitExpr(op->args[0]);
+    } else if (op->op.same_as(Op::Get("tir.fabs"))) {
+      flops_ += VectorCoreCost::kAbsFlops;
       StmtExprVisitor::VisitExpr(op->args[0]);
     } else if (op->op.same_as(Op::Get("tir.if_then_else"))) {
       StmtExprVisitor::VisitExpr(op->args[0]);
@@ -635,8 +640,14 @@ double CostModel::EstimateVectorCoreDelay(const tir::Stmt &stmt) {
    * - generic cross-stmt expression reuse is intentionally not modeled yet
    */
   VectorCoreFlopAnalyzer analyzer;
-  return std::ceil(analyzer.Analyze(stmt) /
-                   static_cast<int>(VectorCoreCost::kFlopsPerCycle));
+  double delay = std::ceil(analyzer.Analyze(stmt) /
+                           static_cast<int>(VectorCoreCost::kFlopsPerCycle));
+  // A standalone scalar command reads the destination tile before updating a
+  // lane. A store inside T.Tiles is already part of a vector command.
+  if (stmt.as<BufferStoreNode>()) {
+    delay += VectorCoreCost::kScalarTileReadCycles;
+  }
+  return delay;
 }
 
 double CostModel::EstimateDelay(DeviceType device_type, const tir::Stmt &stmt) {

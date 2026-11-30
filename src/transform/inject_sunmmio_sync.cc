@@ -45,6 +45,7 @@
 #include "../op/comm.h"
 #include "../op/utils.h"
 #include "../target/sunmmio_utils.h"
+#include "common/attr.h"
 #include "common/mx_view.h"
 
 namespace tvm {
@@ -462,6 +463,7 @@ struct UnitAccess {
   bool write{false};
   AccessProducerKind producer_kind{AccessProducerKind::kAsync};
   SunmmioSyncUnits units{kSunmmioSyncNone};
+  bool whole_storage{false};
 };
 
 bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
@@ -476,10 +478,16 @@ bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
       return true;
     if (left->second.field != right->second.field)
       return false;
+    if (lhs.whole_storage || rhs.whole_storage) {
+      return lhs.write || rhs.write;
+    }
     return RegionIntersect(lhs.region, rhs.region);
   }
   if (!lhs.buffer->data.same_as(rhs.buffer->data)) {
     return false;
+  }
+  if (lhs.whole_storage || rhs.whole_storage) {
+    return lhs.write || rhs.write;
   }
   if (lhs.buffer.same_as(rhs.buffer) ||
       StructuralEqual()(lhs.buffer, rhs.buffer)) {
@@ -835,13 +843,31 @@ private:
     if (op->predicate.defined()) {
       CollectTileLoads(op->predicate.value(), &accesses);
     }
+    bool scalar_rsram = !in_tiles_ &&
+                        op->buffer.scope() == kSunmmioScopeRSRAM &&
+                        op->buffer->dtype.is_scalar();
+    if (scalar_rsram) {
+      for (UnitAccess &access : accesses) {
+        access.whole_storage = true;
+      }
+      // Replacing one lane requires loading the old destination tile first.
+      accesses.push_back({op->buffer,
+                          {},
+                          false,
+                          AccessProducerKind::kTileLoad,
+                          kTileMemoryUnits,
+                          true});
+    }
     if (IsRsramBuffer(op->buffer)) {
       Region region;
-      for (const PrimExpr &index : op->indices) {
-        region.push_back(Range::FromMinExtent(index, 1));
+      if (!scalar_rsram) {
+        for (const PrimExpr &index : op->indices) {
+          region.push_back(Range::FromMinExtent(index, 1));
+        }
       }
       accesses.push_back({op->buffer, std::move(region), true,
-                          AccessProducerKind::kTileStore, kTileMemoryUnits});
+                          AccessProducerKind::kTileStore, kTileMemoryUnits,
+                          scalar_rsram});
     }
     SunmmioSyncUnits required = ProcessAccesses(accesses);
     return PrependSync(StmtMutator::VisitStmt_(op), required);
@@ -942,7 +968,10 @@ private:
     }
     RecordAccesses(header_loads);
     SunmmioSyncUnits header_units = PendingUnits();
+    bool parent_in_tiles = in_tiles_;
+    in_tiles_ |= op->annotations.count(tl::attr::tile_scope_entry) != 0;
     Stmt body = VisitStmt(op->body);
+    in_tiles_ = parent_in_tiles;
     body = AppendSync(std::move(body), DrainPending());
     pending_.clear();
     Stmt loop = For(op->loop_var, op->min, op->extent, op->kind, body,
@@ -967,6 +996,7 @@ private:
   }
 
   std::vector<UnitAccess> pending_;
+  bool in_tiles_{false};
 };
 
 class InjectBroadcastBarriersRewriter : public StmtMutator {

@@ -13,6 +13,7 @@
 #include "common/sunmmio_pipeline_utils.h"
 #include "sunmmio_pipeline_planning/mx_pipeline.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
+#include "sunmmio_pipeline_planning/storage_versioning.h"
 #include "tir/transforms/ir_utils.h"
 #include "tvm/ir/attrs.h"
 #include "tvm/ir/expr.h"
@@ -104,10 +105,27 @@ public:
     }
   }
 
-  static Stmt Substitute(PrimFunc &f) {
+  static Stmt Substitute(PrimFunc &f, bool &isolated_scalar_fallbacks,
+                         const Var &pending_slot,
+                         std::optional<std::string> &version_error) {
     SunmmioILPMultiVersionBufferRewriter substituter(f);
     // collect used_buffers and iterations
     substituter.VisitStmt(f->body);
+    substituter.pending_slot_ = pending_slot;
+    if (!substituter.remap_owners_.empty()) {
+      PipelineStorageVersioning storage(f, /*ilp=*/true, /*planned=*/true);
+      version_error = storage.Validate(substituter.remap_owners_);
+      if (version_error) {
+        return f->body;
+      }
+      for (const Buffer &buffer : substituter.versioned_buffers_) {
+        if (storage.IsOrdinaryRsram(buffer)) {
+          substituter.ordinary_axes_.insert(buffer.get());
+        }
+      }
+    }
+    isolated_scalar_fallbacks = ScalarPipelineFallbackIsolation::Prove(
+        f, substituter.versioned_buffers_);
     substituter.replace_flag = true;
 
     for (auto &buffer : substituter.versioned_buffers_) {
@@ -212,7 +230,7 @@ private:
   Array<PrimExpr> AddDefaultRuntimeAxes(const Buffer &buffer,
                                         Array<PrimExpr> indices) const {
     if (HasVersionAxis(buffer)) {
-      indices.insert(indices.begin(), Integer(0));
+      indices.insert(indices.begin(), SlotPlaceholder(buffer));
     }
     return indices;
   }
@@ -220,9 +238,15 @@ private:
   Array<Range> AddDefaultRuntimeAxes(const Buffer &buffer,
                                      Array<Range> ranges) const {
     if (HasVersionAxis(buffer)) {
-      ranges.insert(ranges.begin(), Range::FromMinExtent(0, 1));
+      ranges.insert(ranges.begin(),
+                    Range::FromMinExtent(SlotPlaceholder(buffer), 1));
     }
     return ranges;
+  }
+
+  PrimExpr SlotPlaceholder(const Buffer &buffer) const {
+    return ordinary_axes_.count(buffer.get()) ? PrimExpr(pending_slot_)
+                                              : PrimExpr(Integer(0));
   }
 
   Buffer makeRuntimeBuffer(const Buffer &buffer, int num_version,
@@ -296,6 +320,13 @@ private:
           runtime_buffers_anno, versioned_buffers_anno, banked_buffers,
           iterations);
       if (!replace_flag) {
+        Array<Buffer> remaps = runtime_buffers;
+        for (const Buffer &buffer : banked_buffers) {
+          AppendUniqueBuffer(&remaps, buffer);
+        }
+        if (!remaps.empty()) {
+          remap_owners_.emplace(op, std::move(remaps));
+        }
         for (const Buffer &buffer : runtime_buffers) {
           AppendUniqueBuffer(&versioned_buffers_, buffer);
           version_axis_buffers_.insert(buffer.get());
@@ -539,6 +570,12 @@ private:
 
   PrimExpr VisitExpr_(const BufferLoadNode *op) final {
     auto load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
+    if (op->predicate) {
+      auto predicate = VisitExpr(op->predicate.value());
+      if (!predicate.same_as(op->predicate.value())) {
+        load.CopyOnWrite()->predicate = predicate;
+      }
+    }
     if (!replace_flag) {
       return load;
     }
@@ -546,7 +583,7 @@ private:
     if (buffer_remap_.count(buffer)) {
       auto new_buffer = buffer_remap_[load->buffer];
       auto indices = AddDefaultRuntimeAxes(buffer, load->indices);
-      return BufferLoad(new_buffer, indices);
+      return BufferLoad(new_buffer, indices, load->predicate, load->span);
     }
     auto expr = StmtExprMutator::VisitExpr_(op);
     return expr;
@@ -554,6 +591,12 @@ private:
 
   Stmt VisitStmt_(const BufferStoreNode *op) final {
     auto store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
+    if (op->predicate) {
+      auto predicate = VisitExpr(op->predicate.value());
+      if (!predicate.same_as(op->predicate.value())) {
+        store.CopyOnWrite()->predicate = predicate;
+      }
+    }
     if (!replace_flag) {
       return store;
     }
@@ -561,7 +604,8 @@ private:
     if (buffer_remap_.count(buffer)) {
       auto new_buffer = buffer_remap_[store->buffer];
       auto indices = AddDefaultRuntimeAxes(buffer, store->indices);
-      return BufferStore(new_buffer, store->value, indices);
+      return BufferStore(new_buffer, store->value, indices, store->predicate,
+                         store->span);
     }
     return store;
   }
@@ -588,8 +632,13 @@ private:
       }
 
       Buffer new_buffer = buffer_remap_[original_buffer];
+      Array<Range> rewritten_ranges;
+      for (const Range &range : original_region->GetRanges()) {
+        rewritten_ranges.push_back(Range::FromMinExtent(
+            VisitExpr(range->min), VisitExpr(range->extent)));
+      }
       Array<Range> new_ranges =
-          AddDefaultRuntimeAxes(original_buffer, original_region->GetRanges());
+          AddDefaultRuntimeAxes(original_buffer, std::move(rewritten_ranges));
 
       Array<PrimExpr> new_args;
       new_args.push_back(BufferLoad(new_buffer, [new_ranges]() {
@@ -604,7 +653,8 @@ private:
         new_args.push_back(r->extent);
       }
 
-      return Call(DataType::Handle(), RegionOp::Get(), new_args);
+      return Call(DataType::Handle(), RegionOp::Get(), new_args,
+                  op->annotations, op->span);
     }
     auto expr = StmtExprMutator::VisitExpr_(op);
     return expr;
@@ -623,6 +673,9 @@ private:
   }
 
   Array<Buffer> versioned_buffers_;
+  PipelineBufferRemaps remap_owners_;
+  std::unordered_set<const BufferNode *> ordinary_axes_;
+  Var pending_slot_;
   int iterations_ = -1;
   bool replace_flag = false;
   Map<Buffer, Buffer> buffer_remap_;
@@ -729,10 +782,27 @@ private:
     return replaced_loop_var_ - pipeline_loop_->min;
   }
 
+  int AccessIterOffset(const BufferRegion &region) const {
+    arith::Analyzer analyzer;
+    if (region->buffer.scope() == kSunmmioScopeRSRAM &&
+        VersionAxis(region->buffer) >= 0) {
+      auto offset = TryDetectPipelineIterOffsetFromRegion(
+          region, pipeline_loop_->loop_var, &analyzer);
+      ICHECK(offset) << "Unknown logical iteration for versioned RSRAM access";
+      return *offset;
+    }
+    return DetectPipelineIterOffsetFromRegion(region, pipeline_loop_->loop_var,
+                                              &analyzer);
+  }
+
   PrimExpr EffectiveVersionExpr(const Buffer &buffer,
                                 int access_iter_offset = 0) const {
     if (!version_axis_buffers_.count(buffer.get())) {
       return Integer(0);
+    }
+    if (buffer.scope() == kSunmmioScopeRSRAM) {
+      ICHECK_GE(current_stmt_id_, 0);
+      ICHECK(replaced_loop_var_.defined());
     }
     PrimExpr logical_iter = LogicalIterExpr() + access_iter_offset;
     if (banked_buffers_.count(buffer.get())) {
@@ -888,10 +958,8 @@ private:
   PrimExpr RewriteRegionExpr(const Call &call) {
     RegionOp original_region(call->args);
     Buffer original_buffer = original_region->GetBuffer();
-    arith::Analyzer analyzer;
-    int access_iter_offset = DetectPipelineIterOffsetFromRegion(
-        BufferRegion(original_buffer, original_region->GetRanges()),
-        pipeline_loop_->loop_var, &analyzer);
+    int access_iter_offset = AccessIterOffset(
+        BufferRegion(original_buffer, original_region->GetRanges()));
     Buffer target_buffer = original_buffer;
     if (rewritten_buffers_.count(original_buffer.get())) {
       int access_mask = original_region->GetAccessMask();
@@ -937,10 +1005,8 @@ private:
     for (const PrimExpr &index : op->indices) {
       original_ranges.push_back(Range::FromMinExtent(index, 1));
     }
-    arith::Analyzer analyzer;
-    int access_iter_offset = DetectPipelineIterOffsetFromRegion(
-        BufferRegion(op->buffer, original_ranges), pipeline_loop_->loop_var,
-        &analyzer);
+    int access_iter_offset =
+        AccessIterOffset(BufferRegion(op->buffer, original_ranges));
     int prev_stmt_id = current_stmt_id_;
     current_stmt_id_ = logical_stmt_cursor_;
     logical_stmt_cursor_ += 1;
@@ -974,10 +1040,8 @@ private:
         original_ranges.push_back(Range::FromMinExtent(index, 1));
       }
     }
-    arith::Analyzer analyzer;
-    int access_iter_offset = DetectPipelineIterOffsetFromRegion(
-        BufferRegion(op->buffer, original_ranges), pipeline_loop_->loop_var,
-        &analyzer);
+    int access_iter_offset =
+        AccessIterOffset(BufferRegion(op->buffer, original_ranges));
     int prev_stmt_id = current_stmt_id_;
     current_stmt_id_ = logical_stmt_cursor_;
     logical_stmt_cursor_ += 1;
@@ -1045,9 +1109,11 @@ private:
 
 class SunmmioILPPipelineInjector : public StmtExprMutator {
 public:
-  static Stmt Inject(const PrimFunc &func, const MXPipelineSlots &mx_slots) {
+  static Stmt Inject(const PrimFunc &func, const MXPipelineSlots &mx_slots,
+                     const Var &pending_slot) {
     auto global_symbol = func->GetAttr<String>(tvm::attr::kGlobalSymbol);
-    SunmmioILPPipelineInjector injector(global_symbol, func, mx_slots);
+    SunmmioILPPipelineInjector injector(global_symbol, func, mx_slots,
+                                        pending_slot);
     for (const auto &kv : func->buffer_map) {
       const Buffer &buffer = kv.second;
       injector.buffer_data_to_buffer_.Set(buffer->data, buffer);
@@ -1058,9 +1124,10 @@ public:
 private:
   explicit SunmmioILPPipelineInjector(Optional<String> global_symbol,
                                       const PrimFunc &f,
-                                      const MXPipelineSlots &mx_slots)
+                                      const MXPipelineSlots &mx_slots,
+                                      const Var &pending_slot)
       : global_symbol_(std::move(global_symbol)), traverser_(f),
-        mx_slots_(mx_slots) {
+        mx_slots_(mx_slots), pending_slot_(pending_slot) {
     traverser_.clear();
   }
 
@@ -1113,6 +1180,8 @@ private:
       }
       For sequential = for_node;
       sequential.CopyOnWrite()->annotations = annotations;
+      sequential = Downcast<For>(
+          ResolveSequentialPipelineSlot::Substitute(sequential, pending_slot_));
       return MakePipelineFallback(sequential, "ilp", "inject", reason,
                                   emit_warning);
     };
@@ -1479,6 +1548,7 @@ private:
   Optional<String> global_symbol_;
   ASTTraverser traverser_;
   const MXPipelineSlots &mx_slots_;
+  Var pending_slot_;
 };
 
 class ResidentPingPongInitializer : public StmtMutator {
@@ -1562,16 +1632,34 @@ tvm::transform::Pass InjectSunmmioPipelineILP() {
     const PrimFunc &original = f;
     try {
       PrimFunc candidate = f;
+      Var pending_slot("pending_pipeline_slot", DataType::Int(32));
+      std::optional<std::string> version_error;
+      bool isolated_scalar_fallbacks = false;
+      Stmt versioned = SunmmioILPMultiVersionBufferRewriter::Substitute(
+          candidate, isolated_scalar_fallbacks, pending_slot, version_error);
+      if (version_error) {
+        return MakePipelineFunctionFallback(
+            original,
+            PipelineDiagnostic{false, "ilp", "inject_validation",
+                               "invalid_versioned_access", *version_error});
+      }
       auto *fptr = candidate.CopyOnWrite();
-      fptr->body = SunmmioILPMultiVersionBufferRewriter::Substitute(candidate);
+      fptr->body = std::move(versioned);
       fptr->body = ResidentPingPongInitializer::Substitute(fptr->body);
       MXPipelineSlots mx_slots(candidate);
       mx_slots.Allocate(&candidate);
       fptr = candidate.CopyOnWrite();
-      fptr->body = SunmmioILPPipelineInjector::Inject(candidate, mx_slots);
+      fptr->body =
+          SunmmioILPPipelineInjector::Inject(candidate, mx_slots, pending_slot);
+      if (PendingPipelineSlotFinder::Exists(fptr->body, pending_slot)) {
+        return MakePipelineFunctionFallback(
+            original, PipelineDiagnostic{false, "ilp", "inject_validation",
+                                         "invalid_versioned_access",
+                                         "unresolved RSRAM version slot"});
+      }
       fptr->body = ConvertSSA(std::move(fptr->body));
-      Optional<String> disallowed =
-          PipelineFallbackValidator::FindDisallowed(fptr->body);
+      Optional<String> disallowed = PipelineFallbackValidator::FindDisallowed(
+          fptr->body, isolated_scalar_fallbacks);
       if (disallowed) {
         return MakePipelineFunctionFallback(
             original, PipelineDiagnostic{false, "ilp", "inject_validation",
