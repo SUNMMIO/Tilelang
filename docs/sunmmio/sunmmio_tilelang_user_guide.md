@@ -776,7 +776,7 @@ ODMA transpose is asynchronous. The compiler inserts synchronization before a de
 **`T.Tiles`**
 
 ```python
-for i, j in T.Tiles(domain, parallel=False, unroll=None):
+for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, max_tile_elements=None):
     ...
 ```
 
@@ -784,7 +784,9 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None):
 
 - `domain`: logical loop domain. The recommended form is an explicit shape, such as `[block_M, block_N]`. A buffer can also be passed, meaning `buffer.shape` is used.
 - `parallel`: whether to declare that there is no cross-iteration dependency between different tile iterations. The default is `False`.
-- `unroll`: optional best-effort loop-unroll tuning hint. Supported values are `1`, `2`, `4`, `8`, and `16`; the default `None` emits no hint. It is forwarded only when `T.Tiles` is legalized to a native tile loop. If TileView planning falls back to scalar loops, the compiler drops the hint and emits a diagnostic. When tile-loop fusion combines multiple scopes, unset hints are ignored and the smallest explicit factor is retained.
+- `unroll` requests loop unrolling by a factor of `1`, `2`, `4`, `8`, or `16`. A single factor applies to the outermost loop. A tuple gives one factor per logical axis. For example, `unroll=(None, 4)` leaves the first axis unspecified and requests four iterations on the second.
+- `unroll_and_jam` requests unrolling with fusion of the inner loops. It accepts the same factors and tuples as `unroll`. When scopes fuse, the compiler takes the smallest explicit factor for each hint on each shared loop. Scalar fallback drops both hints.
+- `max_tile_elements` sets a positive upper bound for the number of elements in an inferred execution tile. By default, planning uses the number of BF16 elements in a register. A larger bound allows wider tiles when the layout supports them and the tile divides the domain.
 - Return value: tile loop iteration variables. The number of variables is determined by the rank of `domain`.
 
 When the loop body contains accumulation, reduction, or cross-iteration dependencies, do not set `parallel` to `True`.

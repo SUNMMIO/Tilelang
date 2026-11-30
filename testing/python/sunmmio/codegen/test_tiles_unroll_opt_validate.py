@@ -19,12 +19,12 @@ SUPPORTED_UNROLL_FACTORS = (1, 2, 4, 8, 16)
 SUVM_PIPELINE_OPT_ARGS = ("--verify-each", "--suvm-to-llvm-pipeline")
 
 
-def _make_frontend_kernel(unroll):
+def _make_frontend_kernel(unroll, unroll_and_jam=None, max_tile_elements=None):
     @T.prim_func
     def main(A_ptr: T.handle):
         A = T.match_buffer(A_ptr, (64, 64), dtype=T.float32)
 
-        for i, j in T.Tiles((64, 64), parallel=True, unroll=unroll):
+        for i, j in T.Tiles((64, 64), parallel=True, unroll=unroll, unroll_and_jam=unroll_and_jam, max_tile_elements=max_tile_elements):
             A[i, j] = A[i, j] + T.float32(1)
 
     return main
@@ -62,6 +62,28 @@ def test_tiles_frontend_attaches_unroll_to_scope_root_only(factor):
     assert all("tile.loop_unroll" not in loop.annotations for loop in loops if loop is not roots[0])
 
 
+def test_tiles_per_axis_hints_follow_logical_axes():
+    inner, outer = _collect_tiles_loops(_make_frontend_kernel((None, 4), (2, None), 128))
+    assert int(outer.annotations["tile.max_elements"]) == 128
+    assert "tile.max_elements" not in inner.annotations
+    assert int(outer.annotations["tile.loop_unroll_and_jam"]) == 2
+    assert "tile.loop_unroll" not in outer.annotations
+    assert int(inner.annotations["tile.loop_unroll"]) == 4
+    assert "tile.loop_unroll_and_jam" not in inner.annotations
+
+
+@pytest.mark.parametrize("hint", [(2,), (1, 2, 4), (None, 3), (True, None)])
+def test_tiles_rejects_invalid_axis_hints(hint):
+    with pytest.raises((TypeError, ValueError), match="unroll_and_jam"):
+        _make_frontend_kernel(None, hint)
+
+
+@pytest.mark.parametrize("limit", [True, 0, -1, 2**63])
+def test_tiles_rejects_invalid_tile_limit(limit):
+    with pytest.raises(ValueError, match="max_tile_elements"):
+        _make_frontend_kernel(None, None, limit)
+
+
 def test_tiles_frontend_omits_unroll_annotation_by_default():
     for kernel in (_make_frontend_kernel_without_unroll(), _make_frontend_kernel(None)):
         loops = _collect_tiles_loops(kernel)
@@ -76,7 +98,7 @@ def test_tiles_frontend_rejects_unsupported_unroll_factors(factor):
 
 
 @target("Sunmmio")
-def _tiles_unroll_kernel(unroll=None):
+def _tiles_unroll_kernel(unroll=None, unroll_and_jam=None):
     shape = (64, 64)
     domain = (63, 63)
     layout = make_zz_layout(shape, [0, 1], (32, 32))
@@ -92,7 +114,7 @@ def _tiles_unroll_kernel(unroll=None):
 
             T.copy(A, A_shared)
             T.clear(B_shared)
-            for i, j in T.Tiles(domain, parallel=True, unroll=unroll):
+            for i, j in T.Tiles(domain, parallel=True, unroll=unroll, unroll_and_jam=unroll_and_jam):
                 B_shared[i, j] = A_shared[i, j] + T.float32(1)
             T.copy(B_shared, B)
 
@@ -158,6 +180,18 @@ def test_tiles_unroll_reaches_sunmmio_scf_loop(factor, tmp_path, monkeypatch):
     assert src.count(f"#loop_unroll = #llvm.loop_unroll<count = {factor} : i32>") == 1
     assert src.count("#loop_annotation = #llvm.loop_annotation<unroll = #loop_unroll>") == 1
     assert src.count("llvm.loop_annotation = #loop_annotation") == 1
+
+
+def test_tiles_per_axis_hints_reach_separate_scf_loops(tmp_path):
+    src = validate_sunmmio_codegen_with_npuir_opt(
+        _tiles_unroll_kernel((None, 4), (2, None)),
+        tmp_path,
+        mlir_filename="tiles_axis_hints.mlir",
+        opt_args=SUVM_PIPELINE_OPT_ARGS,
+    )
+    assert "#llvm.loop_unroll<count = 4 : i32>" in src
+    assert "#llvm.loop_unroll_and_jam<count = 2 : i32>" in src
+    assert src.count("llvm.loop_annotation = ") == 2
 
 
 def test_tiles_unroll_omission_preserves_unannotated_codegen(tmp_path, monkeypatch):

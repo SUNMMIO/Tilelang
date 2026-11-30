@@ -185,31 +185,33 @@ MergeSharedLoopAnnotations(const SunmmioTileLoopFusionPlannerTreeNode &node,
   ffi::Map<ffi::String, ffi::Any> annotations =
       representative.execution_loops[loop_depth]->annotations;
 
-  bool has_unroll = false;
-  int64_t merged_unroll = 0;
-  for (int region_index : CollectLeafRegionIndices(node)) {
-    ICHECK_GE(region_index, 0);
-    ICHECK_LT(region_index, static_cast<int>(regions.size()));
-    const TileScopeRegion &region = regions[region_index];
-    ICHECK_LT(loop_depth, static_cast<int>(region.execution_loops.size()));
-    const auto &loop_annotations =
-        region.execution_loops[loop_depth]->annotations;
-    auto unroll_it = loop_annotations.find(attr::kTileLoopUnroll);
-    if (unroll_it == loop_annotations.end()) {
-      continue;
+  auto leaf_indices = CollectLeafRegionIndices(node);
+  for (const char *key : {attr::kTileLoopUnroll, attr::kTileLoopUnrollAndJam}) {
+    bool has_unroll = false;
+    int64_t merged_unroll = 0;
+    for (int region_index : leaf_indices) {
+      ICHECK_GE(region_index, 0);
+      ICHECK_LT(region_index, static_cast<int>(regions.size()));
+      const TileScopeRegion &region = regions[region_index];
+      ICHECK_LT(loop_depth, static_cast<int>(region.execution_loops.size()));
+      const auto &loop_annotations =
+          region.execution_loops[loop_depth]->annotations;
+      auto unroll_it = loop_annotations.find(key);
+      if (unroll_it == loop_annotations.end()) {
+        continue;
+      }
+      const auto *factor = (*unroll_it).second.as<IntImmNode>();
+      ICHECK(factor) << "`" << key << "` must be an integer annotation";
+      merged_unroll =
+          has_unroll ? std::min(merged_unroll, factor->value) : factor->value;
+      has_unroll = true;
     }
-    const auto *factor = (*unroll_it).second.as<IntImmNode>();
-    ICHECK(factor) << "`" << attr::kTileLoopUnroll
-                   << "` must be an integer annotation";
-    merged_unroll =
-        has_unroll ? std::min(merged_unroll, factor->value) : factor->value;
-    has_unroll = true;
-  }
 
-  if (has_unroll) {
-    annotations.Set(attr::kTileLoopUnroll, Integer(merged_unroll));
-  } else {
-    annotations.erase(attr::kTileLoopUnroll);
+    if (has_unroll) {
+      annotations.Set(key, Integer(merged_unroll));
+    } else {
+      annotations.erase(key);
+    }
   }
   return annotations;
 }

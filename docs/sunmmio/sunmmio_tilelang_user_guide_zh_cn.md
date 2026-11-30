@@ -776,7 +776,7 @@ ODMA 转置是异步操作，编译器会在后续依赖访问之前插入同步
 **`T.Tiles`**
 
 ```python
-for i, j in T.Tiles(domain, parallel=False, unroll=None):
+for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, max_tile_elements=None):
     ...
 ```
 
@@ -784,7 +784,9 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None):
 
 - `domain`：循环逻辑域。推荐写显式 shape，例如 `[block_M, block_N]`；也可以传 buffer，表示使用 `buffer.shape`。
 - `parallel`：是否声明不同 tile 迭代之间无跨迭代依赖，默认 `False`。
-- `unroll`：可选的 best-effort 循环展开调优提示，支持 `1`、`2`、`4`、`8`、`16`，默认 `None` 表示不发出提示。只有 `T.Tiles` 成功合法化为原生 tile loop 时才会向后传递；若 TileView 规划回退为标量循环，编译器会删除该提示并输出诊断。多个 tile scope 融合时，未设置的提示被忽略，多个显式值取最小值。
+- `unroll` 指定循环展开因子，可选 `1`、`2`、`4`、`8`、`16`。单个整数只作用于最外层循环。使用元组时，每个逻辑轴对应一个因子。例如，`unroll=(None, 4)` 表示第一轴不指定展开因子，第二轴请求展开 4 次。
+- `unroll_and_jam` 请求展开循环并融合内层循环。取值与元组形式和 `unroll` 相同。多个作用域融合时，每个共享循环的两种提示分别取显式指定的最小因子。回退为标量循环时，两种提示都会被移除。
+- `max_tile_elements` 指定推断出的执行 tile 元素数量上限，取值为正整数。默认上限为一个寄存器能容纳的 BF16 元素数量。指定更大上限时，若布局允许且 tile 能整除逻辑域，编译器可以选择更大的 tile。
 - 返回值：tile loop 迭代变量，变量个数由 `domain` rank 决定。
 
 当循环体中存在累加、归约或跨迭代依赖时，不要把 `parallel` 设为 `True`。

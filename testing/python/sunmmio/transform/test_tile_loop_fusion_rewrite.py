@@ -1218,7 +1218,7 @@ def test_sunmmio_tile_loop_fusion_rewrites_flash_attention_window():
         "fused flash row shell realizing scores_max then scores_scale",
     )
     fused_tile = _expect_single_match(
-        _find_scope_entry_loops(stmts, tile_size=[4, 32], extent=8),
+        _find_scope_entry_loops(stmts, tile_size=[8, 32], extent=4),
         lambda loop: _semantic_tags(_expect_loop_body_seq(loop)) == ["acc_s", "acc_s_cast", "reduce_scores_sum"],
         "fused flash tile shell realizing acc_s, acc_s_cast, then reduce_scores_sum",
     )
@@ -1242,7 +1242,7 @@ def test_sunmmio_tile_loop_fusion_rewrite_preserves_flash_reduction_local_scratc
     top_level_reduce_block = _expect_reduce_block(top_level_reduce_block)
 
     fused_tile = _expect_single_match(
-        _find_scope_entry_loops(stmts, tile_size=[4, 32], extent=8),
+        _find_scope_entry_loops(stmts, tile_size=[8, 32], extent=4),
         lambda loop: _semantic_tags(_expect_loop_body_seq(loop)) == ["acc_s", "acc_s_cast", "reduce_scores_sum"],
         "flash fused tile shell with local reduce_scores_sum block",
     )
@@ -1331,7 +1331,7 @@ def test_sunmmio_tile_loop_fusion_rewrites_rmsnorm_window_structurally():
     stmts = _tilelang_root_seq(mod)
 
     fused_tile = _expect_single_match(
-        _find_scope_entry_loops(stmts, tile_size=[4, 32], extent=8),
+        _find_scope_entry_loops(stmts, tile_size=[8, 32], extent=4),
         lambda loop: _semantic_tags(_expect_loop_body_seq(loop)) == ["a_square", "reduce_row_sum"],
         "fused RMSNorm tile shell realizing a_square then reduce_row_sum",
     )
