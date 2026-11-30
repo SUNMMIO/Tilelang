@@ -110,16 +110,9 @@ int GetElementBits(const Buffer &buffer) {
   return buffer->dtype.bits();
 }
 
-int GetCapacityElems(const Buffer &buffer,
-                     const SunmmioTileProcessorConfig &config) {
-  int element_bits = GetElementBits(buffer);
-  ICHECK_GT(element_bits, 0)
-      << "TileView planning requires a positive element bit-width for buffer "
-      << buffer->name << ".";
-  ICHECK_EQ(config.register_bits % element_bits, 0)
-      << "Sunmmio tile register size " << config.register_bits
-      << " is not divisible by element bit-width " << element_bits
-      << " for buffer " << buffer->name << ".";
+int GetCapacityElems(const SunmmioTileProcessorConfig &config) {
+  int element_bits = DataType::BFloat(16).bits();
+  ICHECK_EQ(config.register_bits % element_bits, 0);
   return config.register_bits / element_bits;
 }
 
@@ -427,7 +420,7 @@ std::vector<TrailingTilePattern> EnumerateInferredTrailingTilePatterns(
     }
   }
 
-  int capacity_elems = GetCapacityElems(buffer, config);
+  int capacity_elems = GetCapacityElems(config);
   auto steps = GetBufferContiguousSteps(buffer, layout_map);
 
   // Identify the trailing buffer dimensions (width = last, height =
@@ -546,6 +539,22 @@ std::vector<TrailingTilePattern> EnumerateInferredTrailingTilePatterns(
     }
   }
 
+  if (check_alignment && layout_map.count(buffer)) {
+    if (const auto *layout = layout_map[buffer].as<CuteLayoutNode>()) {
+      auto extents = layout->GetCoveredShape();
+      patterns.erase(
+          std::remove_if(patterns.begin(), patterns.end(),
+                         [&](const TrailingTilePattern &pattern) {
+                           for (size_t axis = 0; axis < pattern.tile_shape.size(); ++axis) {
+                             const auto extent = GetStaticIntValue(extents[pattern.mapped_dims[axis]]);
+                             if (extent > 0 && extent % pattern.tile_shape[axis] != 0)
+                               return true;
+                           }
+                           return false;
+                         }),
+          patterns.end());
+    }
+  }
   return patterns;
 }
 
@@ -581,7 +590,7 @@ TrailingTilePattern ValidateManualTrailingTileView(
         GetTilesExecutionEnvelope(buffer, exec_rank, layout_map);
   }
   bool register_bounded = !execution_envelope.has_value();
-  int capacity_elems = GetCapacityElems(buffer, config);
+  int capacity_elems = GetCapacityElems(config);
   int width_dim = buffer_rank - 1;
   int width = GetStaticIntValue(manual_tv->TileShape()[tv_rank - 1]);
   ICHECK_GT(width, 0) << usage

@@ -29,8 +29,14 @@ constexpr const char *tile_level_loop = "tile.loop_parallel";
 // iteration domain before legalization.
 constexpr const char *kTileDomain = "tile.domain";
 constexpr const char *kTileLoopStage = "tile.loop_stage";
+// Requests unroll counts on materialized T.Tiles loops.
+constexpr const char *kTileLoopUnroll = "tile.loop_unroll";
+constexpr const char *kTileLoopUnrollAndJam = "tile.loop_unroll_and_jam";
 
 // ---- these attrs will be added / normalized by legalize_tiles_loop pass ----
+// tile.max_elements bounds the inferred execution TileView in one scope.
+constexpr const char *kTileMaxElements = "tile.max_elements";
+
 // tile.tile_size stores the chosen execution tile shape on the scope root.
 // tile.tile_size[k] is the extent of execution axis k.
 constexpr const char *tile_tile_size = "tile.tile_size";

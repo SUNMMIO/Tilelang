@@ -30,6 +30,7 @@ struct ReduceTileCandidate {
   int64_t dst_tile_elems{1};
   int64_t src_partitions{1};
   int64_t dst_partitions{1};
+  int64_t result_extra_transfers{0};
 };
 
 Array<PrimExpr> RegionExtents(const BufferRegion &region) {
@@ -240,7 +241,10 @@ TrailingTilePattern ValidateManualSrcTilePattern(
     const Map<Buffer, Layout> &layout_map,
     const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer) {
   int src_rank = static_cast<int>(src_region->region.size());
-  TileExtentPolicy extent_policy = TileExtentPolicy::kReductionLayoutBounded;
+  auto extent_policy =
+      TileElements(manual_tv->TileShape()) > GetCapacityElems(config)
+          ? TileExtentPolicy::kReductionLayoutBounded
+          : TileExtentPolicy::kRegisterBounded;
   TrailingTilePattern pattern = ValidateManualTrailingTileView(
       src_region->buffer, manual_tv, src_rank == 1 ? 1 : 2, layout_map, config,
       analyzer, {extent_policy, AlignmentMode::kStrict},
@@ -264,12 +268,11 @@ std::vector<ReduceTileCandidate> EnumerateInferredCandidates(
     const Array<PrimExpr> &source_domain, const Array<PrimExpr> &dst_domain,
     const std::vector<int> &src_dim_to_dst_dim, int reduce_dim,
     const Map<Buffer, Layout> &layout_map,
-    const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer) {
+    const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer,
+    TileExtentPolicy extent_policy) {
   std::vector<ReduceTileCandidate> candidates;
   int exec_rank = static_cast<int>(source_domain.size()) == 1 ? 1 : 2;
-  TileExtentPolicy extent_policy = TileExtentPolicy::kReductionLayoutBounded;
-  int src_capacity_elems = GetCapacityElems(src_region->buffer, config);
-  int dst_capacity_elems = GetCapacityElems(dst_region->buffer, config);
+  int capacity_elems = GetCapacityElems(config);
   for (const TrailingTilePattern &pattern :
        EnumerateInferredTrailingTilePatterns(
            src_region->buffer, exec_rank, layout_map, config, analyzer,
@@ -290,7 +293,7 @@ std::vector<ReduceTileCandidate> EnumerateInferredCandidates(
 
     candidates.push_back(MakeCandidate(
         source_domain, dst_domain, src_dim_to_dst_dim, reduce_dim, pattern,
-        src_capacity_elems, dst_capacity_elems, analyzer));
+        capacity_elems, capacity_elems, analyzer));
   }
   return candidates;
 }
@@ -307,11 +310,10 @@ std::vector<ReduceTileCandidate> EnumerateManualCandidates(
       src_rank, static_cast<int>(dst_domain.size()), reduce_dim);
   TrailingTilePattern pattern = ValidateManualSrcTilePattern(
       src_region, manual_tv, layout_map, config, analyzer);
-  int src_capacity_elems = GetCapacityElems(src_region->buffer, config);
-  int dst_capacity_elems = GetCapacityElems(dst_region->buffer, config);
+  int capacity_elems = GetCapacityElems(config);
   return {MakeCandidate(source_domain, dst_domain, src_dim_to_dst_dim,
-                        reduce_dim, pattern, src_capacity_elems,
-                        dst_capacity_elems, analyzer)};
+                        reduce_dim, pattern, capacity_elems,
+                        capacity_elems, analyzer)};
 }
 
 } // namespace
@@ -335,29 +337,61 @@ PlanReduceTileViews(const BufferRegion &src_region,
   std::vector<int> src_dim_to_dst_dim =
       BuildSrcDimToDstDim(src_rank, dst_rank, reduce_dim);
 
-  std::vector<ReduceTileCandidate> candidates;
-  if (hints.src_tileview.defined()) {
-    candidates = EnumerateManualCandidates(
-        src_region, dst_region, reduce_dim, hints.src_tileview.value(),
-        layout_map, tile_processor_config, analyzer);
-  } else {
-    candidates = EnumerateInferredCandidates(
-        src_region, dst_region, source_domain, dst_domain, src_dim_to_dst_dim,
-        reduce_dim, layout_map, tile_processor_config, analyzer);
-  }
-
+  const int rsram_alignment = tile_processor_config.rsram_align_bytes;
+  auto has_aligned_result = [&](const ReduceTileCandidate &candidate) {
+    return IsTileChunkRsramAligned(
+        1, GetStaticIntValue(candidate.dst_tileview->TileShape()[0]),
+        GetElementBits(dst_region->buffer), rsram_alignment);
+  };
+  bool score_aligned_results = false;
   std::vector<ReduceTileCandidate> compatible_candidates;
-  compatible_candidates.reserve(candidates.size());
-  for (const ReduceTileCandidate &candidate : candidates) {
-    if (!hints.allow_tiled_reduction && candidate.reduce_tile_axis >= 0) {
-      continue;
+  auto collect_candidates = [&](std::vector<ReduceTileCandidate> candidates) {
+    for (auto &candidate : candidates) {
+      if (!hints.allow_tiled_reduction && candidate.reduce_tile_axis >= 0)
+        continue;
+      if (IsLegalProjectedDstTileView(dst_region, candidate, layout_map,
+                                      tile_processor_config, analyzer) &&
+          IsCompatibleProjectedTileView(hints.dst_tileview,
+                                        candidate.dst_tileview, analyzer))
+        compatible_candidates.push_back(std::move(candidate));
     }
-    if (IsLegalProjectedDstTileView(dst_region, candidate, layout_map,
-                                    tile_processor_config, analyzer) &&
-        IsCompatibleProjectedTileView(hints.dst_tileview,
-                                      candidate.dst_tileview, analyzer)) {
-      compatible_candidates.push_back(candidate);
+  };
+  if (hints.src_tileview.defined()) {
+    collect_candidates(EnumerateManualCandidates(
+        src_region, dst_region, reduce_dim, hints.src_tileview.value(),
+        layout_map, tile_processor_config, analyzer));
+  } else {
+    auto collect_inferred = [&](TileExtentPolicy extent_policy) {
+      collect_candidates(EnumerateInferredCandidates(
+          src_region, dst_region, source_domain, dst_domain, src_dim_to_dst_dim,
+          reduce_dim, layout_map, tile_processor_config, analyzer,
+          extent_policy));
+    };
+    collect_inferred(TileExtentPolicy::kRegisterBounded);
+    size_t register_candidates = compatible_candidates.size();
+    if (!hints.dst_tileview.defined() && hints.allow_tiled_reduction &&
+        rsram_alignment > 0 &&
+        dst_region->buffer.scope() == kSunmmioScopeRSRAM) {
+      auto candidates = EnumerateInferredCandidates(
+          src_region, dst_region, source_domain, dst_domain, src_dim_to_dst_dim,
+          reduce_dim, layout_map, tile_processor_config, analyzer,
+          TileExtentPolicy::kReductionLayoutBounded);
+      candidates.erase(
+          std::remove_if(candidates.begin(), candidates.end(),
+                         [&](const ReduceTileCandidate &candidate) {
+                           return candidate.reduce_tile_axis < 0 ||
+                                  !analyzer->CanProveEqual(
+                                      source_domain[reduce_dim],
+                                      Integer(candidate.reduce_tile_extent)) ||
+                                  candidate.dst_tileview->TileDim() != 1 ||
+                                  !has_aligned_result(candidate);
+                         }),
+          candidates.end());
+      collect_candidates(std::move(candidates));
     }
+    score_aligned_results = compatible_candidates.size() != register_candidates;
+    if (compatible_candidates.empty() && hints.dst_tileview.defined())
+      collect_inferred(TileExtentPolicy::kReductionLayoutBounded);
   }
 
   ICHECK(!compatible_candidates.empty())
@@ -400,6 +434,14 @@ PlanReduceTileViews(const BufferRegion &src_region,
     }
   }
 
+  if (score_aligned_results) {
+    // A partial aligned store requires preserving the other lanes.
+    for (ReduceTileCandidate &candidate : compatible_candidates)
+      if (candidate.dst_tileview->TileDim() == 1 &&
+          !has_aligned_result(candidate))
+        candidate.result_extra_transfers = candidate.dst_partitions;
+  }
+
   std::sort(
       compatible_candidates.begin(), compatible_candidates.end(),
       [K_static](const ReduceTileCandidate &a, const ReduceTileCandidate &b) {
@@ -410,9 +452,11 @@ PlanReduceTileViews(const BufferRegion &src_region,
           int64_t rhs_k_steps =
               (K_static + b.reduce_tile_extent - 1) / b.reduce_tile_extent;
           int64_t lhs_steps = lhs_k_steps * a.src_partitions +
-                              a.src_partitions + a.dst_partitions;
+                              a.src_partitions + a.dst_partitions +
+                              a.result_extra_transfers;
           int64_t rhs_steps = rhs_k_steps * b.src_partitions +
-                              b.src_partitions + b.dst_partitions;
+                              b.src_partitions + b.dst_partitions +
+                              b.result_extra_transfers;
           __int128 lhs = static_cast<__int128>(lhs_steps) * b.dst_tile_elems;
           __int128 rhs = static_cast<__int128>(rhs_steps) * a.dst_tile_elems;
           if (lhs != rhs)

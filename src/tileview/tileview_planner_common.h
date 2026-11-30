@@ -74,7 +74,7 @@ enum class AlignmentMode {
  * Execution TileViews may span the layout-defined contiguous envelope and be
  * split into register-sized partitions later by NPU-IR. Reduction uses a
  * separate policy because its lowering and cost model impose additional
- * capability checks. Scalar carrier TileViews remain register-bounded.
+ * capability checks. Scalar carrier TileViews use the same element budget.
  */
 enum class TileExtentPolicy {
   kRegisterBounded,
@@ -105,14 +105,11 @@ int64_t GetStaticIntValue(const PrimExpr &expr, int64_t fallback = -1);
 int GetElementBits(const Buffer &buffer);
 
 /*!
- * \brief Return the modeled Sunmmio register capacity in buffer elements.
+ * \brief Return the modeled Sunmmio tile capacity in BF16 elements.
  *
- * This converts `config.register_bits` into an element count using the buffer
- * dtype and checks that the modeled register width is divisible by the scalar
- * element size.
+ * Execution tiles share this element budget across scalar dtypes.
  */
-int GetCapacityElems(const Buffer &buffer,
-                     const SunmmioTileProcessorConfig &config);
+int GetCapacityElems(const SunmmioTileProcessorConfig &config);
 
 /*!
  * \brief Check whether a tile chunk occupies an alignment-sized number of

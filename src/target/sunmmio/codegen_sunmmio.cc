@@ -345,11 +345,17 @@ SelectScalarTilePattern(const tir::Buffer &buffer, int tile_rank,
     return std::nullopt;
   }
 
+  int64_t native_elements = config.register_bits / dtype.bits();
   std::sort(legal_patterns.begin(), legal_patterns.end(),
-            [](const tl::TrailingTilePattern &lhs,
+            [native_elements](const tl::TrailingTilePattern &lhs,
                const tl::TrailingTilePattern &rhs) {
               int64_t lhs_elems = tl::TileElements(lhs.tile_shape);
               int64_t rhs_elems = tl::TileElements(rhs.tile_shape);
+              bool lhs_native = lhs_elems <= native_elements;
+              bool rhs_native = rhs_elems <= native_elements;
+              if (lhs_native != rhs_native) {
+                return lhs_native;
+              }
               if (lhs_elems != rhs_elems) {
                 return lhs_elems > rhs_elems;
               }

@@ -113,6 +113,28 @@ void SunmmioMlirFunction::BeginFor(
 
   mlir::scf::ForOp for_op = mlir::scf::ForOp::create(
       ctx_.builder, type_.Loc(), lb_v, ub_v, step_v, init_args);
+  auto get_count = [&](const char *key) -> mlir::IntegerAttr {
+    auto it = annotations.find(key);
+    if (it == annotations.end())
+      return {};
+    const auto *factor = (*it).second.as<tir::IntImmNode>();
+    ICHECK(factor) << "`" << key << "` must be an integer annotation";
+    return ctx_.builder.getI32IntegerAttr(static_cast<int32_t>(factor->value));
+  };
+  mlir::LLVM::LoopUnrollAttr unroll;
+  mlir::LLVM::LoopUnrollAndJamAttr unroll_and_jam;
+  if (auto count = get_count(tl::attr::kTileLoopUnroll))
+    unroll = mlir::LLVM::LoopUnrollAttr::get(&ctx_.mlir_ctx, {}, count, {}, {},
+                                             {}, {}, {});
+  if (auto count = get_count(tl::attr::kTileLoopUnrollAndJam))
+    unroll_and_jam = mlir::LLVM::LoopUnrollAndJamAttr::get(
+        &ctx_.mlir_ctx, {}, count, {}, {}, {}, {}, {});
+  if (unroll || unroll_and_jam) {
+    mlir::LLVM::LoopAnnotationAttr loop = mlir::LLVM::LoopAnnotationAttr::get(
+        &ctx_.mlir_ctx, {}, {}, {}, unroll, unroll_and_jam, {}, {}, {}, {}, {},
+        {}, {}, {}, {}, {});
+    for_op->setDiscardableAttr(mlir::LLVM::getLoopAnnotationAttrName(), loop);
+  }
 
   SunmmioMlirContext::ForFrame frame;
   frame.op = for_op;
