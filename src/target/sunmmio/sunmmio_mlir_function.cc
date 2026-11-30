@@ -41,6 +41,60 @@ void CloseMcastEpochsAtBoundary(SunmmioMlirContext *ctx, mlir::Location loc) {
          "completion";
 }
 
+bool SameEpoch(
+    const std::optional<SunmmioMlirContext::PendingMcastEpoch> &lhs,
+    const std::optional<SunmmioMlirContext::PendingMcastEpoch> &rhs) {
+  if (lhs.has_value() != rhs.has_value()) {
+    return false;
+  }
+  if (!lhs) {
+    return true;
+  }
+  return lhs->link == rhs->link && lhs->sending_odma == rhs->sending_odma &&
+         lhs->link_complete == rhs->link_complete &&
+         lhs->barrier_key == rhs->barrier_key &&
+         lhs->participant_mask == rhs->participant_mask &&
+         lhs->candidate_masks == rhs->candidate_masks &&
+         lhs->dynamic_mask == rhs->dynamic_mask;
+}
+
+void CloseCompletedEpochsBeforeControl(SunmmioMlirContext *ctx,
+                                       mlir::Location loc) {
+  SunmmioMlirContext::SyncUnitMask completed = SunmmioMlirContext::kNoSyncUnits;
+  for (const auto *epoch :
+       {&ctx->pending_hlink_epoch, &ctx->pending_vlink_epoch}) {
+    if (epoch->has_value() && epoch->value().link_complete) {
+      completed |= epoch->value().link;
+    }
+  }
+  if (completed == SunmmioMlirContext::kNoSyncUnits) {
+    return;
+  }
+  SunmmioMlirContext::SyncUnitMask pending = ctx->PendingSyncUnits();
+  if (pending != SunmmioMlirContext::kNoSyncUnits) {
+    mlir::suvm::SyncOp::create(
+        ctx->builder, loc,
+        mlir::suvm::SyncUnitsAttr::get(
+            &ctx->mlir_ctx, SunmmioMlirContext::ToSyncUnits(pending)));
+    ctx->CompletePendingSyncUnits(pending);
+  }
+  ctx->CloseCompletedMcastEpochs(completed, loc);
+}
+
+void VerifyPreservedEpochs(
+    SunmmioMlirContext *ctx,
+    const std::optional<SunmmioMlirContext::PendingMcastEpoch> &hlink,
+    const std::optional<SunmmioMlirContext::PendingMcastEpoch> &vlink,
+    mlir::Location loc) {
+  if (!hlink && !vlink) {
+    CloseMcastEpochsAtBoundary(ctx, loc);
+    return;
+  }
+  ICHECK(SameEpoch(ctx->pending_hlink_epoch, hlink) &&
+         SameEpoch(ctx->pending_vlink_epoch, vlink))
+      << "structured control flow changed an incoming multicast epoch";
+}
+
 } // namespace
 
 SunmmioMlirFunction::SunmmioMlirFunction(SunmmioMlirContext &ctx)
@@ -122,8 +176,8 @@ void SunmmioMlirFunction::BeginFor(
     const SunMMIOValue &step,
     const ffi::Map<ffi::String, ffi::Any> &annotations,
     const std::vector<SunMMIOValue> &live_out_values) {
-  CloseMcastEpochsAtBoundary(&ctx_,
-                             type_.MakeDebugLoc("multicast_post_barrier"));
+  CloseCompletedEpochsBeforeControl(
+      &ctx_, type_.MakeDebugLoc("multicast_post_barrier"));
   mlir::Value lb_v =
       type_.EnsureIndex(type_.ResolveValue(lb, ctx_.builder.getIndexType()));
   mlir::Value ub_v =
@@ -162,6 +216,8 @@ void SunmmioMlirFunction::BeginFor(
   frame.op = for_op;
   frame.annotations = annotations;
   frame.entry_pending_sync_state = ctx_.pending_sync_state;
+  frame.entry_hlink_epoch = ctx_.pending_hlink_epoch;
+  frame.entry_vlink_epoch = ctx_.pending_vlink_epoch;
   frame.live_out_value_names.reserve(live_out_values.size());
   for (const SunMMIOValue &value : live_out_values) {
     frame.live_out_value_names.push_back(value.value);
@@ -196,9 +252,9 @@ void SunmmioMlirFunction::EndFor() {
       << "EndFor control_flow_stack mismatch";
   ctx_.control_flow_stack.pop_back();
 
-  CloseMcastEpochsAtBoundary(&ctx_,
-                             type_.MakeDebugLoc("multicast_post_barrier"));
   SunmmioMlirContext::ForFrame frame = std::move(ctx_.for_stack.back());
+  VerifyPreservedEpochs(&ctx_, frame.entry_hlink_epoch, frame.entry_vlink_epoch,
+                        type_.MakeDebugLoc("multicast_post_barrier"));
   ctx_.for_stack.pop_back();
   SunmmioMlirContext::PendingSyncState body_pending_sync_state =
       ctx_.pending_sync_state;
@@ -233,8 +289,8 @@ void SunmmioMlirFunction::EndFor() {
 
 void SunmmioMlirFunction::BeginWhile(
     const std::vector<SunMMIOValue> &live_out_values) {
-  CloseMcastEpochsAtBoundary(&ctx_,
-                             type_.MakeDebugLoc("multicast_post_barrier"));
+  CloseCompletedEpochsBeforeControl(
+      &ctx_, type_.MakeDebugLoc("multicast_post_barrier"));
   mlir::SmallVector<mlir::Value, 8> init_args;
   init_args.reserve(live_out_values.size());
   for (const SunMMIOValue &value : live_out_values) {
@@ -258,6 +314,8 @@ void SunmmioMlirFunction::BeginWhile(
   SunmmioMlirContext::WhileFrame frame;
   frame.op = while_op;
   frame.entry_pending_sync_state = ctx_.pending_sync_state;
+  frame.entry_hlink_epoch = ctx_.pending_hlink_epoch;
+  frame.entry_vlink_epoch = ctx_.pending_vlink_epoch;
   frame.live_out_value_names.reserve(live_out_values.size());
   for (const SunMMIOValue &value : live_out_values) {
     frame.live_out_value_names.push_back(value.value);
@@ -326,9 +384,9 @@ void SunmmioMlirFunction::EndWhile() {
       << "EndWhile control_flow_stack mismatch";
   ctx_.control_flow_stack.pop_back();
 
-  CloseMcastEpochsAtBoundary(&ctx_,
-                             type_.MakeDebugLoc("multicast_post_barrier"));
   SunmmioMlirContext::WhileFrame frame = std::move(ctx_.while_stack.back());
+  VerifyPreservedEpochs(&ctx_, frame.entry_hlink_epoch, frame.entry_vlink_epoch,
+                        type_.MakeDebugLoc("multicast_post_barrier"));
   ctx_.while_stack.pop_back();
   SunmmioMlirContext::PendingSyncState body_pending_sync_state =
       ctx_.pending_sync_state;
@@ -364,8 +422,8 @@ void SunmmioMlirFunction::EndWhile() {
 void SunmmioMlirFunction::BeginIf(
     const SunMMIOValue &cond,
     const std::vector<SunMMIOValue> &live_out_values) {
-  CloseMcastEpochsAtBoundary(&ctx_,
-                             type_.MakeDebugLoc("multicast_post_barrier"));
+  CloseCompletedEpochsBeforeControl(
+      &ctx_, type_.MakeDebugLoc("multicast_post_barrier"));
   mlir::Value cond_v =
       type_.EnsureI1(type_.ResolveValue(cond, ctx_.builder.getI1Type()));
   mlir::SmallVector<mlir::Type, 8> result_types;
@@ -385,6 +443,8 @@ void SunmmioMlirFunction::BeginIf(
   SunmmioMlirContext::IfFrame frame;
   frame.op = if_op;
   frame.entry_pending_sync_state = ctx_.pending_sync_state;
+  frame.entry_hlink_epoch = ctx_.pending_hlink_epoch;
+  frame.entry_vlink_epoch = ctx_.pending_vlink_epoch;
   frame.live_out_value_names.reserve(live_out_values.size());
   for (const SunMMIOValue &value : live_out_values) {
     frame.live_out_value_names.push_back(value.value);
@@ -411,8 +471,8 @@ void SunmmioMlirFunction::BeginElse() {
       << "BeginElse called without a matching BeginIf";
   SunmmioMlirContext::IfFrame &frame = ctx_.if_stack.back();
   ICHECK(!frame.in_else) << "BeginElse called twice for the same scf.if";
-  CloseMcastEpochsAtBoundary(&ctx_,
-                             type_.MakeDebugLoc("multicast_post_barrier"));
+  VerifyPreservedEpochs(&ctx_, frame.entry_hlink_epoch, frame.entry_vlink_epoch,
+                        type_.MakeDebugLoc("multicast_post_barrier"));
   frame.then_yield_values = frame.produced_values;
   frame.then_pending_sync_state = ctx_.pending_sync_state;
   frame.in_else = true;
@@ -437,9 +497,9 @@ void SunmmioMlirFunction::EndIf() {
       << "EndIf control_flow_stack mismatch";
   ctx_.control_flow_stack.pop_back();
 
-  CloseMcastEpochsAtBoundary(&ctx_,
-                             type_.MakeDebugLoc("multicast_post_barrier"));
   SunmmioMlirContext::IfFrame frame = std::move(ctx_.if_stack.back());
+  VerifyPreservedEpochs(&ctx_, frame.entry_hlink_epoch, frame.entry_vlink_epoch,
+                        type_.MakeDebugLoc("multicast_post_barrier"));
   ctx_.if_stack.pop_back();
   SunmmioMlirContext::PendingSyncState then_pending_sync_state =
       frame.in_else ? frame.then_pending_sync_state : ctx_.pending_sync_state;

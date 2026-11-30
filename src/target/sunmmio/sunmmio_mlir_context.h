@@ -88,6 +88,8 @@ struct SunmmioMlirContext {
     std::vector<mlir::Value> iter_values;
     std::vector<mlir::Value> produced_values;
     PendingSyncState entry_pending_sync_state;
+    std::optional<PendingMcastEpoch> entry_hlink_epoch;
+    std::optional<PendingMcastEpoch> entry_vlink_epoch;
   };
   std::vector<ForFrame> for_stack;
   std::vector<TirLayoutMap> layout_map_stack;
@@ -102,6 +104,8 @@ struct SunmmioMlirContext {
     std::vector<mlir::Value> produced_values;
     PendingSyncState entry_pending_sync_state;
     PendingSyncState condition_pending_sync_state;
+    std::optional<PendingMcastEpoch> entry_hlink_epoch;
+    std::optional<PendingMcastEpoch> entry_vlink_epoch;
   };
   std::vector<WhileFrame> while_stack;
 
@@ -114,6 +118,8 @@ struct SunmmioMlirContext {
     std::vector<mlir::Value> then_yield_values;
     PendingSyncState entry_pending_sync_state;
     PendingSyncState then_pending_sync_state;
+    std::optional<PendingMcastEpoch> entry_hlink_epoch;
+    std::optional<PendingMcastEpoch> entry_vlink_epoch;
   };
   std::vector<IfFrame> if_stack;
 

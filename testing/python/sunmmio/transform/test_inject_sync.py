@@ -889,6 +889,37 @@ def test_multicast_pre_barrier_completes_unrelated_odma():
     assert dma_index < odma_sync < broadcast_index
 
 
+@pytest.mark.parametrize("control_kind", ["if", "for", "while"])
+def test_independent_control_flow_preserves_incoming_link(control_kind):
+    def body(src, dst):
+        noop = tvm.tir.Evaluate(tvm.tir.IntImm("int32", 0))
+        if control_kind == "if":
+            control = tvm.tir.IfThenElse(tvm.tir.Var("cond", "bool"), noop, noop)
+        elif control_kind == "for":
+            i = tvm.tir.Var("i", "int32")
+            control = tvm.tir.For(i, 0, 4, tvm.tir.ForKind.SERIAL, tvm.tir.Evaluate(i))
+        else:
+            control = tvm.tir.While(tvm.tir.IntImm("bool", 0), noop)
+        return [
+            _broadcast(src, dst, direction=0),
+            control,
+            _dma(dst, src, unit="odma1"),
+        ]
+
+    result = _apply(_make_module(body))
+    lines = result.script().splitlines()
+    broadcast = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
+    sync = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(8)" in line)
+    dma = next(i for i, line in enumerate(lines) if "T.dma_copy" in line)
+    if control_kind == "if":
+        control = next(i for i, line in enumerate(lines) if line.strip().startswith("if "))
+    elif control_kind == "for":
+        control = next(i for i, line in enumerate(lines) if "for i in" in line)
+    else:
+        control = next(i for i, line in enumerate(lines) if line.strip().startswith("while "))
+    assert broadcast < control < sync < dma
+
+
 def test_broadcast_link_sync_is_placed_before_dependent_consumer():
     mod = _apply(
         _make_module(

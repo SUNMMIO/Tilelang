@@ -1087,6 +1087,10 @@ private:
       ICHECK_EQ(call->args.size(), 1U);
       const auto *units = call->args[0].as<IntImmNode>();
       ICHECK(units) << "tl.sunmmio_sync expects a constant unit mask";
+      if (active_summary_) {
+        active_summary_->forced_units |=
+            static_cast<SunmmioSyncUnits>(units->value);
+      }
       CompleteUnits(static_cast<SunmmioSyncUnits>(units->value));
       return StmtMutator::VisitStmt_(op);
     }
@@ -1222,22 +1226,36 @@ private:
   }
 
   Stmt VisitStmt_(const IfThenElseNode *op) final {
+    ControlFlowSummary then_summary = AnalyzeControlFlowBody(op->then_case);
+    ControlFlowSummary else_summary;
+    if (op->else_case.defined()) {
+      else_summary = AnalyzeControlFlowBody(op->else_case.value());
+    }
+    std::vector<UnitAccess> branch_accesses =
+        MergeStates(then_summary.accesses, else_summary.accesses);
+    SunmmioSyncUnits branch_forced =
+        then_summary.forced_units | else_summary.forced_units;
+
     std::vector<UnitAccess> condition_loads;
     CollectTileLoads(op->condition, &condition_loads);
     SunmmioSyncUnits prefix = ProcessAccesses(condition_loads);
-    // Link completion is path-sensitive in NPU-IR. Keep an incoming multicast
-    // out of a branch unless both paths can carry the same protocol state.
-    SunmmioSyncUnits incoming_links = PendingUnits() & kLinkUnits;
-    prefix |= incoming_links;
-    CompleteUnits(incoming_links);
+    prefix |= RequiredSyncAgainst(pending_, branch_accesses) & kLinkUnits;
+    SunmmioSyncUnits branch_link_units =
+        UnitsInState(branch_accesses) & kLinkUnits;
+    prefix |=
+        (PendingUnits() & kLinkUnits) & (branch_forced | branch_link_units);
+    CompleteUnits(prefix);
 
     std::vector<UnitAccess> branch_entry = pending_;
+    SunmmioSyncUnits entry_links = UnitsInState(branch_entry) & kLinkUnits;
 
     pending_ = branch_entry;
     Stmt then_case = VisitStmt(op->then_case);
-    SunmmioSyncUnits then_links = PendingUnits() & kLinkUnits;
+    SunmmioSyncUnits then_links = (PendingUnits() & kLinkUnits) & ~entry_links;
     CompleteUnits(then_links);
     then_case = AppendSync(std::move(then_case), then_links);
+    ICHECK_EQ(PendingUnits() & entry_links, entry_links)
+        << "if-then path changed an incoming multicast epoch";
     std::vector<UnitAccess> then_exit = pending_;
 
     Stmt else_case;
@@ -1245,9 +1263,12 @@ private:
     if (op->else_case.defined()) {
       pending_ = branch_entry;
       else_case = VisitStmt(op->else_case.value());
-      SunmmioSyncUnits else_links = PendingUnits() & kLinkUnits;
+      SunmmioSyncUnits else_links =
+          (PendingUnits() & kLinkUnits) & ~entry_links;
       CompleteUnits(else_links);
       else_case = AppendSync(std::move(else_case), else_links);
+      ICHECK_EQ(PendingUnits() & entry_links, entry_links)
+          << "if-else path changed an incoming multicast epoch";
       else_exit = pending_;
     }
     pending_ = MergeStates(then_exit, else_exit);
@@ -1288,7 +1309,9 @@ private:
 
     ControlFlowSummary summary = AnalyzeControlFlowBody(op->body);
     SunmmioSyncUnits prefix = RequiredSyncAgainst(pending_, summary.accesses);
-    prefix |= PendingUnits() & (summary.forced_units | kLinkUnits);
+    SunmmioSyncUnits body_link_units =
+        UnitsInState(summary.accesses) & kLinkUnits;
+    prefix |= PendingUnits() & (summary.forced_units | body_link_units);
     CompleteUnits(prefix);
     std::vector<UnitAccess> entry_state = pending_;
 
@@ -1344,7 +1367,9 @@ private:
 
     ControlFlowSummary summary = AnalyzeControlFlowBody(op->body);
     SunmmioSyncUnits prefix = RequiredSyncAgainst(pending_, summary.accesses);
-    prefix |= PendingUnits() & (summary.forced_units | kLinkUnits);
+    SunmmioSyncUnits body_link_units =
+        UnitsInState(summary.accesses) & kLinkUnits;
+    prefix |= PendingUnits() & (summary.forced_units | body_link_units);
     CompleteUnits(prefix);
     std::vector<UnitAccess> entry_state = pending_;
 

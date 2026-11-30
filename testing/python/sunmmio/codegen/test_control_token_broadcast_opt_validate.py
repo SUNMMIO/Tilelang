@@ -264,6 +264,57 @@ def test_independent_row_col_broadcasts_complete_separately(tmp_path):
     assert submit_indices[0] < sync_indices[0] < submit_indices[1] < sync_indices[1]
 
 
+@pytest.mark.parametrize("control_kind", ["if", "for", "while"])
+def test_incoming_multicast_epoch_crosses_neutral_control_flow(control_kind, tmp_path):
+    elem_ty = tvm.ir.PrimType("bfloat16")
+    src_data = tvm.tir.Var("src_data", tvm.ir.PointerType(elem_ty, "shared.rsram"))
+    dst_data = tvm.tir.Var("dst_data", tvm.ir.PointerType(elem_ty, "shared.rsram"))
+    output_data = tvm.tir.Var("output_data", tvm.ir.PointerType(elem_ty, "global"))
+    src_buf = tvm.tir.decl_buffer((32, 32), "bfloat16", name="Source", data=src_data, scope="shared.rsram")
+    dst_buf = tvm.tir.decl_buffer((32, 32), "bfloat16", name="Destination", data=dst_data, scope="shared.rsram")
+    output_buf = tvm.tir.decl_buffer((32, 32), "bfloat16", name="Output", data=output_data, scope="global")
+    noop = tvm.tir.Evaluate(tvm.tir.IntImm("int32", 0))
+    params = [src_data, dst_data, output_data]
+    if control_kind == "if":
+        cond = tvm.tir.Var("cond", "bool")
+        control = tvm.tir.IfThenElse(cond, noop, noop)
+        params.append(cond)
+        control_op = "scf.if"
+    elif control_kind == "for":
+        i = tvm.tir.Var("i", "int32")
+        control = tvm.tir.For(i, 0, 4, tvm.tir.ForKind.SERIAL, tvm.tir.Evaluate(i))
+        control_op = "scf.for"
+    else:
+        control = tvm.tir.While(tvm.tir.IntImm("bool", 0), noop)
+        control_op = "scf.while"
+    stmt = _with_decl_buffers(
+        _with_thread_extent(
+            tvm.tir.SeqStmt(
+                [
+                    tvm.tir.Evaluate(_broadcast(src_buf, dst_buf)),
+                    control,
+                    tvm.tir.Evaluate(_dma(dst_buf, output_buf)),
+                ]
+            )
+        ),
+        [src_buf, dst_buf, output_buf],
+    )
+    src = _validate_stmt_codegen(
+        stmt,
+        tmp_path,
+        params=params,
+        mlir_filename=f"mcast_neutral_{control_kind}_suvm.mlir",
+        expected_fragments=(control_op, "suvm.mcast.submit", "suvm.sync", "suvm.copy_async"),
+        opt_args=MCAST_VERIFY_ARGS,
+    )
+    lines = src.splitlines()
+    submit = next(i for i, line in enumerate(lines) if "suvm.mcast.submit" in line)
+    control_index = next(i for i, line in enumerate(lines) if control_op in line)
+    link_sync = next(i for i, line in enumerate(lines) if "suvm.sync" in line and "hlink" in line)
+    copy = next(i for i, line in enumerate(lines) if "suvm.copy_async" in line)
+    assert submit < control_index < link_sync < copy
+
+
 def test_broadcast_local_dynamic_mask_exceeding_barrier_budget_fails_early():
     src_data, dst_data, src_buf, dst_buf = _shared_buffers()
     bx = tvm.tir.Var("bx", "int32")
