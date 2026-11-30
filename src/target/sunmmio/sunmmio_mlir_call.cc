@@ -800,16 +800,18 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     mlir::suvm::Unit sending_unit = require_odma_unit();
     SunmmioMlirContext::SyncUnitMask sending_odma =
         odma_sync_unit(sending_unit);
-    // The following pre-barrier cannot execute while any older async transfer
-    // is pending. Drain before writing multicast configuration registers.
-    drain_pending_before_barrier();
+    // Preserve the sending ODMA's single config slot, but allow this config to
+    // overlap unrelated work before the pre-barrier drains all pending units.
+    complete_mcast_using_odma(sending_odma);
+    emit_sync(sending_odma);
     auto direction_attr =
         mlir::suvm::McastDirectionAttr::get(&ctx_.mlir_ctx, direction);
     auto unit_attr = mlir::suvm::UnitAttr::get(&ctx_.mlir_ctx, sending_unit);
     auto config_op = mlir::suvm::MulticastConfigOp::create(
         ctx_.builder, type.MakeDebugLoc("broadcast_config"), src, dst,
         send_mask, recv_mask, lane_mask, direction_attr, unit_attr,
-        mlir::UnitAttr::get(&ctx_.mlir_ctx));
+        mlir::UnitAttr{});
+    drain_pending_before_barrier();
     emit_planned_barrier_wait(barrier_key, participant_mask, candidates,
                               dynamic_participant_mask);
     auto submit_op = mlir::suvm::MulticastSubmitOp::create(

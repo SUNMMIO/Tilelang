@@ -9,6 +9,7 @@ from testing.python.sunmmio.common.compile_pipeline import target
 from testing.python.sunmmio.common.codegen_validation import (
     find_async_op_lines,
     validate_sunmmio_codegen_with_npuir_opt,
+    validate_suvm_mlir_with_npuir_opt,
 )
 
 
@@ -357,7 +358,8 @@ def test_comm_broadcast_kernel_codegen_validates_with_npuir_opt(tmp_path):
     )
 
     mcast_lines = find_async_op_lines(src, "suvm.mcast.config")
-    assert all("<unit = odma1," in line for line in mcast_lines)
+    assert all("<unit = odma1>" in line for line in mcast_lines)
+    assert all("pinned" not in line for line in mcast_lines)
     assert all("send_mask =" in line and "recv_mask =" in line and "lane_mask =" in line for line in mcast_lines)
     lines = src.splitlines()
     barrier_indices = [i for i, line in enumerate(lines) if "suvm.barrier.arrive_and_wait" in line]
@@ -368,6 +370,17 @@ def test_comm_broadcast_kernel_codegen_validates_with_npuir_opt(tmp_path):
     consumer_sync_index = next(i for i, line in enumerate(lines) if i > consumer_index and "suvm.sync" in line and "odma0" in line)
     assert len(barrier_indices) >= 2
     assert config_index < barrier_indices[0] < submit_index < link_sync_index < consumer_index < consumer_sync_index < barrier_indices[1]
+
+    scheduled = validate_suvm_mlir_with_npuir_opt(
+        src,
+        tmp_path,
+        mlir_filename="comm_broadcast_kernel_scheduled_suvm.mlir",
+        opt_args=("--verify-each", "--suvm-schedule-odma-config"),
+    ).stdout
+    scheduled_lines = scheduled.splitlines()
+    scheduled_config = next(i for i, line in enumerate(scheduled_lines) if "suvm.mcast.config" in line)
+    first_useful_sync = next(i for i, line in enumerate(scheduled_lines) if "suvm.sync" in line)
+    assert scheduled_config < first_useful_sync
 
 
 def test_comm_put_kernel_codegen_validates_with_npuir_opt(tmp_path):
@@ -453,7 +466,8 @@ def test_comm_all_gather_kernel_codegen_validates_with_npuir_opt(
     for line in mcast_lines:
         direction = line.split("direction =", 1)[1].lstrip()
         expected_unit = "odma1" if direction.startswith("row") else "odma0"
-        assert f"<unit = {expected_unit}," in line
+        assert f"<unit = {expected_unit}>" in line
+        assert "pinned" not in line
         assert "send_mask =" in line and "recv_mask =" in line
         assert "lane_mask =" not in line
 
