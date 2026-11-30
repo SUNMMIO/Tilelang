@@ -37,6 +37,8 @@ using namespace tir;
 
 namespace {
 
+constexpr int kDramRowAlignBytes = 1024;
+
 struct RsramDmaCopyPlan {
   std::vector<int64_t> src_tiled_dims;
   std::vector<int64_t> dst_tiled_dims;
@@ -685,15 +687,38 @@ LayoutMap CopyNode::InferLayout(const LayoutInferArgs &T,
     return result_map;
   }
 
-  // Sunmmio DMA Copy: no layout inference here.  CopyNode::Lower bridges a
-  // DRAM<->RSRAM layout mismatch by splitting the copy into a dma_copy plus a
-  // sunmmio_layout_transform through an RSRAM staging buffer.  Layouts are
-  // assigned by other operators.
+  // Preserve an explicitly padded DRAM row in a complete RSRAM vector. Other
+  // layout mismatches are bridged during lowering through a staging buffer.
   //
   // Hard constraint: DRAM → ASRAM/WSRAM requires ZZ-like DRAM layout
   // (ZZ, ZZZ, or ZZN).  DRAM layouts are user-specified and immutable,
   // so an incompatible layout is a hard error.
   if (copy_inst == CopyInst::kSunmmioDMACopy) {
+    if (level == InferLevel::kCommon && src.scope() == "global" &&
+        dst.scope() == kSunmmioScopeRSRAM && dst->shape.size() == 1 &&
+        (src->shape.size() == 1 || src->shape.size() == 2) &&
+        src->dtype == dst->dtype && !sunmmio::IsMXDType(src->dtype) &&
+        T.global_layout_map.count(src)) {
+      bool complete_row =
+          T.analyzer->CanProveEqual(src_range.back()->min, 0) &&
+          T.analyzer->CanProveEqual(src_range.back()->extent,
+                                    src->shape.back()) &&
+          T.analyzer->CanProveEqual(dst_range[0]->min, 0) &&
+          T.analyzer->CanProveEqual(dst_range[0]->extent, dst->shape[0]) &&
+          T.analyzer->CanProveEqual(src->shape.back(), dst->shape[0]);
+      for (size_t i = 0; i + 1 < src->shape.size(); ++i) {
+        complete_row &= T.analyzer->CanProveEqual(src->shape[i], 1) &&
+                        T.analyzer->CanProveEqual(src_range[i]->min, 0) &&
+                        T.analyzer->CanProveEqual(src_range[i]->extent, 1);
+      }
+      Layout dram_layout = T.global_layout_map[src];
+      Layout aligned = sunmmio::MakeAlignedRowMajor(src->shape, src->dtype,
+                                                    kDramRowAlignBytes);
+      if (complete_row && IsSameLayout(dram_layout, aligned, T.analyzer)) {
+        return {{dst, sunmmio::MakeAlignedRowMajor(dst->shape, dst->dtype,
+                                                   kDramRowAlignBytes)}};
+      }
+    }
     if (src.scope() == "global" && (dst.scope() == kSunmmioScopeASRAM ||
                                     dst.scope() == kSunmmioScopeWSRAM)) {
       if (T.global_layout_map.count(src)) {
@@ -1212,7 +1237,6 @@ Stmt CopyNode::LowerSunmmioDramRsramCopy(const LowerArgs &T,
   if (!src_layout.defined() || !dst_layout.defined())
     return dma(src_region, dst_region);
 
-  constexpr int kDramRowAlignBytes = 1024;
   const auto &config = GetSunmmioTileProcessorConfig(T.target);
 
   struct AlignedRowDmaCarrier {

@@ -2,6 +2,7 @@
 
 #include "../../layout/cute_layout.h"
 
+#include "npuir/Dialect/SUVM/IR/Interfaces.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
 #include <tvm/tir/expr.h>
 #include <tvm/tir/op.h>
@@ -53,11 +54,11 @@ void SunmmioMlirContext::CompletePendingSyncUnits(SyncUnitMask units) {
 }
 
 void SunmmioMlirContext::CompleteConsumedTileLoads(mlir::Operation *consumer) {
-  if (!consumer || !consumer->hasTrait<mlir::suvm::TileCompute>()) {
+  if (!consumer || !mlir::isa<mlir::suvm::TileCompute>(consumer)) {
     return;
   }
   // A direct TileCompute data dependency completes the corresponding tile load.
-  // Shape-only tile operations do not carry this trait and remain pending.
+  // Shape-only operations do not implement this interface and remain pending.
   for (mlir::Value operand : consumer->getOperands()) {
     auto load = operand.getDefiningOp<mlir::suvm::TileLoadOp>();
     if (load && operand == load.getResult()) {
@@ -80,7 +81,8 @@ LookupLayoutInMap(const SunmmioMlirContext::TirLayoutMap &layout_map,
   }
   for (const auto &kv : layout_map) {
     const tir::Buffer &candidate = kv.first;
-    if (candidate->data.same_as(buffer->data)) {
+    if (candidate->data.same_as(buffer->data) &&
+        candidate->shape.size() == buffer->shape.size()) {
       return kv.second;
     }
   }
@@ -88,7 +90,8 @@ LookupLayoutInMap(const SunmmioMlirContext::TirLayoutMap &layout_map,
   int name_match_count = 0;
   for (const auto &kv : layout_map) {
     const tir::Buffer &candidate = kv.first;
-    if (candidate->name == buffer->name) {
+    if (candidate->name == buffer->name &&
+        candidate->shape.size() == buffer->shape.size()) {
       name_match = kv.second;
       ++name_match_count;
     }
@@ -157,12 +160,26 @@ void SunmmioMlirContext::ApplyLayoutToType(const tir::Buffer &buffer,
     return;
   }
 
-  const tl::Layout &layout = layout_opt.value();
+  tl::Layout layout = layout_opt.value();
+  arith::Analyzer analyzer;
+  if (layout->InputDim() != buffer->shape.size() &&
+      tl::IsSameLayout(layout, tl::sunmmio::MakeRowMajor(layout->InputShape()),
+                       &analyzer)) {
+    PrimExpr original_elements = tir::make_const(DataType::Int(64), 1);
+    PrimExpr view_elements = tir::make_const(DataType::Int(64), 1);
+    for (const PrimExpr &extent : layout->InputShape())
+      original_elements =
+          original_elements * tir::Cast(DataType::Int(64), extent);
+    for (const PrimExpr &extent : buffer->shape)
+      view_elements = view_elements * tir::Cast(DataType::Int(64), extent);
+    // Dense aliases with equal element counts share the same linear storage.
+    if (analyzer.CanProveEqual(original_elements, view_elements))
+      layout = tl::sunmmio::MakeRowMajor(buffer->shape);
+  }
   const auto *cute = layout.as<tl::CuteLayoutNode>();
   ICHECK(cute) << "SunMMIO SUVM codegen expects CuteLayout for buffer "
                << buffer->name << ", got " << layout->DebugOutput();
 
-  arith::Analyzer analyzer;
   type->layout_hshape.clear();
   type->layout_hstride.clear();
   type->layout_dim_levels.clear();

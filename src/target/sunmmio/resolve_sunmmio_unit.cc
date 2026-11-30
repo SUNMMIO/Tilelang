@@ -34,16 +34,16 @@ using NpuUnit = mlir::suvm::Unit;
 NpuMemorySpace ToNpuMemorySpace(const Buffer &buffer) {
   const ffi::String &scope = buffer.scope();
   if (scope.empty() || scope == "global") {
-    return NpuMemorySpace::global;
+    return NpuMemorySpace::Global;
   }
   if (scope == kSunmmioScopeRSRAM || scope == "local") {
-    return NpuMemorySpace::rsram;
+    return NpuMemorySpace::Rsram;
   }
   if (scope == kSunmmioScopeASRAM) {
-    return NpuMemorySpace::asram;
+    return NpuMemorySpace::Asram;
   }
   if (scope == kSunmmioScopeWSRAM) {
-    return NpuMemorySpace::wsram;
+    return NpuMemorySpace::Wsram;
   }
   LOG(FATAL) << "ResolveSunmmioUnit does not recognize memory scope " << scope;
   TVM_FFI_UNREACHABLE();
@@ -68,7 +68,7 @@ void AddUniqueUnit(std::vector<NpuUnit> *units, NpuUnit unit) {
 
 class SunmmioUnitResolver : public StmtExprMutator {
 public:
-  SunmmioUnitResolver() : query_(mlir::suvm::DeviceArch::a4e) {}
+  SunmmioUnitResolver() : query_(mlir::suvm::DeviceArch::A4E) {}
 
 private:
   PrimExpr VisitExpr_(const CallNode *op) final {
@@ -140,8 +140,8 @@ private:
       return ToTileLangUnit(candidates.front());
     }
 
-    ICHECK(src_space == NpuMemorySpace::rsram &&
-           dst_space == NpuMemorySpace::rsram)
+    ICHECK(src_space == NpuMemorySpace::Rsram &&
+           dst_space == NpuMemorySpace::Rsram)
         << "Ambiguous A4E ODMA route outside RSRAM-to-RSRAM copy";
     // ODMA1 handles both contiguous and strided RSRAM-to-RSRAM transfers.
     return SunmmioOdmaUnit::kOdma1;
@@ -149,9 +149,13 @@ private:
 
   std::vector<NpuUnit>
   LocalRouteUnits(NpuMemorySpace src, NpuMemorySpace dst,
-                  std::optional<NpuUnit> required_write_unit) const {
+                  std::optional<NpuUnit> required_write_unit,
+                  std::optional<NpuUnit> required_sender = std::nullopt) const {
     std::vector<NpuUnit> units;
     for (const npuir::sdk::RouteInfo &route : query_.getOdmaRoutes(src, dst)) {
+      if (required_sender && route.odmaUnit != *required_sender) {
+        continue;
+      }
       if (query_.isLinkUnit(route.write.unit)) {
         if (!required_write_unit || route.write.unit != *required_write_unit) {
           continue;
@@ -167,13 +171,8 @@ private:
   NpuUnit RequireRoute(NpuMemorySpace src, NpuMemorySpace dst,
                        std::optional<NpuUnit> required_sender,
                        std::optional<NpuUnit> required_write_unit) const {
-    std::vector<NpuUnit> units = LocalRouteUnits(src, dst, required_write_unit);
-    if (required_sender) {
-      units.erase(std::remove_if(
-                      units.begin(), units.end(),
-                      [&](NpuUnit unit) { return unit != *required_sender; }),
-                  units.end());
-    }
+    std::vector<NpuUnit> units =
+        LocalRouteUnits(src, dst, required_write_unit, required_sender);
     ICHECK_EQ(units.size(), 1U)
         << "Expected one A4E ODMA route for the selected transfer";
     return units.front();

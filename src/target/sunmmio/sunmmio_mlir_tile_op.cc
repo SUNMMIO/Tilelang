@@ -1,6 +1,7 @@
 #include "sunmmio_mlir_tile_op.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
@@ -719,6 +720,23 @@ SunMMIOValue SunmmioMlirTileOp::TileSelect(const std::string &result_name,
       ctx_.LookupValue(true_value, "missing_tile_select_true");
   mlir::Value false_mlir_value =
       ctx_.LookupValue(false_value, "missing_tile_select_false");
+  if (!mlir::isa<mlir::suvm::TileType>(mask_value.getType())) {
+    ICHECK(!dtype.is_bool()) << "Mask tiles cannot be yielded from scf.if";
+    SunmmioMlirType type(ctx_);
+    auto loc = type.Loc();
+    auto if_op = mlir::scf::IfOp::create(
+        ctx_.builder, loc, mlir::TypeRange{result_mlir_type},
+        type.EnsureI1(mask_value), /*withElseRegion=*/true);
+    {
+      mlir::OpBuilder::InsertionGuard guard(ctx_.builder);
+      ctx_.builder.setInsertionPointToStart(if_op.thenBlock());
+      mlir::scf::YieldOp::create(ctx_.builder, loc, true_mlir_value);
+      ctx_.builder.setInsertionPointToStart(if_op.elseBlock());
+      mlir::scf::YieldOp::create(ctx_.builder, loc, false_mlir_value);
+    }
+    BindRequiredResult(ctx_, result_name, if_op.getResult(0), "scf.if");
+    return SunMMIOValue{dtype, result_name, result_type};
+  }
   mlir::Value select_value =
       mlir::suvm::TileSelectOp::create(ctx_.builder, MapMlirLoc(ctx_),
                                        result_mlir_type, mask_value,

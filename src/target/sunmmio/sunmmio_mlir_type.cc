@@ -118,16 +118,16 @@ mlir::suvm::MemorySpaceAttr MapMemorySpaceAttr(mlir::MLIRContext *ctx,
                                                const std::string &space) {
   using mlir::suvm::MemorySpace;
   if (space.empty() || space == "global") {
-    return mlir::suvm::MemorySpaceAttr::get(ctx, MemorySpace::global);
+    return mlir::suvm::MemorySpaceAttr::get(ctx, MemorySpace::Global);
   }
   if (space == "shared.asram" || space == "asram") {
-    return mlir::suvm::MemorySpaceAttr::get(ctx, MemorySpace::asram);
+    return mlir::suvm::MemorySpaceAttr::get(ctx, MemorySpace::Asram);
   }
   if (space == "shared.wsram" || space == "wsram") {
-    return mlir::suvm::MemorySpaceAttr::get(ctx, MemorySpace::wsram);
+    return mlir::suvm::MemorySpaceAttr::get(ctx, MemorySpace::Wsram);
   }
   if (space == "shared.rsram" || space == "rsram") {
-    return mlir::suvm::MemorySpaceAttr::get(ctx, MemorySpace::rsram);
+    return mlir::suvm::MemorySpaceAttr::get(ctx, MemorySpace::Rsram);
   }
   LOG(FATAL) << "Unsupported SUVM memory space: " << space;
   TVM_FFI_UNREACHABLE();

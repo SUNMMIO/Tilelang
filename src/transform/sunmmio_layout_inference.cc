@@ -430,9 +430,8 @@ void SunmmioLayoutInferencePass::PropagateBFS() {
 
     // Generic kCommon via operator InferLayout.
     // Each op returns layout assignments for its operands (or {} if it has
-    // nothing to propose).  Copy returns {} — it does not propagate layouts;
-    // a DRAM<->RSRAM mismatch is bridged later in CopyNode::Lower by
-    // splitting into a dma_copy plus a sunmmio_layout_transform.
+    // nothing to propose). Copy can preserve a padded DRAM row in a complete
+    // RSRAM vector; other mismatches are bridged during copy lowering.
     auto args = BuildInferArgs();
     auto updates = op_list_[op_idx]->InferLayout(args, InferLevel::kCommon);
 
