@@ -6,6 +6,7 @@
 #include "sunmmio_mlir_type.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/Operation.h"
@@ -469,6 +470,8 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
           ctx_.builder.setInsertionPointToStart(&else_block);
           if (index + 1 < candidates.size()) {
             emit_case(index + 1);
+          } else {
+            mlir::LLVM::Trap::create(ctx_.builder, type.Loc());
           }
 
           ctx_.builder.setInsertionPointAfter(if_op);

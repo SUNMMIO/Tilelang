@@ -300,37 +300,43 @@ bool ExprUsesAnyVar(const PrimExpr &expr, const std::vector<Var> &vars) {
   return false;
 }
 
-std::vector<int64_t> EnumerateMaskCandidates(PrimExpr expr, int direction,
-                                             int mesh_nrow, int mesh_ncol,
-                                             arith::Analyzer *analyzer) {
+using CandidateDomains =
+    std::unordered_map<const VarNode *, std::vector<int64_t>>;
+
+std::optional<std::vector<int64_t>>
+EnumerateMaskCandidates(PrimExpr expr, int direction, int mesh_nrow,
+                        int mesh_ncol, const CandidateDomains &domains,
+                        arith::Analyzer *analyzer) {
   VarCollector collector;
   collector(expr);
   if (collector.vars.empty()) {
     std::optional<int64_t> value = EvalInt64(expr, analyzer);
     if (value && MaskAlignedWithDirection(UnsignedMask(*value), direction,
                                           mesh_nrow, mesh_ncol)) {
-      return {*value};
+      return std::vector<int64_t>{*value};
     }
-    return {};
-  }
-  if (collector.vars.size() > 2) {
-    return {};
+    return std::nullopt;
   }
 
-  int total_cores = mesh_nrow * mesh_ncol;
-  int64_t num_cases = 1;
-  for (size_t i = 0; i < collector.vars.size(); ++i) {
-    num_cases *= total_cores;
+  size_t num_cases = 1;
+  for (const Var &var : collector.vars) {
+    auto domain = domains.find(var.get());
+    if (domain == domains.end() || domain->second.empty() ||
+        num_cases > 4096U / domain->second.size()) {
+      return std::nullopt;
+    }
+    num_cases *= domain->second.size();
   }
 
   std::vector<int64_t> candidates;
-  for (int64_t case_id = 0; case_id < num_cases; ++case_id) {
+  for (size_t case_id = 0; case_id < num_cases; ++case_id) {
     Map<Var, PrimExpr> var_map;
-    int64_t case_value = case_id;
+    size_t case_value = case_id;
     for (const Var &var : collector.vars) {
-      int core = static_cast<int>(case_value % total_cores);
-      case_value /= total_cores;
-      var_map.Set(var, IntImm(var.dtype(), core));
+      const std::vector<int64_t> &domain = domains.at(var.get());
+      int64_t value = domain[case_value % domain.size()];
+      case_value /= domain.size();
+      var_map.Set(var, IntImm(var.dtype(), value));
     }
     PrimExpr candidate_expr = Substitute(expr, var_map);
     if (analyzer) {
@@ -338,12 +344,13 @@ std::vector<int64_t> EnumerateMaskCandidates(PrimExpr expr, int direction,
     }
     std::optional<int64_t> value = EvalInt64(candidate_expr, analyzer);
     if (!value) {
-      return {};
+      return std::nullopt;
     }
-    if (MaskAlignedWithDirection(UnsignedMask(*value), direction, mesh_nrow,
-                                 mesh_ncol)) {
-      AddUniqueInt64(&candidates, *value);
+    if (!MaskAlignedWithDirection(UnsignedMask(*value), direction, mesh_nrow,
+                                  mesh_ncol)) {
+      return std::nullopt;
     }
+    AddUniqueInt64(&candidates, *value);
   }
   return candidates;
 }
@@ -1429,6 +1436,35 @@ public:
   }
 
 private:
+  PrimExpr ResolveCandidateExpr(const PrimExpr &expr) const {
+    return let_bindings_.empty() ? expr : Substitute(expr, let_bindings_);
+  }
+
+  std::vector<int64_t> ConstantForDomain(const ForNode *op) const {
+    PrimExpr min = ResolveCandidateExpr(op->min);
+    PrimExpr extent = ResolveCandidateExpr(op->extent);
+    PrimExpr step = op->step.defined() ? ResolveCandidateExpr(op->step.value())
+                                       : make_const(op->loop_var.dtype(), 1);
+    if (analyzer_) {
+      min = analyzer_->Simplify(min);
+      extent = analyzer_->Simplify(extent);
+      step = analyzer_->Simplify(step);
+    }
+    const auto *min_imm = min.as<IntImmNode>();
+    const auto *extent_imm = extent.as<IntImmNode>();
+    const auto *step_imm = step.as<IntImmNode>();
+    if (!min_imm || !extent_imm || !step_imm || extent_imm->value < 0 ||
+        step_imm->value <= 0) {
+      return {};
+    }
+    std::vector<int64_t> values;
+    for (int64_t offset = 0; offset < extent_imm->value;
+         offset += step_imm->value) {
+      values.push_back(min_imm->value + offset);
+    }
+    return values;
+  }
+
   PrimExpr LocalMaskBitSet(PrimExpr local_mask, int local_index) const {
     PrimExpr bit = I64Imm(static_cast<int64_t>(uint64_t{1} << local_index));
     return (AsI64(local_mask) & bit) != I64Imm(0);
@@ -1585,11 +1621,14 @@ private:
             << "Validated tl.broadcast_ barrier mask is incompatible with "
                "its communication direction";
       } else if (!CanUseEntryDynamicBarrier(info.expr, direction)) {
-        info.candidates = EnumerateMaskCandidates(
-            info.expr, direction, mesh_nrow_, mesh_ncol_, analyzer_);
-        ICHECK(!info.candidates.empty())
-            << "Could not derive static candidate masks for validated "
+        std::optional<std::vector<int64_t>> candidates =
+            EnumerateMaskCandidates(ResolveCandidateExpr(info.expr), direction,
+                                    mesh_nrow_, mesh_ncol_, candidate_domains_,
+                                    analyzer_);
+        ICHECK(candidates && !candidates->empty())
+            << "Could not prove a complete static candidate set for validated "
                "tl.broadcast_ barrier mask";
+        info.candidates = std::move(*candidates);
       }
       return info;
     }
@@ -1604,11 +1643,13 @@ private:
     }
     if (!info.expr.as<IntImmNode>() &&
         !CanUseEntryDynamicBarrier(info.expr, direction)) {
-      info.candidates = EnumerateMaskCandidates(
-          info.expr, direction, mesh_nrow_, mesh_ncol_, analyzer_);
-      ICHECK(!info.candidates.empty())
-          << "Could not derive static candidate masks for dynamic "
+      std::optional<std::vector<int64_t>> candidates = EnumerateMaskCandidates(
+          ResolveCandidateExpr(info.expr), direction, mesh_nrow_, mesh_ncol_,
+          candidate_domains_, analyzer_);
+      ICHECK(candidates && !candidates->empty())
+          << "Could not prove a complete static candidate set for dynamic "
              "tl.broadcast_ barrier mask";
+      info.candidates = std::move(*candidates);
     }
     return info;
   }
@@ -1647,11 +1688,44 @@ private:
             extent && extent->value > 0 && extent->value <= max_cores
                 ? static_cast<int>(extent->value)
                 : -1;
+        if (current_kernel_core_extent_ > 0) {
+          std::vector<int64_t> values;
+          values.reserve(current_kernel_core_extent_);
+          for (int core = 0; core < current_kernel_core_extent_; ++core) {
+            values.push_back(core);
+          }
+          candidate_domains_[iv->var.get()] = std::move(values);
+        }
       }
     }
     Stmt stmt = StmtMutator::VisitStmt_(op);
+    if (op->attr_key == tir::attr::thread_extent) {
+      IterVar iv = Downcast<IterVar>(op->node);
+      candidate_domains_.erase(iv->var.get());
+    }
     current_kernel_core_id_ = old_kernel_core_id;
     current_kernel_core_extent_ = old_kernel_core_extent;
+    return stmt;
+  }
+
+  Stmt VisitStmt_(const ForNode *op) final {
+    std::vector<int64_t> domain = ConstantForDomain(op);
+    if (!domain.empty()) {
+      candidate_domains_[op->loop_var.get()] = std::move(domain);
+    }
+    Stmt stmt = StmtMutator::VisitStmt_(op);
+    candidate_domains_.erase(op->loop_var.get());
+    return stmt;
+  }
+
+  Stmt VisitStmt_(const LetStmtNode *op) final {
+    if (op->var.dtype().is_handle()) {
+      return StmtMutator::VisitStmt_(op);
+    }
+    PrimExpr resolved = ResolveCandidateExpr(op->value);
+    let_bindings_.Set(op->var, resolved);
+    Stmt stmt = StmtMutator::VisitStmt_(op);
+    let_bindings_.erase(op->var);
     return stmt;
   }
 
@@ -1660,6 +1734,8 @@ private:
   arith::Analyzer *analyzer_;
   Var current_kernel_core_id_;
   int current_kernel_core_extent_{-1};
+  CandidateDomains candidate_domains_;
+  Map<Var, PrimExpr> let_bindings_;
 };
 
 class InitReusableBarriersRewriter : public StmtMutator {

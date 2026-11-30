@@ -2,6 +2,7 @@
 
 #include "../../layout/cute_layout.h"
 
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "npuir/Dialect/SUVM/IR/Interfaces.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
 #include <tvm/tir/expr.h>
@@ -104,6 +105,8 @@ void SunmmioMlirContext::CloseCompletedMcastEpochs(SyncUnitMask links,
       builder.setInsertionPointToStart(&else_block);
       if (index + 1 < epoch.candidate_masks.size()) {
         emit_case(index + 1);
+      } else {
+        mlir::LLVM::Trap::create(builder, loc);
       }
       builder.setInsertionPointAfter(if_op);
     };

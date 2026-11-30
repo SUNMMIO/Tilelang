@@ -315,7 +315,7 @@ def test_incoming_multicast_epoch_crosses_neutral_control_flow(control_kind, tmp
     assert submit < control_index < link_sync < copy
 
 
-def test_broadcast_local_dynamic_mask_exceeding_barrier_budget_fails_early():
+def test_broadcast_local_dynamic_mask_uses_exact_domain_for_budget():
     src_data, dst_data, src_buf, dst_buf = _shared_buffers()
     bx = tvm.tir.Var("bx", "int32")
     bx_i64 = tvm.tir.Cast("int64", bx)
@@ -329,7 +329,7 @@ def test_broadcast_local_dynamic_mask_exceeding_barrier_budget_fails_early():
         _with_thread_extent(tvm.tir.For(bx, 0, 3, tvm.tir.ForKind.SERIAL, body)),
         [src_buf, dst_buf],
     )
-    with pytest.raises(Exception, match="requires 36 unique barriers.*only 14"):
+    with pytest.raises(Exception, match="requires 28 unique barriers.*only 14"):
         _build_sunmmio_source_from_stmt(stmt, params=[src_data, dst_data], inject_sync=True)
 
 
@@ -693,6 +693,7 @@ def test_dynamic_barrier_candidates(tmp_path):
     )
     assert src.count("suvm.barrier.init") == len(candidates)
     assert src.count("suvm.barrier.arrive_and_wait") == len(candidates)
+    assert "llvm.intr.trap" in src
 
 
 def test_nested_for_if_while_barrier_is_tokenless(tmp_path):
