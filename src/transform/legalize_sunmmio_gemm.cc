@@ -73,11 +73,13 @@
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/node/cast.h>
+#include <tvm/tir/analysis.h>
 #include <tvm/tir/buffer.h>
 #include <tvm/tir/op.h>
 #include <tvm/tir/stmt_functor.h>
 #include <tvm/tir/transform.h>
 
+#include <cmath>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -256,6 +258,127 @@ Call CloneGemmCallWithClearAccum(const CallNode *call, PrimExpr clear_accum) {
   args.Set(9, std::move(clear_accum));
   return Call(call->dtype, Downcast<Op>(call->op), args, call->annotations);
 }
+
+// Folds a private accumulator fill into the first iteration of a serial GEMM loop.
+class FoldGemmZeroInitialization : public StmtMutator {
+  const SunmmioTileProcessorConfig &cfg;
+  std::unordered_set<const VarNode *> private_buffers_;
+  bool has_aliases_{false};
+  arith::Analyzer analyzer;
+
+  static const CallNode *GetCall(const Stmt &stmt) {
+    const auto *eval = stmt.as<EvaluateNode>();
+    return eval ? eval->value.as<CallNode>() : nullptr;
+  }
+
+  Stmt TryFold(const Stmt &fill_stmt, const Stmt &loop_stmt) {
+    const auto *fill = GetCall(fill_stmt);
+    const auto *loop = loop_stmt.as<ForNode>();
+    if (!fill || !fill->op.same_as(Fill::Get()) || fill->args.size() != 2 ||
+        !is_zero(fill->args[1]) || !loop || loop->kind != ForKind::kSerial ||
+        !loop->HasTrivialStep() || !analyzer.CanProve(loop->extent > 0))
+      return Stmt();
+    if (const auto *value = fill->args[1].as<FloatImmNode>();
+        value && std::signbit(value->value))
+      return Stmt();
+
+    BufferRegion initialized = NormalizeToBufferRegion(fill->args[0]);
+    const Buffer &acc = initialized->buffer;
+    const VarNode *data = acc->data.get();
+    if (!private_buffers_.count(data) || initialized->region.size() != 2 ||
+        acc.scope() != kSunmmioScopeRSRAM)
+      return Stmt();
+    Array<Stmt> body = {loop->body};
+    if (const auto *seq = loop->body.as<SeqStmtNode>())
+      body = seq->seq;
+    if (body.empty())
+      return Stmt();
+    const auto *gemm = GetCall(body.back());
+    if (!gemm || (!gemm->op.same_as(Gemm::Get()) &&
+                  !gemm->op.same_as(GemmPy::Get())) || gemm->args.size() < 10 ||
+        !is_zero(gemm->args[9]) || IsBatchReductionGemm(gemm) ||
+        GetBf16AsramGemmInfo(gemm, cfg))
+      return Stmt();
+    BufferRegion destination = NormalizeToBufferRegion(gemm->args[2]);
+    if (!destination->buffer.same_as(acc) ||
+        destination->region.size() != initialized->region.size())
+      return Stmt();
+
+    auto uses_accumulator = [&](const VarNode *var) { return var == data; };
+    if (UsesVar(loop->min, uses_accumulator) ||
+        UsesVar(loop->extent, uses_accumulator))
+      return Stmt();
+    auto uses_induction = [&](const VarNode *var) {
+      return var == loop->loop_var.get();
+    };
+    for (size_t axis = 0; axis < initialized->region.size(); ++axis) {
+      const Range &old_range = initialized->region[axis];
+      const Range &new_range = destination->region[axis];
+      if (UsesVar(new_range->min, uses_induction) ||
+          UsesVar(new_range->extent, uses_induction) ||
+          UsesVar(new_range->min, uses_accumulator) ||
+          UsesVar(new_range->extent, uses_accumulator) ||
+          !analyzer.CanProveEqual(old_range->min, new_range->min) ||
+          !analyzer.CanProveEqual(old_range->extent, new_range->extent))
+        return Stmt();
+    }
+    if (NormalizeToBufferRegion(gemm->args[0])->buffer->data.get() == data ||
+        NormalizeToBufferRegion(gemm->args[1])->buffer->data.get() == data ||
+        UsesVar(gemm->args[0], uses_accumulator) ||
+        UsesVar(gemm->args[1], uses_accumulator))
+      return Stmt();
+    for (size_t i = 0; i + 1 < body.size(); ++i) {
+      const auto *call = GetCall(body[i]);
+      auto src = GetSrcBuffer(call);
+      auto dst = GetDstBuffer(call);
+      if (!src || !dst || (*src)->data.get() == data || (*dst)->data.get() == data ||
+          UsesVar(body[i], uses_accumulator))
+        return Stmt();
+    }
+    body.Set(body.size() - 1, Evaluate(CloneGemmCallWithClearAccum(
+                                  gemm, loop->loop_var == loop->min)));
+    For updated = ffi::GetRef<For>(loop);
+    updated.CopyOnWrite()->body = SeqStmt::Flatten(body);
+    return updated;
+  }
+
+  Stmt VisitStmt_(const SeqStmtNode *node) final {
+    Stmt visited = StmtMutator::VisitStmt_(node);
+    const auto *seq = visited.as<SeqStmtNode>();
+    if (!seq)
+      return visited;
+    Array<Stmt> rewritten;
+    for (size_t i = 0; i < seq->seq.size(); ++i) {
+      if (i + 1 < seq->seq.size()) {
+        Stmt folded = TryFold(seq->seq[i], seq->seq[i + 1]);
+        if (folded.defined()) {
+          rewritten.push_back(folded);
+          ++i;
+          continue;
+        }
+      }
+      rewritten.push_back(seq->seq[i]);
+    }
+    return SeqStmt::Flatten(rewritten);
+  }
+
+public:
+  FoldGemmZeroInitialization(const Stmt &body,
+                             const SunmmioTileProcessorConfig &config)
+      : cfg(config) {
+    PostOrderVisit(body, [&](const ObjectRef &node) {
+      if (const auto *block = node.as<BlockNode>()) {
+        has_aliases_ |= !block->match_buffers.empty();
+        for (const Buffer &buffer : block->alloc_buffers)
+          private_buffers_.insert(buffer->data.get());
+      }
+    });
+  }
+
+  Stmt Rewrite(const Stmt &body) {
+    return has_aliases_ ? body : VisitStmt(body);
+  }
+};
 
 class BatchReductionAccumulatorRewriter : public StmtExprMutator {
   Stmt VisitStmt_(const EvaluateNode *op) final {
@@ -1697,6 +1820,7 @@ PrimFunc Run(PrimFunc f, bool twice) {
   // constant-true acc. Normalize clear semantics before bf16 stripe expansion
   // so the logical accumulator is initialized at most once.
   PrimFuncNode *fp = f.CopyOnWrite();
+  body = FoldGemmZeroInitialization(body, cfg).Rewrite(body);
   fp->body = BatchReductionAccumulatorRewriter()(body);
 
   // Phase 1: structured reaching-defs analysis.
