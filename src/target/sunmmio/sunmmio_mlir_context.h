@@ -82,7 +82,6 @@ struct SunmmioMlirContext {
                                                  const PendingSyncState &rhs);
   void AddPendingSyncOperation(mlir::Operation *op, SyncUnitMask units);
   SyncUnitMask PendingSyncUnits() const;
-  bool HasPendingSyncUnits(SyncUnitMask units) const;
   void CompletePendingSyncUnits(SyncUnitMask units);
   SyncUnitMask PreparedMcastLinks() const;
   SyncUnitMask PreparedMcastOdmas() const;

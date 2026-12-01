@@ -492,10 +492,11 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
       };
 
   auto emit_sync = [&](SunmmioMlirContext::SyncUnitMask requested_units) {
-    if (!ctx_.HasPendingSyncUnits(requested_units)) {
+    SunmmioMlirContext::SyncUnitMask units_mask =
+        requested_units & ctx_.PendingSyncUnits();
+    if (units_mask == SunmmioMlirContext::kNoSyncUnits) {
       return;
     }
-    SunmmioMlirContext::SyncUnitMask units_mask = requested_units;
     mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
     mlir::suvm::SyncOp::create(
         ctx_.builder, type.MakeDebugLoc("sunmmio_sync"),

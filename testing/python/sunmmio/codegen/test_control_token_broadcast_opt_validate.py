@@ -152,9 +152,9 @@ def _broadcast_stmt(*, direction=0, mask=None, src_core=None):
     return _with_decl_buffers(body, [src_buf, dst_buf]), [src_data, dst_data]
 
 
-def test_unit_sync_marker_codegen_validates_with_original_npuir(tmp_path):
+def test_unit_sync_marker_prunes_idle_units(tmp_path):
     # TileLang's mask is independent from NPU-IR's enum values: bit 0 is
-    # ODMA0 and bit 2 is TC. One pending unit keeps the original full mask.
+    # ODMA0 and bit 2 is TC. Only ODMA0 is pending at the marker.
     elem_ty = tvm.ir.PrimType("bfloat16")
     src_data = tvm.tir.Var("src_data", tvm.ir.PointerType(elem_ty, "global"))
     dst_data = tvm.tir.Var("dst_data", tvm.ir.PointerType(elem_ty, "shared.rsram"))
@@ -176,9 +176,65 @@ def test_unit_sync_marker_codegen_validates_with_original_npuir(tmp_path):
         opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
     )
     sync_line = next(line for line in src.splitlines() if "suvm.sync" in line)
-    assert "odma0,tc" in sync_line
+    assert "odma0" in sync_line
+    assert "tc" not in sync_line
     assert "!suvm.token" not in src
     assert "suvm.wait_token" not in src
+
+
+@pytest.mark.parametrize(
+    ("direction", "mcast_dst_scope", "link_name", "link_bit", "dma_order"),
+    [
+        pytest.param(0, "shared.asram", "hlink", 0b01000, ("odma0", "odma1"), id="hlink"),
+        pytest.param(1, "shared.wsram", "vlink", 0b10000, ("odma1", "odma0"), id="vlink"),
+    ],
+)
+def test_unit_sync_marker_prunes_link_completed_by_odma_reuse(
+    tmp_path,
+    direction,
+    mcast_dst_scope,
+    link_name,
+    link_bit,
+    dma_order,
+):
+    elem_ty = tvm.ir.PrimType("bfloat16")
+
+    def make_buffer(name, scope):
+        data = tvm.tir.Var(f"{name}_data", tvm.ir.PointerType(elem_ty, scope))
+        return data, tvm.tir.decl_buffer((32, 32), "bfloat16", name=name, data=data, scope=scope)
+
+    mcast_src_data, mcast_src = make_buffer("McastSrc", "shared.rsram")
+    mcast_dst_data, mcast_dst = make_buffer("McastDst", mcast_dst_scope)
+    odma0_src_data, odma0_src = make_buffer("Odma0Src", "global")
+    odma0_dst_data, odma0_dst = make_buffer("Odma0Dst", "shared.rsram")
+    odma1_src_data, odma1_src = make_buffer("Odma1Src", "shared.rsram")
+    odma1_dst_data, odma1_dst = make_buffer("Odma1Dst", "shared.asram")
+    dmas = {
+        "odma0": tvm.tir.Evaluate(_dma(odma0_src, odma0_dst)),
+        "odma1": tvm.tir.Evaluate(_dma(odma1_src, odma1_dst)),
+    }
+    body = tvm.tir.SeqStmt(
+        [
+            tvm.tir.Evaluate(_broadcast(mcast_src, mcast_dst, direction=direction)),
+            *(dmas[name] for name in dma_order),
+            tvm.tir.Evaluate(_unit_sync(0b00011 | link_bit)),
+        ]
+    )
+    buffers = [mcast_src, mcast_dst, odma0_src, odma0_dst, odma1_src, odma1_dst]
+    params = [mcast_src_data, mcast_dst_data, odma0_src_data, odma0_dst_data, odma1_src_data, odma1_dst_data]
+    src = _validate_stmt_codegen(
+        _with_decl_buffers(_with_thread_extent(body), buffers),
+        tmp_path,
+        params=params,
+        mlir_filename=f"sync_marker_prunes_completed_{link_name}.mlir",
+        expected_fragments=("suvm.mcast.submit", "suvm.copy_async", "suvm.sync"),
+        opt_args=MCAST_VERIFY_ARGS,
+    )
+
+    sync_lines = [line.replace(" ", "") for line in src.splitlines() if "suvm.sync" in line]
+    assert len(sync_lines) == 2
+    assert sync_lines[0] == f"suvm.sync{link_name}"
+    assert sync_lines[1] == "suvm.syncodma0,odma1"
 
 
 def test_broadcast_dynamic_row_mask_uses_per_group_barrier_ids(tmp_path):

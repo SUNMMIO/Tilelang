@@ -40,10 +40,6 @@ SunmmioMlirContext::SyncUnitMask SunmmioMlirContext::PendingSyncUnits() const {
   return units;
 }
 
-bool SunmmioMlirContext::HasPendingSyncUnits(SyncUnitMask units) const {
-  return (PendingSyncUnits() & units) != kNoSyncUnits;
-}
-
 void SunmmioMlirContext::CompletePendingSyncUnits(SyncUnitMask units) {
   for (auto it = pending_sync_state.operations.begin();
        it != pending_sync_state.operations.end();) {
