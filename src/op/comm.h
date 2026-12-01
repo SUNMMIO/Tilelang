@@ -17,6 +17,9 @@ TVM_DLL const Op &broadcast_();
 // Internal proof attached by ValidateDynamicCommPutRoutes before LowerTileOp.
 constexpr const char *kCommPutDirectionAttr = "tl.comm_put_direction";
 constexpr const char *kCommBarrierMaskAttr = "tl.comm_barrier_mask";
+constexpr const char *kCommBarrierCandidateMasksAttr =
+    "tl.comm_barrier_candidate_masks";
+constexpr const char *kCommMcastBatchEndAttr = "tl.comm_mcast_batch_end";
 constexpr const char *kCommPutRecvMaskAttr = "tl.comm_put_recv_mask";
 constexpr const char *kAttrAllowRank3Multicast =
     "tl.allow_rank3_allreduce_multicast";

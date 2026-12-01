@@ -61,7 +61,6 @@ def test_sync(is_log=False):
         "T.sunmmio_sync(",
         "T.mma_sunmmio(",
         "T.barrier_init(",
-        "T.barrier_arrive_and_wait(",
         "T.broadcast_(",
     ]
 
@@ -82,7 +81,6 @@ def test_sync(is_log=False):
         "T.sunmmio_sync(",
         "T.mma_sunmmio(",
         "T.barrier_init(",
-        "T.barrier_arrive_and_wait(",
         "T.broadcast_(",
     ]
 

@@ -2,11 +2,13 @@
 
 #include "../../layout/cute_layout.h"
 
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "npuir/Dialect/SUVM/IR/Interfaces.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
 #include <tvm/tir/expr.h>
 #include <tvm/tir/op.h>
 
+#include <functional>
 #include <limits>
 
 namespace tvm {
@@ -51,6 +53,131 @@ void SunmmioMlirContext::CompletePendingSyncUnits(SyncUnitMask units) {
       ++it;
     }
   }
+  auto mark_link_complete = [&](mlir::suvm::SyncUnits link,
+                                std::optional<PendingMcastEpoch> *epoch) {
+    SyncUnitMask link_mask = ToSyncUnitMask(link);
+    if ((units & link_mask) != 0 && epoch->has_value()) {
+      ICHECK_EQ(epoch->value().link, link_mask);
+      epoch->value().link_complete = true;
+    }
+  };
+  mark_link_complete(mlir::suvm::SyncUnits::hlink, &pending_hlink_epoch);
+  mark_link_complete(mlir::suvm::SyncUnits::vlink, &pending_vlink_epoch);
+}
+
+SunmmioMlirContext::SyncUnitMask
+SunmmioMlirContext::PreparedMcastLinks() const {
+  SyncUnitMask links = kNoSyncUnits;
+  for (const PreparedMcastEpoch &prepared : prepared_mcast_epochs) {
+    links |= prepared.epoch.link;
+  }
+  return links;
+}
+
+SunmmioMlirContext::SyncUnitMask
+SunmmioMlirContext::PreparedMcastOdmas() const {
+  SyncUnitMask odmas = kNoSyncUnits;
+  for (const PreparedMcastEpoch &prepared : prepared_mcast_epochs) {
+    odmas |= prepared.epoch.sending_odma;
+  }
+  return odmas;
+}
+
+void SunmmioMlirContext::AddPreparedMcast(mlir::Value config,
+                                          PendingMcastEpoch epoch) {
+  ICHECK(config) << "cannot prepare a multicast without a config handle";
+  ICHECK_EQ((PreparedMcastLinks() & epoch.link), 0U)
+      << "cannot prepare two multicasts for the same link";
+  ICHECK_EQ((PreparedMcastOdmas() & epoch.sending_odma), 0U)
+      << "cannot prepare two multicasts for the same sending ODMA";
+  prepared_mcast_epochs.push_back({config, std::move(epoch)});
+}
+
+void SunmmioMlirContext::SubmitPreparedMcasts(mlir::Location loc) {
+  for (PreparedMcastEpoch &prepared : prepared_mcast_epochs) {
+    auto submit =
+        mlir::suvm::MulticastSubmitOp::create(builder, loc, prepared.config);
+    auto config =
+        prepared.config.getDefiningOp<mlir::suvm::MulticastConfigOp>();
+    ICHECK(config && llvm::succeeded(config.verify()))
+        << "tl.broadcast_ generated an invalid SUVM config";
+    ICHECK(llvm::succeeded(config.verifyWithDeviceArch(
+        mlir::suvm::symbolizeDeviceArch("a4e").value())))
+        << "tl.broadcast_ violates A4E multicast data-path constraints";
+    ICHECK(llvm::succeeded(submit.verify()))
+        << "prepared multicast generated an invalid submit";
+    AddPendingSyncOperation(submit.getOperation(), prepared.epoch.link);
+    std::optional<PendingMcastEpoch> *pending =
+        prepared.epoch.link == ToSyncUnitMask(mlir::suvm::SyncUnits::hlink)
+            ? &pending_hlink_epoch
+            : &pending_vlink_epoch;
+    ICHECK(!pending->has_value())
+        << "cannot submit a prepared multicast while its link is in flight";
+    *pending = std::move(prepared.epoch);
+  }
+  prepared_mcast_epochs.clear();
+}
+
+void SunmmioMlirContext::CloseCompletedMcastEpochs(SyncUnitMask links,
+                                                   mlir::Location loc) {
+  auto emit_epoch_barrier = [&](const PendingMcastEpoch &epoch) {
+    ICHECK(epoch.link_complete)
+        << "cannot close a multicast epoch before its link sync";
+    if (epoch.candidate_masks.empty()) {
+      auto barrier_it = barrier_by_mask.find(epoch.barrier_key);
+      ICHECK(barrier_it != barrier_by_mask.end() && barrier_it->second)
+          << "completed multicast epoch has no planned barrier";
+      (void)mlir::suvm::BarrierArriveAndWaitOp::create(builder, loc,
+                                                       barrier_it->second);
+      return;
+    }
+
+    ICHECK(epoch.dynamic_mask)
+        << "candidate multicast barrier has no dynamic mask";
+    std::function<void(size_t)> emit_case = [&](size_t index) {
+      ICHECK_LT(index, epoch.candidate_masks.size());
+      int64_t candidate = epoch.candidate_masks[index];
+      mlir::Value candidate_value =
+          mlir::arith::ConstantIntOp::create(builder, loc, candidate, 64)
+              .getResult();
+      mlir::Value matches = mlir::arith::CmpIOp::create(
+          builder, loc, mlir::arith::CmpIPredicate::eq, epoch.dynamic_mask,
+          candidate_value);
+      auto if_op = mlir::scf::IfOp::create(builder, loc, matches,
+                                           /*withElseRegion=*/true);
+
+      mlir::Block &then_block = if_op.getThenRegion().front();
+      builder.setInsertionPointToStart(&then_block);
+      auto barrier_it = static_barrier_by_mask.find(candidate);
+      ICHECK(barrier_it != static_barrier_by_mask.end() && barrier_it->second)
+          << "completed multicast candidate has no static barrier";
+      (void)mlir::suvm::BarrierArriveAndWaitOp::create(builder, loc,
+                                                       barrier_it->second);
+
+      mlir::Block &else_block = if_op.getElseRegion().front();
+      builder.setInsertionPointToStart(&else_block);
+      if (index + 1 < epoch.candidate_masks.size()) {
+        emit_case(index + 1);
+      } else {
+        mlir::LLVM::Trap::create(builder, loc);
+      }
+      builder.setInsertionPointAfter(if_op);
+    };
+    emit_case(0);
+  };
+
+  auto close = [&](mlir::suvm::SyncUnits link,
+                   std::optional<PendingMcastEpoch> *epoch) {
+    if ((links & ToSyncUnitMask(link)) == 0 || !epoch->has_value()) {
+      return;
+    }
+    ICHECK(epoch->value().link_complete)
+        << "multicast protocol boundary reached before link completion";
+    emit_epoch_barrier(epoch->value());
+    epoch->reset();
+  };
+  close(mlir::suvm::SyncUnits::hlink, &pending_hlink_epoch);
+  close(mlir::suvm::SyncUnits::vlink, &pending_vlink_epoch);
 }
 
 void SunmmioMlirContext::CompleteConsumedTileLoads(mlir::Operation *consumer) {

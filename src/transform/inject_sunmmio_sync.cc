@@ -24,6 +24,7 @@
  */
 
 #include <tvm/arith/analyzer.h>
+#include <tvm/arith/pattern.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/target/target.h>
 #include <tvm/tir/builtin.h>
@@ -38,6 +39,7 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -47,6 +49,7 @@
 #include "../target/sunmmio_utils.h"
 #include "common/attr.h"
 #include "common/mx_view.h"
+#include "common/sunmmio_physical_region.h"
 
 namespace tvm {
 namespace tl {
@@ -298,37 +301,43 @@ bool ExprUsesAnyVar(const PrimExpr &expr, const std::vector<Var> &vars) {
   return false;
 }
 
-std::vector<int64_t> EnumerateMaskCandidates(PrimExpr expr, int direction,
-                                             int mesh_nrow, int mesh_ncol,
-                                             arith::Analyzer *analyzer) {
+using CandidateDomains =
+    std::unordered_map<const VarNode *, std::vector<int64_t>>;
+
+std::optional<std::vector<int64_t>>
+EnumerateMaskCandidates(PrimExpr expr, int direction, int mesh_nrow,
+                        int mesh_ncol, const CandidateDomains &domains,
+                        arith::Analyzer *analyzer) {
   VarCollector collector;
   collector(expr);
   if (collector.vars.empty()) {
     std::optional<int64_t> value = EvalInt64(expr, analyzer);
     if (value && MaskAlignedWithDirection(UnsignedMask(*value), direction,
                                           mesh_nrow, mesh_ncol)) {
-      return {*value};
+      return std::vector<int64_t>{*value};
     }
-    return {};
-  }
-  if (collector.vars.size() > 2) {
-    return {};
+    return std::nullopt;
   }
 
-  int total_cores = mesh_nrow * mesh_ncol;
-  int64_t num_cases = 1;
-  for (size_t i = 0; i < collector.vars.size(); ++i) {
-    num_cases *= total_cores;
+  size_t num_cases = 1;
+  for (const Var &var : collector.vars) {
+    auto domain = domains.find(var.get());
+    if (domain == domains.end() || domain->second.empty() ||
+        num_cases > 4096U / domain->second.size()) {
+      return std::nullopt;
+    }
+    num_cases *= domain->second.size();
   }
 
   std::vector<int64_t> candidates;
-  for (int64_t case_id = 0; case_id < num_cases; ++case_id) {
+  for (size_t case_id = 0; case_id < num_cases; ++case_id) {
     Map<Var, PrimExpr> var_map;
-    int64_t case_value = case_id;
+    size_t case_value = case_id;
     for (const Var &var : collector.vars) {
-      int core = static_cast<int>(case_value % total_cores);
-      case_value /= total_cores;
-      var_map.Set(var, IntImm(var.dtype(), core));
+      const std::vector<int64_t> &domain = domains.at(var.get());
+      int64_t value = domain[case_value % domain.size()];
+      case_value /= domain.size();
+      var_map.Set(var, IntImm(var.dtype(), value));
     }
     PrimExpr candidate_expr = Substitute(expr, var_map);
     if (analyzer) {
@@ -336,12 +345,13 @@ std::vector<int64_t> EnumerateMaskCandidates(PrimExpr expr, int direction,
     }
     std::optional<int64_t> value = EvalInt64(candidate_expr, analyzer);
     if (!value) {
-      return {};
+      return std::nullopt;
     }
-    if (MaskAlignedWithDirection(UnsignedMask(*value), direction, mesh_nrow,
-                                 mesh_ncol)) {
-      AddUniqueInt64(&candidates, *value);
+    if (!MaskAlignedWithDirection(UnsignedMask(*value), direction, mesh_nrow,
+                                  mesh_ncol)) {
+      return std::nullopt;
     }
+    AddUniqueInt64(&candidates, *value);
   }
   return candidates;
 }
@@ -417,18 +427,55 @@ PrimExpr GetBroadcastSrcCore(const CallNode *call) {
   return call->args[index];
 }
 
-bool RegionIntersect(const Region &lhs, const Region &rhs) {
-  if (lhs.size() != rhs.size()) {
-    return true;
-  }
-  for (size_t i = 0; i < lhs.size(); ++i) {
-    arith::IntSet lhs_set = arith::IntSet::FromRange(lhs[i]);
-    arith::IntSet rhs_set = arith::IntSet::FromRange(rhs[i]);
-    if (arith::Intersect({lhs_set, rhs_set}).IsNothing()) {
-      return false;
+class UnsafeLoopDomainExprDetector : public ExprVisitor {
+public:
+  bool HasUnsafeExpr() const { return has_unsafe_expr_; }
+
+  void VisitExpr_(const VarNode *op) final {
+    if (op->dtype.is_handle()) {
+      has_unsafe_expr_ = true;
     }
   }
-  return true;
+
+  void VisitExpr_(const BufferLoadNode *op) final { has_unsafe_expr_ = true; }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (op->dtype.is_handle()) {
+      has_unsafe_expr_ = true;
+      return;
+    }
+    ExprVisitor::VisitExpr_(op);
+  }
+
+private:
+  bool has_unsafe_expr_{false};
+};
+
+bool CanUseLoopDomainForRegionCover(const PrimExpr &expr) {
+  if (!expr.defined() || expr.dtype().is_handle()) {
+    return false;
+  }
+  UnsafeLoopDomainExprDetector detector;
+  detector(expr);
+  return !detector.HasUnsafeExpr();
+}
+
+Region CoverRegionWithLoopDomain(const Region &region, const Var &loop_var,
+                                 const Range &loop_domain) {
+  ffi::Map<Var, arith::IntSet> domains;
+  domains.Set(loop_var, arith::IntSet::FromRange(loop_domain));
+  ffi::Array<arith::IntSet> relaxed = arith::EvalSet(region, domains);
+  ICHECK_EQ(relaxed.size(), region.size());
+
+  Region covered;
+  covered.reserve(relaxed.size());
+  arith::Analyzer analyzer;
+  for (const arith::IntSet &set : relaxed) {
+    PrimExpr min = analyzer.Simplify(set.min());
+    PrimExpr extent = analyzer.Simplify(set.max() - min + 1);
+    covered.push_back(Range::FromMinExtent(min, extent));
+  }
+  return covered;
 }
 
 bool IsRsramBuffer(const Buffer &buffer) {
@@ -463,11 +510,38 @@ struct UnitAccess {
   bool write{false};
   AccessProducerKind producer_kind{AccessProducerKind::kAsync};
   SunmmioSyncUnits units{kSunmmioSyncNone};
+  SunmmioSyncUnits resource_units{kSunmmioSyncNone};
+  PrimExpr extra_byte_offset;
   bool whole_storage{false};
 };
 
+bool SameUnitAccess(const UnitAccess &lhs, const UnitAccess &rhs) {
+  bool same_buffer = lhs.buffer.same_as(rhs.buffer) ||
+                     (lhs.buffer->data.same_as(rhs.buffer->data) &&
+                      StructuralEqual()(lhs.buffer, rhs.buffer));
+  return same_buffer && StructuralEqual()(lhs.region, rhs.region) &&
+         lhs.write == rhs.write && lhs.producer_kind == rhs.producer_kind &&
+         lhs.units == rhs.units && lhs.resource_units == rhs.resource_units &&
+         lhs.whole_storage == rhs.whole_storage &&
+         ((!lhs.extra_byte_offset.defined() &&
+           !rhs.extra_byte_offset.defined()) ||
+          (lhs.extra_byte_offset.defined() && rhs.extra_byte_offset.defined() &&
+           StructuralEqual()(lhs.extra_byte_offset, rhs.extra_byte_offset)));
+}
+
+void AppendUniqueAccess(std::vector<UnitAccess> *accesses,
+                        const UnitAccess &access) {
+  if (std::none_of(accesses->begin(), accesses->end(),
+                   [&](const UnitAccess &existing) {
+                     return SameUnitAccess(existing, access);
+                   })) {
+    accesses->push_back(access);
+  }
+}
+
 bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
-                             const MXViewMap &views) {
+                             const MXViewMap &views,
+                             arith::Analyzer *analyzer) {
   auto left = views.find(lhs.buffer->data.get());
   auto right = views.find(rhs.buffer->data.get());
   if (left != views.end() || right != views.end()) {
@@ -476,12 +550,46 @@ bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
       return false;
     if (left == views.end() || right == views.end())
       return true;
-    if (left->second.field != right->second.field)
-      return false;
     if (lhs.whole_storage || rhs.whole_storage) {
       return lhs.write || rhs.write;
     }
-    return RegionIntersect(lhs.region, rhs.region);
+    auto normalize_field = [&](const UnitAccess &access,
+                               const MXViewInfo &info) {
+      if (!info.binding->annotations.count(kMXFieldLayout) ||
+          !info.binding->annotations.count(kMXFieldOffset)) {
+        return std::optional<SunmmioPhysicalRegion>();
+      }
+      const ffi::Any &offset_value =
+          info.binding->annotations.at(kMXFieldOffset);
+      int64_t field_offset = 0;
+      if (auto offset = offset_value.as<Integer>()) {
+        field_offset = offset.value().IntValue();
+      } else if (const auto *offset = offset_value.as<IntImmNode>()) {
+        field_offset = offset->value;
+      } else {
+        return std::optional<SunmmioPhysicalRegion>();
+      }
+      return NormalizeSunmmioLayoutPhysicalRegion(
+          BufferRegion(access.buffer, access.region),
+          Downcast<Layout>(info.binding->annotations.at(kMXFieldLayout)),
+          info.parent->data, field_offset, access.extra_byte_offset, analyzer);
+    };
+    std::optional<SunmmioPhysicalRegion> left_physical =
+        normalize_field(lhs, left->second);
+    std::optional<SunmmioPhysicalRegion> right_physical =
+        normalize_field(rhs, right->second);
+    if (left_physical && right_physical) {
+      return !CanProveSunmmioPhysicalRegionsDisjoint(*left_physical,
+                                                     *right_physical, analyzer);
+    }
+    bool no_extra_offsets =
+        (!lhs.extra_byte_offset.defined() ||
+         analyzer->CanProveEqual(lhs.extra_byte_offset, 0)) &&
+        (!rhs.extra_byte_offset.defined() ||
+         analyzer->CanProveEqual(rhs.extra_byte_offset, 0));
+    if (left->second.field != right->second.field && no_extra_offsets)
+      return false;
+    return true;
   }
   if (!lhs.buffer->data.same_as(rhs.buffer->data)) {
     return false;
@@ -489,13 +597,32 @@ bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
   if (lhs.whole_storage || rhs.whole_storage) {
     return lhs.write || rhs.write;
   }
-  if (lhs.buffer.same_as(rhs.buffer) ||
-      StructuralEqual()(lhs.buffer, rhs.buffer)) {
-    return RegionIntersect(lhs.region, rhs.region);
+  if (((lhs.units | rhs.units) & (kSunmmioSyncHlink | kSunmmioSyncVlink)) &&
+      lhs.buffer.scope() == kSunmmioScopeRSRAM) {
+    // NPU-IR treats RSRAM views of the same allocation with different
+    // shifts as aliases when verifying multicast completion.
+    PrimExpr left_shift =
+        lhs.extra_byte_offset.defined() ? lhs.extra_byte_offset : PrimExpr(0);
+    PrimExpr right_shift =
+        rhs.extra_byte_offset.defined() ? rhs.extra_byte_offset : PrimExpr(0);
+    if (!analyzer->CanProveEqual(left_shift, right_shift)) {
+      return lhs.write || rhs.write;
+    }
   }
-  // Different views of the same storage may use unrelated shapes, strides, or
-  // element offsets. Treat them as aliases until their physical address ranges
-  // can be proven disjoint.
+
+  BufferRegion left_region(lhs.buffer, lhs.region);
+  BufferRegion right_region(rhs.buffer, rhs.region);
+  std::optional<SunmmioPhysicalRegion> left_physical =
+      NormalizeSunmmioPhysicalRegion(left_region, lhs.extra_byte_offset,
+                                     analyzer);
+  std::optional<SunmmioPhysicalRegion> right_physical =
+      NormalizeSunmmioPhysicalRegion(right_region, rhs.extra_byte_offset,
+                                     analyzer);
+  if (left_physical && right_physical &&
+      CanProveSunmmioPhysicalRegionsDisjoint(*left_physical, *right_physical,
+                                             analyzer)) {
+    return false;
+  }
   return true;
 }
 
@@ -515,6 +642,9 @@ bool NeedsUnitSync(const UnitAccess &producer, const UnitAccess &consumer) {
 
 class InjectUnitSyncRewriter : public StmtMutator {
 public:
+  explicit InjectUnitSyncRewriter(arith::Analyzer *analyzer)
+      : analyzer_(analyzer) {}
+
   Stmt operator()(Stmt body) {
     views_ = CollectMXViews(body);
     Stmt rewritten = VisitStmt(body);
@@ -524,11 +654,206 @@ public:
   }
 
 private:
+  struct ControlFlowSummary {
+    std::vector<UnitAccess> accesses;
+    std::vector<UnitAccess> exit_state;
+    SunmmioSyncUnits forced_units{kSunmmioSyncNone};
+  };
+
   MXViewMap views_;
+  arith::Analyzer *analyzer_;
+  ControlFlowSummary *active_summary_{nullptr};
   static constexpr SunmmioSyncUnits kTileMemoryUnits =
       kSunmmioSyncVector | kSunmmioSyncRsram;
   static constexpr SunmmioSyncUnits kLinkUnits =
       kSunmmioSyncHlink | kSunmmioSyncVlink;
+  static constexpr SunmmioSyncUnits kAllUnits =
+      kSunmmioSyncOdma0 | kSunmmioSyncOdma1 | kSunmmioSyncTc |
+      kSunmmioSyncHlink | kSunmmioSyncVlink | kSunmmioSyncVector |
+      kSunmmioSyncRsram;
+
+  static SunmmioSyncUnits UnitsInState(const std::vector<UnitAccess> &state) {
+    SunmmioSyncUnits units = kSunmmioSyncNone;
+    for (const UnitAccess &access : state) {
+      units |= access.units;
+    }
+    return units;
+  }
+
+  static std::vector<UnitAccess>
+  MergeStates(const std::vector<UnitAccess> &lhs,
+              const std::vector<UnitAccess> &rhs) {
+    std::vector<UnitAccess> merged = lhs;
+    for (const UnitAccess &access : rhs) {
+      AppendUniqueAccess(&merged, access);
+    }
+    return merged;
+  }
+
+  void ObserveAccesses(const std::vector<UnitAccess> &accesses) {
+    if (!active_summary_) {
+      return;
+    }
+    for (const UnitAccess &access : accesses) {
+      AppendUniqueAccess(&active_summary_->accesses, access);
+    }
+  }
+
+  ControlFlowSummary AnalyzeControlFlowBody(const Stmt &body) {
+    std::vector<UnitAccess> saved_pending = std::move(pending_);
+    ControlFlowSummary *saved_summary = active_summary_;
+
+    pending_.clear();
+    ControlFlowSummary summary;
+    active_summary_ = &summary;
+    VisitStmt(body);
+    summary.exit_state = pending_;
+
+    pending_ = std::move(saved_pending);
+    active_summary_ = saved_summary;
+    return summary;
+  }
+
+  SunmmioSyncUnits
+  RequiredSyncAgainst(const std::vector<UnitAccess> &producers,
+                      const std::vector<UnitAccess> &consumers) const {
+    SunmmioSyncUnits required = kSunmmioSyncNone;
+    for (const UnitAccess &consumer : consumers) {
+      for (const UnitAccess &producer : producers) {
+        if (AccessRegionsMayOverlap(producer, consumer, views_, analyzer_) &&
+            NeedsUnitSync(producer, consumer)) {
+          required |= producer.units;
+        }
+      }
+    }
+    return required;
+  }
+
+  bool AccessesShareStorage(const UnitAccess &lhs,
+                            const UnitAccess &rhs) const {
+    auto left = views_.find(lhs.buffer->data.get());
+    auto right = views_.find(rhs.buffer->data.get());
+    if (left != views_.end() || right != views_.end()) {
+      if (!MXStorageRoot(lhs.buffer, views_)
+               .same_as(MXStorageRoot(rhs.buffer, views_))) {
+        return false;
+      }
+      return left == views_.end() || right == views_.end() ||
+             left->second.field == right->second.field;
+    }
+    return lhs.buffer->data.same_as(rhs.buffer->data);
+  }
+
+  static PrimExpr LoopStep(const ForNode *loop) {
+    if (!loop->step.defined() || is_zero(loop->step.value())) {
+      return make_const(loop->loop_var.dtype(), 1);
+    }
+    return loop->step.value();
+  }
+
+  bool HasAtMostOneIteration(const ForNode *loop) const {
+    return analyzer_ && analyzer_->CanProve(loop->extent <= 1);
+  }
+
+  bool CanCoverLoop(const ForNode *loop) const {
+    PrimExpr step_expr = LoopStep(loop);
+    const auto *step = step_expr.as<IntImmNode>();
+    bool supported_kind = loop->kind == ForKind::kSerial ||
+                          loop->kind == ForKind::kParallel ||
+                          loop->kind == ForKind::kVectorized;
+    return supported_kind && !loop->thread_binding.defined() && step &&
+           step->value > 0 && loop->annotations.empty() &&
+           CanUseLoopDomainForRegionCover(loop->min) &&
+           CanUseLoopDomainForRegionCover(loop->extent);
+  }
+
+  bool PairwiseDisjointAcrossIterations(const UnitAccess &access,
+                                        const ForNode *loop) const {
+    if (HasAtMostOneIteration(loop)) {
+      return true;
+    }
+    PrimExpr step_expr = LoopStep(loop);
+    const auto *step = step_expr.as<IntImmNode>();
+    if (!step || step->value <= 0) {
+      return false;
+    }
+    for (const Range &range : access.region) {
+      Array<PrimExpr> linear =
+          arith::DetectLinearEquation(range->min, {loop->loop_var});
+      if (linear.size() != 2) {
+        continue;
+      }
+      const auto *coefficient = linear[0].as<IntImmNode>();
+      PrimExpr simplified_extent =
+          analyzer_ ? analyzer_->Simplify(range->extent) : range->extent;
+      const auto *extent = simplified_extent.as<IntImmNode>();
+      if (!coefficient || !extent || extent->value <= 0) {
+        continue;
+      }
+      __int128 distance = static_cast<__int128>(coefficient->value) *
+                          static_cast<__int128>(step->value);
+      if (distance < 0) {
+        distance = -distance;
+      }
+      if (distance >= extent->value) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool CanAccumulateAcrossLoop(const UnitAccess &pending,
+                               const std::vector<UnitAccess> &body_accesses,
+                               const ForNode *loop) const {
+    // NPU-IR currently requires explicit loop-carried completion for DMA, TC,
+    // and link operations even when TileLang can prove affine regions disjoint.
+    // Restrict cross-iteration accumulation to tile-memory operations whose
+    // vector/RSRAM lowering supports the same disjoint-span proof.
+    if (pending.whole_storage || pending.units != kTileMemoryUnits ||
+        pending.producer_kind == AccessProducerKind::kAsync) {
+      return false;
+    }
+    if (!CanCoverLoop(loop)) {
+      return false;
+    }
+    if (!PairwiseDisjointAcrossIterations(pending, loop)) {
+      return false;
+    }
+    for (const UnitAccess &current : body_accesses) {
+      if (!AccessesShareStorage(pending, current) ||
+          !NeedsUnitSync(pending, current)) {
+        continue;
+      }
+      bool same_buffer = pending.buffer.same_as(current.buffer) ||
+                         (pending.buffer->data.same_as(current.buffer->data) &&
+                          StructuralEqual()(pending.buffer, current.buffer));
+      if (current.whole_storage || !same_buffer ||
+          !StructuralEqual()(pending.region, current.region)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  UnitAccess CoverAccessOverLoop(const UnitAccess &access,
+                                 const ForNode *loop) const {
+    UnitAccess covered = access;
+    covered.region = CoverRegionWithLoopDomain(
+        access.region, loop->loop_var,
+        Range::FromMinExtent(loop->min, loop->extent));
+    return covered;
+  }
+
+  std::vector<UnitAccess>
+  CoverStateOverLoop(const std::vector<UnitAccess> &state,
+                     const ForNode *loop) const {
+    std::vector<UnitAccess> covered;
+    covered.reserve(state.size());
+    for (const UnitAccess &access : state) {
+      AppendUniqueAccess(&covered, CoverAccessOverLoop(access, loop));
+    }
+    return covered;
+  }
 
   static Stmt MakeSync(SunmmioSyncUnits units) {
     ICHECK_NE(units, kSunmmioSyncNone);
@@ -550,10 +875,18 @@ private:
     return SeqStmt::Flatten(Array<Stmt>{std::move(stmt), MakeSync(units)});
   }
 
-  static UnitAccess MakeRegionAccess(const BufferRegion &region, bool write,
-                                     AccessProducerKind kind,
-                                     SunmmioSyncUnits units) {
-    return {region->buffer, region->region, write, kind, units};
+  static UnitAccess
+  MakeRegionAccess(const BufferRegion &region, bool write,
+                   AccessProducerKind kind, SunmmioSyncUnits units,
+                   PrimExpr extra_byte_offset = PrimExpr(),
+                   SunmmioSyncUnits resource_units = kSunmmioSyncNone) {
+    return {region->buffer,
+            region->region,
+            write,
+            kind,
+            units,
+            resource_units == kSunmmioSyncNone ? units : resource_units,
+            std::move(extra_byte_offset)};
   }
 
   static SunmmioSyncUnits OdmaUnits(const CallNode *call) {
@@ -578,9 +911,14 @@ private:
       ICHECK_GE(call->args.size(), 2U);
       CollectRegionArgumentLoads(call, {0, 1}, argument_loads);
       SunmmioSyncUnits units = OdmaUnits(call);
+      PrimExpr source_offset;
+      if (call->op.same_as(dma_copy())) {
+        ICHECK_GE(call->args.size(), 3U);
+        source_offset = call->args[2];
+      }
       accesses->push_back(
           MakeRegionAccess(NormalizeToBufferRegion(call->args[0]), false,
-                           AccessProducerKind::kAsync, units));
+                           AccessProducerKind::kAsync, units, source_offset));
       accesses->push_back(
           MakeRegionAccess(NormalizeToBufferRegion(call->args[1]), true,
                            AccessProducerKind::kAsync, units));
@@ -637,16 +975,14 @@ private:
           << "tl.broadcast_ requires a constant row/column direction";
       SunmmioSyncUnits units =
           direction->value == 0 ? kSunmmioSyncHlink : kSunmmioSyncVlink;
+      SunmmioSyncUnits sending_odma = OdmaUnits(call);
       accesses->push_back(MakeRegionAccess(
           NormalizeToBufferRegion(call->args[kBroadcastArgSrc]), false,
-          AccessProducerKind::kAsync, units));
+          AccessProducerKind::kAsync, units,
+          call->args[kBroadcastArgSrcOffsetByte], sending_odma));
       accesses->push_back(MakeRegionAccess(
           NormalizeToBufferRegion(call->args[kBroadcastArgDst]), true,
-          AccessProducerKind::kAsync, units));
-      // SUVM codegen keeps multicast and its link sync in the same source-core
-      // branch. Unguarded multicasts remain pending until the post-collective
-      // barrier, which completes the link before all participant cores leave.
-      *completed_inline = BroadcastCallHasSrcCore(call);
+          AccessProducerKind::kAsync, units, PrimExpr(), sending_odma));
       return true;
     }
     return false;
@@ -716,7 +1052,7 @@ private:
     SunmmioSyncUnits required = kSunmmioSyncNone;
     for (const UnitAccess &consumer : accesses) {
       for (const UnitAccess &producer : pending_) {
-        if (!AccessRegionsMayOverlap(producer, consumer, views_) ||
+        if (!AccessRegionsMayOverlap(producer, consumer, views_, analyzer_) ||
             !NeedsUnitSync(producer, consumer)) {
           continue;
         }
@@ -741,6 +1077,7 @@ private:
 
   SunmmioSyncUnits ProcessAccesses(const std::vector<UnitAccess> &accesses,
                                    bool completed_inline = false) {
+    ObserveAccesses(accesses);
     SunmmioSyncUnits required = RequiredSync(accesses);
     CompleteUnits(required);
     if (!completed_inline) {
@@ -751,6 +1088,7 @@ private:
 
   SunmmioSyncUnits
   SynchronizeBeforeLoads(const std::vector<UnitAccess> &accesses) {
+    ObserveAccesses(accesses);
     SunmmioSyncUnits required = RequiredSync(accesses);
     CompleteUnits(required);
     return required;
@@ -768,6 +1106,27 @@ private:
       units |= access.units;
     }
     return units;
+  }
+
+  SunmmioSyncUnits PendingUnitsForAllocation(const Var &buffer_var) const {
+    SunmmioSyncUnits units = kSunmmioSyncNone;
+    for (const UnitAccess &access : pending_) {
+      if (access.producer_kind == AccessProducerKind::kAsync &&
+          MXStorageRoot(access.buffer, views_).same_as(buffer_var)) {
+        units |= access.units;
+      }
+    }
+    return units;
+  }
+
+  void ForgetAllocation(const Var &buffer_var) {
+    pending_.erase(
+        std::remove_if(
+            pending_.begin(), pending_.end(),
+            [&](const UnitAccess &access) {
+              return MXStorageRoot(access.buffer, views_).same_as(buffer_var);
+            }),
+        pending_.end());
   }
 
   Stmt VisitStmt_(const SeqStmtNode *op) final {
@@ -791,14 +1150,20 @@ private:
       ICHECK_EQ(call->args.size(), 1U);
       const auto *units = call->args[0].as<IntImmNode>();
       ICHECK(units) << "tl.sunmmio_sync expects a constant unit mask";
+      if (active_summary_) {
+        active_summary_->forced_units |=
+            static_cast<SunmmioSyncUnits>(units->value);
+      }
       CompleteUnits(static_cast<SunmmioSyncUnits>(units->value));
       return StmtMutator::VisitStmt_(op);
     }
 
     if (call && call->op.same_as(barrier_arrive_and_wait())) {
-      SunmmioSyncUnits completed_links = PendingUnits() & kLinkUnits;
-      CompleteUnits(completed_links);
-      return PrependSync(StmtMutator::VisitStmt_(op), completed_links);
+      if (active_summary_) {
+        active_summary_->forced_units |= kAllUnits;
+      }
+      SunmmioSyncUnits completed = DrainPending();
+      return PrependSync(StmtMutator::VisitStmt_(op), completed);
     }
 
     std::vector<UnitAccess> accesses;
@@ -807,7 +1172,29 @@ private:
     if (call &&
         GetAsyncAccesses(call, &accesses, &argument_loads, &completed_inline)) {
       SunmmioSyncUnits required = SynchronizeBeforeLoads(argument_loads);
+      if (call->op.same_as(broadcast_())) {
+        if (active_summary_) {
+          active_summary_->forced_units |= kAllUnits;
+        }
+        const auto *direction =
+            call->args[kBroadcastArgDirection].as<IntImmNode>();
+        ICHECK(direction);
+        SunmmioSyncUnits link =
+            direction->value == 0 ? kSunmmioSyncHlink : kSunmmioSyncVlink;
+        SunmmioSyncUnits sending_odma = OdmaUnits(call);
+        for (const UnitAccess &pending : pending_) {
+          bool pending_link = (pending.units & kLinkUnits) != 0;
+          if (!pending_link || (pending.units & link) != 0 ||
+              (pending.resource_units & sending_odma) != 0) {
+            required |= pending.units;
+          }
+        }
+        CompleteUnits(required);
+      }
       if (call->op.same_as(device_lib())) {
+        if (active_summary_) {
+          active_summary_->forced_units |= kTileMemoryUnits;
+        }
         // The library owns the vector unit for this call, including accesses
         // to caller buffers that do not overlap its operands.
         SunmmioSyncUnits units = PendingUnits() & kTileMemoryUnits;
@@ -856,6 +1243,8 @@ private:
                           false,
                           AccessProducerKind::kTileLoad,
                           kTileMemoryUnits,
+                          kSunmmioSyncNone,
+                          {},
                           true});
     }
     if (IsRsramBuffer(op->buffer)) {
@@ -865,8 +1254,13 @@ private:
           region.push_back(Range::FromMinExtent(index, 1));
         }
       }
-      accesses.push_back({op->buffer, std::move(region), true,
-                          AccessProducerKind::kTileStore, kTileMemoryUnits,
+      accesses.push_back({op->buffer,
+                          std::move(region),
+                          true,
+                          AccessProducerKind::kTileStore,
+                          kTileMemoryUnits,
+                          kSunmmioSyncNone,
+                          {},
                           scalar_rsram});
     }
     SunmmioSyncUnits required = ProcessAccesses(accesses);
@@ -901,7 +1295,14 @@ private:
     }
     CollectTileLoads(op->condition, &accesses);
     SunmmioSyncUnits required = ProcessAccesses(accesses);
-    return PrependSync(StmtMutator::VisitStmt_(op), required);
+    Stmt body = VisitStmt(op->body);
+    SunmmioSyncUnits lifetime_units = PendingUnitsForAllocation(op->buffer_var);
+    CompleteUnits(lifetime_units);
+    ForgetAllocation(op->buffer_var);
+    body = AppendSync(std::move(body), lifetime_units);
+    Stmt rewritten = Allocate(op->buffer_var, op->dtype, op->extents,
+                              op->condition, body, op->annotations, op->span);
+    return PrependSync(std::move(rewritten), required);
   }
 
   Stmt VisitStmt_(const BufferRealizeNode *op) final {
@@ -923,80 +1324,217 @@ private:
   }
 
   Stmt VisitStmt_(const IfThenElseNode *op) final {
-    // A unit sync is safe on a path that did not submit work. Draining at
-    // structured-control-flow boundaries avoids recreating token SSA while
-    // preserving correctness for path-dependent pending work.
-    SunmmioSyncUnits prefix = DrainPending();
+    ControlFlowSummary then_summary = AnalyzeControlFlowBody(op->then_case);
+    ControlFlowSummary else_summary;
+    if (op->else_case.defined()) {
+      else_summary = AnalyzeControlFlowBody(op->else_case.value());
+    }
+    std::vector<UnitAccess> branch_accesses =
+        MergeStates(then_summary.accesses, else_summary.accesses);
+    SunmmioSyncUnits branch_forced =
+        then_summary.forced_units | else_summary.forced_units;
 
-    pending_.clear();
     std::vector<UnitAccess> condition_loads;
     CollectTileLoads(op->condition, &condition_loads);
-    RecordAccesses(condition_loads);
-    std::vector<UnitAccess> branch_entry = pending_;
+    SunmmioSyncUnits prefix = ProcessAccesses(condition_loads);
+    prefix |= RequiredSyncAgainst(pending_, branch_accesses) & kLinkUnits;
+    SunmmioSyncUnits branch_link_units =
+        UnitsInState(branch_accesses) & kLinkUnits;
+    prefix |=
+        (PendingUnits() & kLinkUnits) & (branch_forced | branch_link_units);
+    CompleteUnits(prefix);
 
+    std::vector<UnitAccess> branch_entry = pending_;
+    SunmmioSyncUnits entry_links = UnitsInState(branch_entry) & kLinkUnits;
+
+    pending_ = branch_entry;
     Stmt then_case = VisitStmt(op->then_case);
-    then_case = AppendSync(std::move(then_case), DrainPending());
+    SunmmioSyncUnits then_links = (PendingUnits() & kLinkUnits) & ~entry_links;
+    CompleteUnits(then_links);
+    then_case = AppendSync(std::move(then_case), then_links);
+    ICHECK_EQ(PendingUnits() & entry_links, entry_links)
+        << "if-then path changed an incoming multicast epoch";
+    std::vector<UnitAccess> then_exit = pending_;
 
     Stmt else_case;
+    std::vector<UnitAccess> else_exit = branch_entry;
     if (op->else_case.defined()) {
       pending_ = branch_entry;
       else_case = VisitStmt(op->else_case.value());
-      else_case = AppendSync(std::move(else_case), DrainPending());
-    } else {
-      pending_ = branch_entry;
-      SunmmioSyncUnits false_path_units = DrainPending();
-      if (false_path_units != kSunmmioSyncNone) {
-        else_case = MakeSync(false_path_units);
-      }
+      SunmmioSyncUnits else_links =
+          (PendingUnits() & kLinkUnits) & ~entry_links;
+      CompleteUnits(else_links);
+      else_case = AppendSync(std::move(else_case), else_links);
+      ICHECK_EQ(PendingUnits() & entry_links, entry_links)
+          << "if-else path changed an incoming multicast epoch";
+      else_exit = pending_;
     }
-    pending_.clear();
+    pending_ = MergeStates(then_exit, else_exit);
     Stmt rewritten = IfThenElse(op->condition, then_case, else_case, op->span);
     return PrependSync(std::move(rewritten), prefix);
   }
 
   Stmt VisitStmt_(const ForNode *op) final {
-    // Conservatively drain at entry and at each backedge. Straight-line code
-    // remains dependency-driven; loop overlap can be recovered later with a
-    // dedicated unit-aware loop-carried analysis.
-    SunmmioSyncUnits prefix = DrainPending();
-    pending_.clear();
     std::vector<UnitAccess> header_loads;
     CollectTileLoads(op->min, &header_loads);
     CollectTileLoads(op->extent, &header_loads);
     if (op->step.has_value()) {
       CollectTileLoads(op->step.value(), &header_loads);
     }
-    RecordAccesses(header_loads);
-    SunmmioSyncUnits header_units = PendingUnits();
-    bool parent_in_tiles = in_tiles_;
-    in_tiles_ |= op->annotations.count(tl::attr::tile_scope_entry) != 0;
+    if (!header_loads.empty() || !op->annotations.empty() ||
+        op->thread_binding.defined()) {
+      SunmmioSyncUnits prefix = DrainPending();
+      pending_.clear();
+      RecordAccesses(header_loads);
+      SunmmioSyncUnits header_units = PendingUnits();
+      bool parent_in_tiles = in_tiles_;
+      in_tiles_ |= op->annotations.count(tl::attr::tile_scope_entry) != 0;
+      Stmt body = VisitStmt(op->body);
+      in_tiles_ = parent_in_tiles;
+      body = AppendSync(std::move(body), DrainPending());
+      pending_.clear();
+      Stmt loop = For(op->loop_var, op->min, op->extent, op->kind, body,
+                      op->thread_binding, op->annotations, op->step, op->span);
+      loop = AppendSync(std::move(loop), header_units);
+      return PrependSync(std::move(loop), prefix);
+    }
+
+    if (is_zero(op->extent)) {
+      std::vector<UnitAccess> entry_state = pending_;
+      pending_.clear();
+      Stmt body = VisitStmt(op->body);
+      pending_ = std::move(entry_state);
+      return For(op->loop_var, op->min, op->extent, op->kind, body,
+                 op->thread_binding, op->annotations, op->step, op->span);
+    }
+
+    ControlFlowSummary summary = AnalyzeControlFlowBody(op->body);
+    SunmmioSyncUnits prefix = RequiredSyncAgainst(pending_, summary.accesses);
+    SunmmioSyncUnits body_link_units =
+        UnitsInState(summary.accesses) & kLinkUnits;
+    prefix |= PendingUnits() & (summary.forced_units | body_link_units);
+    CompleteUnits(prefix);
+    std::vector<UnitAccess> entry_state = pending_;
+
+    pending_ = entry_state;
     Stmt body = VisitStmt(op->body);
-    in_tiles_ = parent_in_tiles;
-    body = AppendSync(std::move(body), DrainPending());
-    pending_.clear();
+
+    SunmmioSyncUnits backedge_units = kSunmmioSyncNone;
+    SunmmioSyncUnits body_exit_units = UnitsInState(summary.exit_state);
+    if (!HasAtMostOneIteration(op)) {
+      backedge_units |= summary.forced_units & body_exit_units;
+      for (const UnitAccess &access : summary.exit_state) {
+        if ((access.units & kLinkUnits) != 0 ||
+            !CanAccumulateAcrossLoop(access, summary.accesses, op)) {
+          backedge_units |= access.units;
+        }
+      }
+    }
+    body = AppendSync(std::move(body), backedge_units);
+    CompleteUnits(backedge_units);
+
+    std::vector<UnitAccess> executed_state = pending_;
+    if (CanCoverLoop(op)) {
+      executed_state = CoverStateOverLoop(executed_state, op);
+    }
+    bool executes = analyzer_ && analyzer_->CanProve(op->extent > 0);
+    pending_ = executes ? std::move(executed_state)
+                        : MergeStates(entry_state, executed_state);
+
     Stmt loop = For(op->loop_var, op->min, op->extent, op->kind, body,
                     op->thread_binding, op->annotations, op->step, op->span);
-    loop = AppendSync(std::move(loop), header_units);
     return PrependSync(std::move(loop), prefix);
   }
 
   Stmt VisitStmt_(const WhileNode *op) final {
-    SunmmioSyncUnits prefix = DrainPending();
-    pending_.clear();
     std::vector<UnitAccess> condition_loads;
     CollectTileLoads(op->condition, &condition_loads);
-    RecordAccesses(condition_loads);
-    SunmmioSyncUnits condition_units = PendingUnits();
+    if (!condition_loads.empty()) {
+      SunmmioSyncUnits prefix = DrainPending();
+      pending_.clear();
+      RecordAccesses(condition_loads);
+      SunmmioSyncUnits condition_units = PendingUnits();
+      Stmt body = VisitStmt(op->body);
+      body = AppendSync(std::move(body), DrainPending());
+      pending_.clear();
+      Stmt loop = While(op->condition, body, op->span);
+      loop = AppendSync(std::move(loop), condition_units);
+      return PrependSync(std::move(loop), prefix);
+    }
+
+    if (is_zero(op->condition)) {
+      return ffi::GetRef<Stmt>(op);
+    }
+
+    ControlFlowSummary summary = AnalyzeControlFlowBody(op->body);
+    SunmmioSyncUnits prefix = RequiredSyncAgainst(pending_, summary.accesses);
+    SunmmioSyncUnits body_link_units =
+        UnitsInState(summary.accesses) & kLinkUnits;
+    prefix |= PendingUnits() & (summary.forced_units | body_link_units);
+    CompleteUnits(prefix);
+    std::vector<UnitAccess> entry_state = pending_;
+
+    pending_ = entry_state;
     Stmt body = VisitStmt(op->body);
-    body = AppendSync(std::move(body), DrainPending());
-    pending_.clear();
+    SunmmioSyncUnits backedge_units = UnitsInState(summary.exit_state);
+    body = AppendSync(std::move(body), backedge_units);
+    CompleteUnits(backedge_units);
+    std::vector<UnitAccess> executed_state = pending_;
+    pending_ = MergeStates(entry_state, executed_state);
+
     Stmt loop = While(op->condition, body, op->span);
-    loop = AppendSync(std::move(loop), condition_units);
     return PrependSync(std::move(loop), prefix);
   }
 
   std::vector<UnitAccess> pending_;
   bool in_tiles_{false};
+};
+
+class MarkMulticastBatchesRewriter : public StmtMutator {
+private:
+  static bool IsBroadcast(const Stmt &stmt) {
+    const auto *evaluate = stmt.as<EvaluateNode>();
+    const auto *call = evaluate ? evaluate->value.as<CallNode>() : nullptr;
+    return call && call->op.same_as(broadcast_());
+  }
+
+  static Stmt SetBatchEnd(const Stmt &stmt, bool is_end) {
+    const auto *evaluate = stmt.as<EvaluateNode>();
+    ICHECK(evaluate);
+    Call call = Downcast<Call>(evaluate->value);
+    auto *node = call.CopyOnWrite();
+    if (is_end) {
+      node->annotations.Set(kCommMcastBatchEndAttr, Integer(1));
+    } else {
+      node->annotations.erase(kCommMcastBatchEndAttr);
+    }
+    return Evaluate(std::move(call), evaluate->span);
+  }
+
+  Stmt VisitStmt_(const EvaluateNode *op) final {
+    Stmt stmt = StmtMutator::VisitStmt_(op);
+    return IsBroadcast(stmt) ? SetBatchEnd(stmt, true) : stmt;
+  }
+
+  Stmt VisitStmt_(const SeqStmtNode *op) final {
+    Array<Stmt> sequence;
+    for (const Stmt &stmt : op->seq) {
+      Stmt rewritten = VisitStmt(stmt);
+      if (const auto *nested = rewritten.as<SeqStmtNode>()) {
+        for (const Stmt &child : nested->seq) {
+          sequence.push_back(child);
+        }
+      } else {
+        sequence.push_back(rewritten);
+      }
+    }
+    for (size_t i = 0; i + 1 < sequence.size(); ++i) {
+      if (IsBroadcast(sequence[i]) && IsBroadcast(sequence[i + 1])) {
+        sequence.Set(i, SetBatchEnd(sequence[i], false));
+      }
+    }
+    return SeqStmt::Flatten(sequence);
+  }
 };
 
 class InjectBroadcastBarriersRewriter : public StmtMutator {
@@ -1012,6 +1550,35 @@ public:
   }
 
 private:
+  PrimExpr ResolveCandidateExpr(const PrimExpr &expr) const {
+    return let_bindings_.empty() ? expr : Substitute(expr, let_bindings_);
+  }
+
+  std::vector<int64_t> ConstantForDomain(const ForNode *op) const {
+    PrimExpr min = ResolveCandidateExpr(op->min);
+    PrimExpr extent = ResolveCandidateExpr(op->extent);
+    PrimExpr step = op->step.defined() ? ResolveCandidateExpr(op->step.value())
+                                       : make_const(op->loop_var.dtype(), 1);
+    if (analyzer_) {
+      min = analyzer_->Simplify(min);
+      extent = analyzer_->Simplify(extent);
+      step = analyzer_->Simplify(step);
+    }
+    const auto *min_imm = min.as<IntImmNode>();
+    const auto *extent_imm = extent.as<IntImmNode>();
+    const auto *step_imm = step.as<IntImmNode>();
+    if (!min_imm || !extent_imm || !step_imm || extent_imm->value < 0 ||
+        step_imm->value <= 0) {
+      return {};
+    }
+    std::vector<int64_t> values;
+    for (int64_t offset = 0; offset < extent_imm->value;
+         offset += step_imm->value) {
+      values.push_back(min_imm->value + offset);
+    }
+    return values;
+  }
+
   PrimExpr LocalMaskBitSet(PrimExpr local_mask, int local_index) const {
     PrimExpr bit = I64Imm(static_cast<int64_t>(uint64_t{1} << local_index));
     return (AsI64(local_mask) & bit) != I64Imm(0);
@@ -1096,6 +1663,52 @@ private:
     return current_kernel_core_id_;
   }
 
+  bool CanUseEntryDynamicBarrier(const PrimExpr &expr, int direction) const {
+    if (!current_kernel_core_id_.defined() ||
+        current_kernel_core_extent_ <= 0) {
+      return false;
+    }
+
+    VarCollector collector;
+    collector(expr);
+    if (collector.vars.empty()) {
+      return false;
+    }
+    for (const Var &var : collector.vars) {
+      if (!var.same_as(current_kernel_core_id_)) {
+        return false;
+      }
+    }
+
+    int active_cores = current_kernel_core_extent_;
+    uint64_t active_mask =
+        active_cores == 64 ? ~uint64_t{0} : (uint64_t{1} << active_cores) - 1;
+    std::optional<uint64_t> shared_mask;
+    for (int core = 0; core < active_cores; ++core) {
+      Map<Var, PrimExpr> replacements;
+      replacements.Set(current_kernel_core_id_,
+                       IntImm(current_kernel_core_id_.dtype(), core));
+      PrimExpr value = Substitute(expr, replacements);
+      std::optional<int64_t> evaluated = EvalInt64(value, analyzer_);
+      if (!evaluated) {
+        return false;
+      }
+      uint64_t mask = UnsignedMask(*evaluated);
+      if (mask == 0 || (mask & ~active_mask) != 0 ||
+          !MaskAlignedWithDirection(mask, direction, mesh_nrow_, mesh_ncol_)) {
+        return false;
+      }
+      if (shared_mask && mask != *shared_mask) {
+        return false;
+      }
+      shared_mask = mask;
+    }
+    // One hardware barrier ID has one global participant mask. Disjoint core
+    // groups still need distinct IDs because their owners initialize in
+    // parallel in the same SPMD kernel.
+    return shared_mask.has_value();
+  }
+
   BarrierMaskInfo GetBroadcastBarrierMask(const CallNode *call) const {
     const auto *direction_imm =
         call->args[kBroadcastArgDirection].as<IntImmNode>();
@@ -1115,12 +1728,15 @@ private:
                                         mesh_nrow_, mesh_ncol_))
             << "Validated tl.broadcast_ barrier mask is incompatible with "
                "its communication direction";
-      } else {
-        info.candidates = EnumerateMaskCandidates(
-            info.expr, direction, mesh_nrow_, mesh_ncol_, analyzer_);
-        ICHECK(!info.candidates.empty())
-            << "Could not derive static candidate masks for validated "
+      } else if (!CanUseEntryDynamicBarrier(info.expr, direction)) {
+        std::optional<std::vector<int64_t>> candidates =
+            EnumerateMaskCandidates(ResolveCandidateExpr(info.expr), direction,
+                                    mesh_nrow_, mesh_ncol_, candidate_domains_,
+                                    analyzer_);
+        ICHECK(candidates && !candidates->empty())
+            << "Could not prove a complete static candidate set for validated "
                "tl.broadcast_ barrier mask";
+        info.candidates = std::move(*candidates);
       }
       return info;
     }
@@ -1133,12 +1749,15 @@ private:
     if (analyzer_) {
       info.expr = analyzer_->Simplify(info.expr);
     }
-    if (!info.expr.as<IntImmNode>()) {
-      info.candidates = EnumerateMaskCandidates(
-          info.expr, direction, mesh_nrow_, mesh_ncol_, analyzer_);
-      ICHECK(!info.candidates.empty())
-          << "Could not derive static candidate masks for dynamic "
+    if (!info.expr.as<IntImmNode>() &&
+        !CanUseEntryDynamicBarrier(info.expr, direction)) {
+      std::optional<std::vector<int64_t>> candidates = EnumerateMaskCandidates(
+          ResolveCandidateExpr(info.expr), direction, mesh_nrow_, mesh_ncol_,
+          candidate_domains_, analyzer_);
+      ICHECK(candidates && !candidates->empty())
+          << "Could not prove a complete static candidate set for dynamic "
              "tl.broadcast_ barrier mask";
+      info.candidates = std::move(*candidates);
     }
     return info;
   }
@@ -1149,32 +1768,82 @@ private:
       return StmtMutator::VisitStmt_(op);
     }
     BarrierMaskInfo participant_mask = GetBroadcastBarrierMask(call);
-    Array<Stmt> stmts;
-    stmts.push_back(Evaluate(Call(DataType::Handle(), barrier_arrive_and_wait(),
-                                  MakeBarrierArgs(participant_mask))));
-    stmts.push_back(StmtMutator::VisitStmt_(op));
-    stmts.push_back(Evaluate(Call(DataType::Handle(), barrier_arrive_and_wait(),
-                                  MakeBarrierArgs(participant_mask))));
-    return SeqStmt::Flatten(stmts);
+    Call rewritten = ffi::GetRef<Call>(call);
+    auto *node = rewritten.CopyOnWrite();
+    node->annotations.Set(kCommBarrierMaskAttr, participant_mask.expr);
+    if (!participant_mask.candidates.empty()) {
+      Array<Integer> candidates;
+      for (int64_t mask : participant_mask.candidates) {
+        candidates.push_back(Integer(mask));
+      }
+      node->annotations.Set(kCommBarrierCandidateMasksAttr, candidates);
+    } else {
+      node->annotations.erase(kCommBarrierCandidateMasksAttr);
+    }
+    return Evaluate(std::move(rewritten), op->span);
   }
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
-    PrimExpr old_kernel_core_id = current_kernel_core_id_;
+    Var old_kernel_core_id = current_kernel_core_id_;
+    int old_kernel_core_extent = current_kernel_core_extent_;
     if (op->attr_key == tir::attr::thread_extent) {
       IterVar iv = Downcast<IterVar>(op->node);
       if (iv->thread_tag == "blockIdx.x") {
         current_kernel_core_id_ = iv->var;
+        const auto *extent = op->value.as<IntImmNode>();
+        int max_cores = mesh_nrow_ * mesh_ncol_;
+        current_kernel_core_extent_ =
+            extent && extent->value > 0 && extent->value <= max_cores
+                ? static_cast<int>(extent->value)
+                : -1;
+        if (current_kernel_core_extent_ > 0) {
+          std::vector<int64_t> values;
+          values.reserve(current_kernel_core_extent_);
+          for (int core = 0; core < current_kernel_core_extent_; ++core) {
+            values.push_back(core);
+          }
+          candidate_domains_[iv->var.get()] = std::move(values);
+        }
       }
     }
     Stmt stmt = StmtMutator::VisitStmt_(op);
+    if (op->attr_key == tir::attr::thread_extent) {
+      IterVar iv = Downcast<IterVar>(op->node);
+      candidate_domains_.erase(iv->var.get());
+    }
     current_kernel_core_id_ = old_kernel_core_id;
+    current_kernel_core_extent_ = old_kernel_core_extent;
+    return stmt;
+  }
+
+  Stmt VisitStmt_(const ForNode *op) final {
+    std::vector<int64_t> domain = ConstantForDomain(op);
+    if (!domain.empty()) {
+      candidate_domains_[op->loop_var.get()] = std::move(domain);
+    }
+    Stmt stmt = StmtMutator::VisitStmt_(op);
+    candidate_domains_.erase(op->loop_var.get());
+    return stmt;
+  }
+
+  Stmt VisitStmt_(const LetStmtNode *op) final {
+    if (op->var.dtype().is_handle()) {
+      return StmtMutator::VisitStmt_(op);
+    }
+    PrimExpr resolved = ResolveCandidateExpr(op->value);
+    let_bindings_.Set(op->var, resolved);
+    Stmt stmt = StmtMutator::VisitStmt_(op);
+    let_bindings_.erase(op->var);
     return stmt;
   }
 
   int mesh_nrow_{0};
   int mesh_ncol_{0};
   arith::Analyzer *analyzer_;
-  PrimExpr current_kernel_core_id_;
+  Var current_kernel_core_id_;
+  int current_kernel_core_extent_{-1};
+  CandidateDomains candidate_domains_;
+  Map<Var, PrimExpr> let_bindings_;
 };
 
 class InitReusableBarriersRewriter : public StmtMutator {
@@ -1228,6 +1897,25 @@ private:
                  "block required by suvm.barrier.init";
           AddUniqueBarrierMaskInfo(&masks, info);
         }
+        if (call->op.same_as(broadcast_())) {
+          auto mask = call->annotations.Get(kCommBarrierMaskAttr);
+          ICHECK(mask) << "tl.broadcast_ is missing its planned barrier mask";
+          BarrierMaskInfo info;
+          info.expr = Downcast<PrimExpr>(mask.value());
+          if (auto candidates =
+                  call->annotations.Get(kCommBarrierCandidateMasksAttr)) {
+            for (const Integer &candidate :
+                 Downcast<Array<Integer>>(candidates.value())) {
+              AddUniqueInt64(&info.candidates, candidate.IntValue());
+            }
+          }
+          ICHECK(!info.candidates.empty() ||
+                 !ExprUsesAnyVar(info.expr, scoped_vars_))
+              << "dynamic multicast barrier mask depends on a local "
+                 "control-flow variable and cannot be initialized in the "
+                 "enclosing entry block required by suvm.barrier.init";
+          AddUniqueBarrierMaskInfo(&masks, info);
+        }
       }
       StmtExprVisitor::VisitStmt_(op);
     }
@@ -1251,6 +1939,24 @@ private:
     if (collector.masks.empty()) {
       return body;
     }
+
+    std::unordered_set<int64_t> static_masks;
+    size_t dynamic_barriers = 0;
+    for (const BarrierMaskInfo &mask : collector.masks) {
+      if (!mask.candidates.empty()) {
+        static_masks.insert(mask.candidates.begin(), mask.candidates.end());
+      } else if (const auto *imm = mask.expr.as<IntImmNode>()) {
+        static_masks.insert(imm->value);
+      } else {
+        ++dynamic_barriers;
+      }
+    }
+    constexpr size_t kA4EUsableBarrierIds = 14;
+    size_t required_barriers = static_masks.size() + dynamic_barriers;
+    ICHECK_LE(required_barriers, kA4EUsableBarrierIds)
+        << "SunMMIO A4E function requires " << required_barriers
+        << " unique barriers, but only " << kA4EUsableBarrierIds
+        << " compiler-managed barrier IDs are available";
 
     Array<Stmt> stmts;
     for (const BarrierMaskInfo &mask : collector.masks) {
@@ -1307,8 +2013,10 @@ PrimFunc RewriteSunmmioSync(PrimFunc func, arith::Analyzer *analyzer) {
   Target target = func->GetAttr<Target>(tvm::attr::kTarget).value();
   InjectBroadcastBarriersRewriter inject_barriers(target, analyzer);
   func.CopyOnWrite()->body = inject_barriers(func->body);
-  InjectUnitSyncRewriter inject_unit_sync;
+  InjectUnitSyncRewriter inject_unit_sync(analyzer);
   func.CopyOnWrite()->body = inject_unit_sync(func->body);
+  MarkMulticastBatchesRewriter mark_mcast_batches;
+  func.CopyOnWrite()->body = mark_mcast_batches(func->body);
   InitReusableBarriersRewriter init_barriers;
   func.CopyOnWrite()->body = init_barriers(func->body);
   return func;

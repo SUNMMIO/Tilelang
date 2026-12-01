@@ -237,7 +237,7 @@ def verify_comm_lower(func: tir.PrimFunc):
         broadcast_arg_lists = [args for line in script.splitlines() if (args := broadcast_call_args(line.strip())) is not None]
 
         def strip_broadcast_metadata(args):
-            fixed_args = list(args)
+            fixed_args = [arg for arg in args if not ("=" in arg and arg.lstrip().startswith("tl."))]
             if fixed_args and fixed_args[-1].startswith("T.odma_unit("):
                 fixed_args.pop()
             return fixed_args

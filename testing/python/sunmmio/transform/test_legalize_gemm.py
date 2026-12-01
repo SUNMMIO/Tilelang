@@ -359,10 +359,10 @@ def test_broadcast_gemm_codegen_validates_with_npuir(tmp_path, broadcast_b):
         bf16_gemm_with_broadcast(broadcast_b=broadcast_b),
         tmp_path,
         mlir_filename="issue268_broadcast_gemm.mlir",
-        expected_tokens=("suvm.mcast_async", "suvm.tc.mma"),
+        expected_tokens=("suvm.mcast.config", "suvm.tc.mma"),
         opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
     )
-    assert src.count("suvm.mcast_async") == 1 + int(broadcast_b)
+    assert src.count("suvm.mcast.config") == 1 + int(broadcast_b)
     assert "source_mask" not in src
     assert "link.receive" not in src
     assert src.count("suvm.tc.mma") == 2
@@ -459,10 +459,10 @@ def test_guarded_put_gemm_codegen_validates_with_npuir(tmp_path):
         bf16_gemm_with_broadcast(use_put=True, guarded_put=True),
         tmp_path,
         mlir_filename="issue268_guarded_put_gemm.mlir",
-        expected_tokens=("suvm.mcast_async", "suvm.tc.mma"),
+        expected_tokens=("suvm.mcast.config", "suvm.tc.mma"),
         opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
     )
-    assert src.count("suvm.mcast_async") == 1
+    assert src.count("suvm.mcast.config") == 1
     assert "source_mask" not in src
     assert "link.receive" not in src
     assert src.count("suvm.tc.mma") == 2
@@ -566,7 +566,7 @@ def test_two_communication_gemm_codegen_validates_with_npuir(tmp_path, use_put, 
     )
     src = codegen_sunmmio_suvm_mlir(device_mod)
     validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
-    assert src.count("suvm.mcast_async") == (2 if use_put else 3)
+    assert src.count("suvm.mcast.config") == (2 if use_put else 3)
     assert src.count("suvm.tc.mma") == 2
 
 
