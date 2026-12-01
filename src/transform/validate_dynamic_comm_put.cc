@@ -272,8 +272,8 @@ private:
 
   PrimExpr MakePerCoreValue(const std::vector<int64_t> &values) {
     ICHECK(!values.empty());
-    // Keep the proof symbolic in cid; barrier lowering enumerates its finite
-    // candidate masks and allocates one reusable barrier for each cycle.
+    // Keep the proof symbolic in cid. Barrier lowering verifies that every
+    // cycle member computes the same mask, then uses one dynamic barrier ID.
     PrimExpr result = IntImm(DataType::Int(64), values.back());
     for (int64_t cid = static_cast<int64_t>(values.size()) - 2; cid >= 0;
          --cid) {

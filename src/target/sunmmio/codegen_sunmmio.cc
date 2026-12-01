@@ -3235,9 +3235,38 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     operands.push_back(EvalExpr(op->args[tl::kBroadcastArgRecvMask]));
     const PrimExpr &lane_mask = op->args[tl::kBroadcastArgLaneMask];
     const auto *lane_mask_imm = lane_mask.as<IntImmNode>();
-    if (!lane_mask_imm || lane_mask_imm->value != -1) {
+    bool has_lane_mask = !lane_mask_imm || lane_mask_imm->value != -1;
+    attrs[SunMMIOCallAttrKey::kHasLaneMask] = has_lane_mask;
+    if (has_lane_mask) {
       operands.push_back(EvalExpr(lane_mask));
     }
+
+    auto barrier_mask = op->annotations.Get(tl::kCommBarrierMaskAttr);
+    ICHECK(barrier_mask) << "tl.broadcast_ is missing its planned barrier mask";
+    PrimExpr participant_mask = Downcast<PrimExpr>(barrier_mask.value());
+    attrs[SunMMIOCallAttrKey::kBarrierMaskKey] =
+        TVMScriptPrinter::Script(participant_mask, std::nullopt);
+    if (const auto *imm = participant_mask.as<IntImmNode>()) {
+      MarkVisitedNodeType(imm->GetTypeKey());
+      ICHECK_GE(imm->value, 0);
+      attrs[SunMMIOCallAttrKey::kParticipantMask] =
+          static_cast<int64_t>(imm->value);
+      attrs[SunMMIOCallAttrKey::kHasDynamicParticipantMask] = false;
+    } else {
+      operands.push_back(EvalExpr(participant_mask));
+      attrs[SunMMIOCallAttrKey::kHasDynamicParticipantMask] = true;
+    }
+    if (auto candidates =
+            op->annotations.Get(tl::kCommBarrierCandidateMasksAttr)) {
+      std::vector<int64_t> values;
+      for (const Integer &candidate :
+           Downcast<Array<Integer>>(candidates.value())) {
+        values.push_back(candidate.IntValue());
+      }
+      attrs[SunMMIOCallAttrKey::kCandidateMasks] = std::move(values);
+    }
+    attrs[SunMMIOCallAttrKey::kMcastBatchEnd] =
+        op->annotations.count(tl::kCommMcastBatchEndAttr) != 0;
 
     attrs[SunMMIOCallAttrKey::kDirection] =
         std::string(direction == 0 ? "row" : "col");
