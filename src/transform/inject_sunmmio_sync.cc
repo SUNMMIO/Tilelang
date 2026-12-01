@@ -1634,8 +1634,7 @@ private:
     int active_cores = current_kernel_core_extent_;
     uint64_t active_mask =
         active_cores == 64 ? ~uint64_t{0} : (uint64_t{1} << active_cores) - 1;
-    std::vector<uint64_t> masks;
-    masks.reserve(active_cores);
+    std::optional<uint64_t> shared_mask;
     for (int core = 0; core < active_cores; ++core) {
       Map<Var, PrimExpr> replacements;
       replacements.Set(current_kernel_core_id_,
@@ -1646,24 +1645,19 @@ private:
         return false;
       }
       uint64_t mask = UnsignedMask(*evaluated);
-      if ((mask & ~active_mask) != 0 || (mask & (uint64_t{1} << core)) == 0 ||
+      if (mask == 0 || (mask & ~active_mask) != 0 ||
           !MaskAlignedWithDirection(mask, direction, mesh_nrow_, mesh_ncol_)) {
         return false;
       }
-      masks.push_back(mask);
-    }
-
-    // A dynamic barrier ID can be shared by disjoint participant groups only
-    // when every member of a group computes exactly the same group mask.
-    for (int core = 0; core < active_cores; ++core) {
-      for (int participant = 0; participant < active_cores; ++participant) {
-        if ((masks[core] & (uint64_t{1} << participant)) != 0 &&
-            masks[participant] != masks[core]) {
-          return false;
-        }
+      if (shared_mask && mask != *shared_mask) {
+        return false;
       }
+      shared_mask = mask;
     }
-    return true;
+    // One hardware barrier ID has one global participant mask. Disjoint core
+    // groups still need distinct IDs because their owners initialize in
+    // parallel in the same SPMD kernel.
+    return shared_mask.has_value();
   }
 
   BarrierMaskInfo GetBroadcastBarrierMask(const CallNode *call) const {

@@ -1031,15 +1031,16 @@ def test_repeated_broadcasts_reuse_barrier_and_wait_each_launch():
     assert script.count("T.sunmmio_sync(8)") == 2
 
 
-def test_broadcast_without_src_core_uses_one_dynamic_barrier():
+def test_broadcast_without_src_core_uses_per_group_barriers():
     mod = _apply(_make_module(lambda src, dst: _broadcast(src, dst)))
     barrier_init = _call_lines(mod, "T.barrier_init")
     assert len(barrier_init) == 1
     assert not _call_lines(mod, "T.barrier_arrive_and_wait")
     broadcast = _call_lines(mod, "T.broadcast_")[0]
-    assert "blockIdx_x" in barrier_init[0]
-    assert "tl.comm_barrier_candidate_masks" not in barrier_init[0]
-    assert "tl.comm_barrier_candidate_masks" not in broadcast
+    for mask in (15, 240, 3840, 61440):
+        assert str(mask) in barrier_init[0]
+        assert str(mask) in broadcast
+    assert "tl.comm_barrier_candidate_masks" in broadcast
 
 
 def test_barrier_budget_rejects_more_than_a4e_limit():

@@ -434,9 +434,9 @@ def test_comm_dynamic_row_ring_put_codegen_uses_cycle_barriers(tmp_path):
     assert "row" in mcast_lines[0]
     assert "lane_mask =" not in mcast_lines[0]
     assert src.count("suvm.get_core_id") == 1
-    assert src.count("suvm.barrier.init") == 1
-    assert "suvm.barrier.init mask = %" in src
-    assert "scf.if" not in src
+    assert src.count("suvm.barrier.init") == 4
+    for mask in (15, 240, 3840, 61440):
+        assert f"suvm.barrier.init mask = {mask}" in src
 
 
 @pytest.mark.parametrize(

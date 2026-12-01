@@ -181,7 +181,7 @@ def test_unit_sync_marker_codegen_validates_with_original_npuir(tmp_path):
     assert "suvm.wait_token" not in src
 
 
-def test_broadcast_dynamic_row_mask_uses_one_barrier_id(tmp_path):
+def test_broadcast_dynamic_row_mask_uses_per_group_barrier_ids(tmp_path):
     stmt, params = _broadcast_stmt()
     src = _validate_stmt_codegen(
         stmt,
@@ -194,7 +194,7 @@ def test_broadcast_dynamic_row_mask_uses_one_barrier_id(tmp_path):
             "suvm.mcast.submit",
             "suvm.sync",
         ),
-        opt_args=("--verify-each", "--suvm-resolve-barriers"),
+        opt_args=MCAST_VERIFY_ARGS,
     )
     lines = src.splitlines()
     assert src.count("suvm.mcast.config") == 1
@@ -203,10 +203,11 @@ def test_broadcast_dynamic_row_mask_uses_one_barrier_id(tmp_path):
     config_index = next(i for i, line in enumerate(lines) if "suvm.mcast.config" in line)
     submit_index = next(i for i, line in enumerate(lines) if "suvm.mcast.submit" in line)
     sync_index = next(i for i, line in enumerate(lines) if "suvm.sync" in line)
-    assert src.count("suvm.barrier.init") == 1
-    assert "suvm.barrier.init mask = %" in src
-    assert len(barrier_indices) == 2
-    assert config_index < barrier_indices[0] < submit_index < sync_index < barrier_indices[1]
+    assert src.count("suvm.barrier.init") == 4
+    for mask in (15, 240, 3840, 61440):
+        assert f"suvm.barrier.init mask = {mask}" in src
+    assert len(barrier_indices) == 8
+    assert config_index < max(barrier_indices[:4]) < submit_index < sync_index < min(barrier_indices[4:])
     assert any("suvm.sync" in line and "hlink" in line for line in lines)
 
 
@@ -253,11 +254,11 @@ def test_independent_row_col_broadcasts_share_launch_batch(tmp_path):
     assert "hlink" in sync_lines[0] and "vlink" in sync_lines[0]
     assert src.count("suvm.mcast.config") == 2
     assert src.count("suvm.mcast.submit") == 2
-    assert src.count("suvm.barrier.init") == 2
-    assert src.count("suvm.barrier.arrive_and_wait") == 4
+    assert src.count("suvm.barrier.init") == 8
+    assert src.count("suvm.barrier.arrive_and_wait") == 16
     lines = src.splitlines()
     config_indices = [i for i, line in enumerate(lines) if "suvm.mcast.config" in line]
-    pre_barriers = [i for i, line in enumerate(lines) if "suvm.barrier.arrive_and_wait" in line][:2]
+    pre_barriers = [i for i, line in enumerate(lines) if "suvm.barrier.arrive_and_wait" in line][:8]
     submit_indices = [i for i, line in enumerate(lines) if "suvm.mcast.submit" in line]
     sync_index = next(i for i, line in enumerate(lines) if "suvm.sync" in line)
     assert max(config_indices) < max(pre_barriers) < min(submit_indices)
@@ -279,7 +280,7 @@ def test_incoming_multicast_epoch_crosses_neutral_control_flow(control_kind, tmp
         cond = tvm.tir.Var("cond", "bool")
         control = tvm.tir.IfThenElse(cond, noop, noop)
         params.append(cond)
-        control_op = "scf.if"
+        control_op = "scf.if %arg3"
     elif control_kind == "for":
         i = tvm.tir.Var("i", "int32")
         control = tvm.tir.For(i, 0, 4, tvm.tir.ForKind.SERIAL, tvm.tir.Evaluate(i))
