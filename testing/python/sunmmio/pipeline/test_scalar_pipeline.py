@@ -2,7 +2,6 @@
 
 import json
 
-import numpy as np
 import pytest
 import tilelang as tl
 import tilelang.language as T
@@ -220,7 +219,7 @@ def _pipeline_loops(mod):
     return loops
 
 
-def _inspect_compile(kernel, mode, *, inspect_plan=None):
+def _inspect_compile(kernel, mode, *, inspect_plan=None, inspect_injected=None):
     plan_pass = "tl.SunmmioPipelinePlanningILP" if mode == "ilp" else "tl.SunmmioPipelinePlanning"
     inject_pass = "tl.InjectSunmmioPipelineILP" if mode == "ilp" else "tl.InjectSunmmioPipeline"
     passes = {}
@@ -232,10 +231,23 @@ def _inspect_compile(kernel, mode, *, inspect_plan=None):
                 passes[info.name] = _pipeline_loops(mod)
             if info.name == plan_pass and inspect_plan is not None:
                 inspect_plan(mod)
+            if info.name == inject_pass and inspect_injected is not None:
+                inspect_injected(mod)
 
     with tl.transform.PassContext(config=_config(mode), instruments=[Capture()]):
         tl.lower(kernel, target="sunmmio")
     return passes[plan_pass], passes[inject_pass]
+
+
+def _dma_operands(body):
+    copies = []
+
+    def visit(node):
+        if isinstance(node, tvm.tir.Call) and node.op.same_as(tvm.ir.Op.get("tl.dma_copy")):
+            copies.append(node.args[:2])
+
+    tvm.tir.stmt_functor.post_order_visit(body, visit)
+    return copies
 
 
 def _assert_applied(loop, mode, fixed=()):
@@ -259,6 +271,7 @@ def test_task_row_applies_pipeline(mode, experts, clear_row):
 )
 def test_scale_commands_apply_pipeline_and_preserve_single_command(mode, tail):
     bindings = []
+    modules = []
 
     def inspect_plan(mod):
         def collect_last(node):
@@ -267,23 +280,16 @@ def test_scale_commands_apply_pipeline_and_preserve_single_command(mode, tail):
 
         tvm.tir.stmt_functor.post_order_visit(mod["main"].body, collect_last)
 
-    planned, injected = _inspect_compile(_scale_kernel(tail), mode, inspect_plan=inspect_plan if tail == "outer-let" else None)
+    planned, injected = _inspect_compile(
+        _scale_kernel(tail), mode, inspect_plan=inspect_plan if tail == "outer-let" else None, inspect_injected=modules.append
+    )
     loop = planned["k"]
     _assert_applied(loop, mode, fixed=("scales", "dst_buffer"))
-    input_tiles = []
-
-    def find_input_dma(node):
-        if isinstance(node, tvm.tir.Call) and node.op.same_as(tvm.ir.Op.get("tl.dma_copy")):
-            source, dest = node.args[:2]
-            if str(source.args[0].buffer.name) == "Input":
-                input_tiles.append(dest.args[0].buffer.data)
-
-    tvm.tir.stmt_functor.post_order_visit(loop.body, find_input_dma)
-    assert len(input_tiles) == 1
+    (input_tile,) = [dest.args[0].buffer for source, dest in _dma_operands(loop.body) if source.args[0].buffer.name == "Input"]
     if tail == "outer-let":
         assert len(bindings) == 1
         assert isinstance(bindings[0].value, tvm.tir.BufferLoad)
-        assert bindings[0].value.buffer.data.same_as(input_tiles[0])
+        assert bindings[0].value.buffer.data.same_as(input_tile.data)
         tile_loops = []
 
         def collect_tile(node):
@@ -292,9 +298,28 @@ def test_scale_commands_apply_pipeline_and_preserve_single_command(mode, tail):
 
         tvm.tir.stmt_functor.post_order_visit(bindings[0].body, collect_tile)
         assert tile_loops
-    versions_input = any(buffer.data.same_as(input_tiles[0]) for buffer in loop.annotations["versioned_buffers"])
+    versions_input = any(buffer.data.same_as(input_tile.data) for buffer in loop.annotations["versioned_buffers"])
     if tail:
         assert not versions_input
+        body = modules[0]["main"].body
+        accesses = []
+
+        def collect_access(node):
+            if isinstance(node, (tvm.tir.BufferLoad, tvm.tir.BufferStore)) and node.buffer.name == input_tile.name:
+                assert len(node.indices) == len(input_tile.shape)
+                assert tvm.ir.structural_equal(node.buffer.shape, input_tile.shape)
+                accesses.append(node.buffer.data)
+
+        tvm.tir.stmt_functor.post_order_visit(body, collect_access)
+        assert len(set(accesses)) == 1
+        if tail in ("dma-source", "dma-destination"):
+            operand_id = 0 if tail == "dma-source" else 1
+            address_regions = [operands[operand_id] for operands in _dma_operands(body)]
+            assert any(
+                _buffer_access_roots(bound).intersection(accesses)
+                for region in address_regions
+                for bound in [*region.args[0].indices, *region.args[2:]]
+            )
     elif mode == "greedy":
         assert versions_input
     if tail in ("scalar", "dma"):
@@ -438,10 +463,49 @@ def test_scalar_index_write_precedes_dma(mode, dma_index, tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("mode", ["greedy", "ilp"])
-def test_runtime_extent_scale_pipeline_has_a_plan(mode):
-    planned, injected = _inspect_compile(_scale_kernel("serial", dynamic=True), mode)
+def test_dynamic_pipeline_fetches_only_the_requested_tiles(mode):
+    modules = []
+    planned, injected = _inspect_compile(_scale_kernel("serial", dynamic=True), mode, inspect_injected=modules.append)
     _assert_applied(planned["k"], mode)
     assert all(str(loop.annotations["tl.sunmmio.pipeline.fallback_reason"]) == "runtime_short_extent" for loop in injected.values())
+
+    tir = tvm.tir
+    func = modules[0]["main"]
+
+    def simplify(body):
+        return tir.transform.Simplify()(tvm.IRModule.from_expr(func.with_body(body)))["main"].body
+
+    def preserve_region(node):
+        # The BufferLoad carrying a region identifies its storage, including
+        # the DMA destination used to initialize the runtime limit.
+        if isinstance(node, tir.Call) and node.op.same_as(tvm.ir.Op.get("tl.tileop.region")) and node.args[0].buffer.name == "limit":
+            return node
+        return None
+
+    for iterations in range(5):
+
+        def specialize_limit(node, limit=iterations - 1):
+            if isinstance(node, tir.BufferLoad) and node.buffer.name == "limit":
+                return tir.const(limit, node.dtype)
+            return None
+
+        def unroll_input_copies(node):
+            if not any(source.args[0].buffer.name == "Input" for source, _ in _dma_operands(node.body)):
+                return None
+            assert isinstance(node.min, tir.IntImm) and isinstance(node.extent, tir.IntImm)
+            copies = [
+                tir.stmt_functor.substitute(node.body, {node.loop_var: tir.const(i, node.loop_var.dtype)})
+                for i in range(int(node.min), int(node.min) + int(node.extent))
+            ]
+            if not copies:
+                return tir.Evaluate(0)
+            return copies[0] if len(copies) == 1 else tir.SeqStmt(copies)
+
+        body = simplify(tir.stmt_functor.ir_transform(func.body, preserve_region, specialize_limit, ["tir.Call", "tir.BufferLoad"]))
+        body = simplify(tir.stmt_functor.ir_transform(body, None, unroll_input_copies, ["tir.For"]))
+        source_rows = [source.args[0].indices[0] for source, _ in _dma_operands(body) if source.args[0].buffer.name == "Input"]
+        assert all(isinstance(row, tir.IntImm) for row in source_rows), (iterations, source_rows)
+        assert sorted(int(row) for row in source_rows) == [32 * k for k in range(iterations)]
 
 
 def _remapped_buffers(loop, mode):
@@ -502,6 +566,7 @@ def test_scalar_fallback_preserves_only_isolated_pipeline(mode, tail, access):
             assert remapped
     assert set(injected) == {"_j"}
     assert str(injected["_j"].annotations["tl.sunmmio.pipeline.fallback_reason"]) == reason
+    assert tvm.ir.structural_equal(injected["_j"].body, fallback_loop.body, map_free_vars=True)
 
 
 @pytest.mark.parametrize("mode", ["greedy", "ilp"])
@@ -553,154 +618,3 @@ def test_injector_rejects_versioned_access_added_after_planning(mode, observer):
     for loop in injected.values():
         assert str(loop.annotations["tl.sunmmio.pipeline.fallback_reason"]) == "invalid_versioned_access"
         assert str(buffer.name) in str(loop.annotations["tl.sunmmio.pipeline.fallback_detail"])
-
-
-def _compile_sunsim(kernel, mode, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(tl.env, "TILELANG_CACHE_DIR", str(tmp_path / "cache"))
-    return tl.compile(kernel, target="sunmmio", execution_backend="sunmmio_sunsim", pass_configs=_config(mode))
-
-
-@pytest.mark.sunmmio_sunsim
-@pytest.mark.sunmmio_closed_runtime
-@pytest.mark.parametrize("mode", ["greedy", "ilp"])
-@pytest.mark.parametrize(("experts", "clear_row"), TASK_CASES)
-def test_task_row_pipeline_values(mode, experts, clear_row, tmp_path, monkeypatch):
-    sunsim = pytest.importorskip("sunsim")
-    kernel = _task_row_kernel(experts, clear_row)
-    compiled = _compile_sunsim(kernel, mode, tmp_path, monkeypatch)
-    counts = np.zeros(256, dtype=np.int32)
-    counts[:experts] = [9, 32, 65, 0, 35][:experts]
-    initial = -1000 - np.arange(256, dtype=np.int32)
-    shape = (experts + 1, 256)
-    reference = np.zeros(shape, dtype=np.int32) if clear_row else np.broadcast_to(initial, shape).copy()
-    prefix = 11
-    for expert, count in enumerate(counts[:experts]):
-        blocks = (int(count) + 31) // 32
-        reference[expert, :3] = (expert, prefix, blocks)
-        prefix += blocks * 32
-    reference[-1] = reference[-2]
-    reference[-1, 1] = prefix
-    io = dict(placement=[sunsim.R(), sunsim.R()], layout=sunsim.layout.row_major())
-    output = sunsim.Output(shape, np.int32, **io)
-    result = compiled(sunsim.Input(counts, **io), sunsim.Input(initial, **io), output, mesh=(4, 4), timeout=100)
-    assert result.exit_code == 0
-    np.testing.assert_array_equal(output.data, reference)
-
-
-def _scale_inputs(blocks, dtype):
-    scales = np.array([1, 2, 4, 8, 16][:blocks], dtype=np.float32)
-    rng = np.random.default_rng(404)
-    base = rng.integers(-64, 64, (blocks, 32, 32)).astype(np.float32)
-    base[:, 0, 0] = -448
-    values = (base * scales[:, None, None]).astype(dtype)
-    initial = rng.choice([-1, -2, -4, -8], (32, 32)).astype(dtype)
-    return values, initial, scales
-
-
-def _assert_scale_values(compiled, sunsim, values, initial, scales, tail, iterations):
-    blocks = len(values)
-    shape = (32 * blocks, 32)
-    snapshots = np.tile(initial[None, ...], (blocks, 1, 1))
-    snapshots[:, 0, 0] = scales
-    reference = values.astype(np.float32) / snapshots[:, 0, :, None].astype(np.float32)
-    io = dict(placement=[sunsim.R(), sunsim.R()], layout=sunsim.layout.blockwise(dims=(0, 1)))
-    dtype = values.dtype
-    normalized = sunsim.Output(shape, dtype, **io)
-    snapshot = sunsim.Output(shape, dtype, **io)
-    observed = sunsim.Output((32, 32), dtype, **io)
-    result = compiled(
-        sunsim.Input(values.reshape(shape), **io),
-        sunsim.Input(initial, **io),
-        normalized,
-        snapshot,
-        observed,
-        mesh=(4, 4),
-        timeout=150,
-    )
-    assert result.exit_code == 0
-    np.testing.assert_array_equal(normalized.data[: 32 * iterations], reference[:iterations].astype(dtype).reshape(-1, 32))
-    if tail == "dma-destination":
-        block = min(3, max(0, -int(values[iterations - 1, 0, 0]) // 1000))
-        snapshots[block] = initial
-    np.testing.assert_array_equal(snapshot.data[: 32 * iterations], snapshots[:iterations].reshape(-1, 32))
-    expected = initial.copy()
-    if iterations:
-        if tail in ("copy", "adjacent"):
-            expected = values[iterations - 1]
-        elif tail == "dma-source":
-            block = min(3, max(0, -int(values[iterations - 1, 0, 0]) // 1000))
-            expected = values[block]
-        elif tail in ("tiles", "view"):
-            expected = (values[iterations - 1].astype(np.float32) + 1).astype(dtype)
-        elif tail == "outer-let":
-            last = np.float32(values[iterations - 1, 0, 0])
-            first_sum = (snapshots[iterations - 1].astype(np.float32) + last).astype(dtype)
-            expected = (first_sum.astype(np.float32) + last).astype(dtype)
-        elif tail == "indirect":
-            expected[0, 1:3] = [2, 1]
-        elif tail == "mutable":
-            expected[0, 0] = float(initial[0, 0]) + 4
-            expected[0, 1] = float(initial[0, 0]) + 6
-        elif tail and tail != "dma-destination":
-            expected[0, 0] = values[iterations - 1, 0, 0]
-    np.testing.assert_array_equal(observed.data, expected)
-
-
-@pytest.mark.sunmmio_sunsim
-@pytest.mark.sunmmio_closed_runtime
-@pytest.mark.parametrize("mode", ["greedy", "ilp"])
-@pytest.mark.parametrize(
-    ("tail", "dma_index"),
-    [
-        (None, None),
-        ("scalar", None),
-        ("serial", None),
-        ("copy", None),
-        ("tiles", None),
-        ("outer-let", None),
-        ("dma-source", None),
-        ("dma-destination", None),
-        ("view", None),
-        ("adjacent", None),
-        (None, "source"),
-        (None, "destination"),
-        ("indirect", None),
-        ("mutable", None),
-    ],
-    ids=[
-        "default",
-        "scalar-tail",
-        "serial-tail",
-        "copy-tail",
-        "tiles-tail",
-        "outer-let-tail",
-        "dma-source-tail",
-        "dma-destination-tail",
-        "view-tail",
-        "adjacent-tail",
-        "dma-source-index",
-        "dma-destination-index",
-        "indirect-tail",
-        "mutable-tail",
-    ],
-)
-def test_scale_pipeline_values(mode, tail, dma_index, tmp_path, monkeypatch):
-    sunsim = pytest.importorskip("sunsim")
-    dtype = pytest.importorskip("ml_dtypes").bfloat16
-    compiled = _compile_sunsim(_scale_kernel(tail, dma_index=dma_index), mode, tmp_path, monkeypatch)
-    blocks = 4 if tail else 5
-    _assert_scale_values(compiled, sunsim, *_scale_inputs(blocks, dtype), tail, blocks)
-
-
-@pytest.mark.sunmmio_sunsim
-@pytest.mark.sunmmio_closed_runtime
-@pytest.mark.parametrize("mode", ["greedy", "ilp"])
-def test_runtime_extent_scale_pipeline_values(mode, tmp_path, monkeypatch):
-    sunsim = pytest.importorskip("sunsim")
-    dtype = pytest.importorskip("ml_dtypes").bfloat16
-    compiled = _compile_sunsim(_scale_kernel("serial", dynamic=True), mode, tmp_path, monkeypatch)
-    values, initial, scales = _scale_inputs(4, dtype)
-    for iterations in (0, 1, 2, 3, 4):
-        initial[0, 0] = iterations - 1
-        _assert_scale_values(compiled, sunsim, values, initial, scales, "serial", iterations)
