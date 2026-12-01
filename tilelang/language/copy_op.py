@@ -9,11 +9,12 @@ from tilelang._typing import BufferLikeType
 from tilelang.utils.language import (
     to_buffer_region,
     prim_expr_equal,
+    prim_expr_contains_mesh_symbol,
     legalize_pairwise_extents,
 )
 from tilelang.language.utils import get_extent
 from tilelang.language.frame import resolve_let_bound_expr
-from tilelang.language.mesh_tensor import _unwrap_mesh_tensor
+from tilelang.language.mesh_tensor import _is_mx_dtype, _unwrap_mesh_tensor
 from tilelang.utils.target import target_is_sunmmio
 from tvm import arith, ir, tir
 from tvm.target import Target
@@ -426,6 +427,33 @@ def _prepare_copy_regions_compact(
     )
 
 
+def _prepare_sunmmio_singleton_copy(src: tir.Buffer, dst: tir.Buffer) -> tuple[tir.PrimExpr, tir.PrimExpr]:
+    analyzer = arith.Analyzer()
+    src_shape = [analyzer.simplify(resolve_let_bound_expr(extent)) for extent in src.shape]
+    dst_shape = [analyzer.simplify(resolve_let_bound_expr(extent)) for extent in dst.shape]
+    # Mesh-resolved shard sizes can change which axes have extent one.
+    if not any(prim_expr_contains_mesh_symbol(extent) for extent in [*src_shape, *dst_shape]):
+        effective_shapes = []
+        for shape in (src_shape, dst_shape):
+            extents = [_as_static_int(extent) for extent in shape]
+            if any(extent is None or extent <= 0 for extent in extents):
+                raise ValueError("SunMMIO singleton DMA copy requires positive static extents or mesh-resolved extents")
+            effective_shapes.append([extent for extent in extents if extent != 1])
+        src_effective, dst_effective = effective_shapes
+        if src_effective != dst_effective:
+            raise ValueError(
+                "Sunmmio DMA copy requires matching effective region shapes after removing unit axes, "
+                f"src={_format_extents(src_shape)}, dst={_format_extents(dst_shape)}"
+            )
+        if not 1 <= len(src_effective) <= 3:
+            raise ValueError("SunMMIO singleton DMA copy requires one to three effective axes")
+
+    return (
+        to_buffer_region(src, access_type="r", extents=src_shape),
+        to_buffer_region(dst, access_type="w", extents=dst_shape),
+    )
+
+
 def copy(
     src: BufferLikeType,
     dst: BufferLikeType,
@@ -462,8 +490,12 @@ def copy(
       `BufferLoad` starts from its indices with extents inferred from the peer.
     - Scalar `BufferLoad -> BufferLoad` keeps the scalar fast path and lowers to
       a direct `BufferStore`.
-    - Rank-mismatched copies use suffix matching only: extra leading dimensions
-      on the higher-rank side must have extent 1.
+    - Whole-buffer SunMMIO copies between DRAM and explicit `shared.rsram`
+      with ordinary dtypes can adapt rank by dropping or inserting unit axes.
+      Dtypes and the remaining axes must match, and the DMA layout must be
+      supported. Local shard shapes are checked after mesh resolution.
+    - Other strict whole-buffer copies use suffix matching: extra leading
+      dimensions on the higher-rank side must have extent 1.
     - For mixed region copies, `dst` may be shrunk to the matched `src` extents
       when `src <= dst`; static `src > dst` is rejected.
     - Strict SunMMIO validation rejects extent relations that cannot be proven.
@@ -506,7 +538,20 @@ def copy(
             tir.IntImm("int32", int(_target_utils.ENABLE_SUNMMIO_REGION_VALIDATION)),
             annotations=ann,
         )
-    if _target_utils.ENABLE_SUNMMIO_REGION_VALIDATION and target and target_is_sunmmio(target):
+    is_sunmmio = target is not None and target_is_sunmmio(target)
+    if (
+        (is_sunmmio or target is None)
+        and isinstance(src, tir.Buffer)
+        and isinstance(dst, tir.Buffer)
+        and len(src.shape) != len(dst.shape)
+        and {src.scope() or "global", dst.scope() or "global"} == {"global", "shared.rsram"}
+        and not (_is_mx_dtype(src.dtype) or _is_mx_dtype(dst.dtype))
+    ):
+        if src.dtype != dst.dtype:
+            raise ValueError(f"SunMMIO singleton DMA copy requires matching dtypes, src={src.dtype}, dst={dst.dtype}")
+        src, dst = _prepare_sunmmio_singleton_copy(src, dst)
+        ann["sunmmio_singleton_copy"] = 1
+    elif _target_utils.ENABLE_SUNMMIO_REGION_VALIDATION and is_sunmmio:
         src, dst = _prepare_copy_regions_strict(src, dst)
     else:
         src, dst = _prepare_copy_regions_compact(src, dst, src_extent, dst_extent)

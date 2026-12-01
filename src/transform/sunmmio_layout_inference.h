@@ -42,6 +42,7 @@ struct SunmmioLayoutEntry {
  *   3. kFree — scope-dependent defaults (baseline for all SRAM)
  *   4. kStrict — seed hard constraints (Gemm overrides defaults)
  *   5. kCommon — BFS propagation (ops derive and override defaults)
+ *   Prefer compact ND for unconstrained whole singleton DMA buffers.
  *  5A. Alias propagation
  *  5B. Validate MX weight transfer constraints
  *   6. Apply — attach layout_map / global_layout_map annotations
@@ -68,6 +69,8 @@ private:
 
   // Phase 5: kCommon — BFS propagation
   void PropagateBFS();
+
+  void PreferCompactSingletonCopyLayouts();
 
   // Phase 5A: Alias propagation
   void PropagateAliases();

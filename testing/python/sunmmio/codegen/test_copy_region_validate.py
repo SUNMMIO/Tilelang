@@ -7,7 +7,7 @@ import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
 from tilelang.engine.lower import lower
-from tilelang.layout import CuteLayout, make_mx_row_major_layout, make_mxzz_layout, make_row_major, make_zz_layout
+from tilelang.layout import CuteLayout, make_aligned_row_major, make_mx_row_major_layout, make_mxzz_layout, make_row_major, make_zz_layout
 from tilelang.utils import target as target_utils
 
 from testing.python.sunmmio.common.codegen_validation import (
@@ -497,6 +497,221 @@ def _calls_named(mod, name):
     for func in mod.functions.values():
         tvm.tir.stmt_functor.post_order_visit(func.body, visit)
     return calls
+
+
+@target("Sunmmio")
+def whole_dram_rsram_singleton_kernel(direction, cout, cin, width, *, retain_cin=False, fixed_zz=False):
+    shape = (cout, cin, width, 1, 1)
+    placement = T.placement.col_shard(1)
+
+    @T.prim_func
+    def kernel(Weight: T.MeshTensor(shape, placement, T.bfloat16, layout=make_row_major(shape))):
+        with T.Kernel(T.mesh_ncores()):
+            if retain_cin:
+                local_shape = (cout, Weight.local_shape[1], width)
+            else:
+                local_shape = (cout, width)
+            weights = T.alloc_shared(local_shape, T.bfloat16, scope="shared.rsram")
+            if fixed_zz:
+                T.annotate_layout({weights: make_zz_layout(local_shape)})
+            if direction == "load":
+                T.copy(Weight, weights)
+            else:
+                T.copy(weights, Weight)
+
+    return kernel
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("direction", ["load", "store"])
+@pytest.mark.parametrize(
+    "case,cin",
+    [
+        ("free", 4),
+        ("free", 5),
+        ("free", 128),
+        ("whole_zz", 4),
+        ("partial_zz", 4),
+    ],
+    ids=["free_2d", "free_3d_uneven", "free_3d", "fixed_whole_zz", "fixed_partial_zz"],
+)
+def test_whole_dram_rsram_singleton_copy(monkeypatch, tmp_path, strict, direction, case, cin):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    retain_cin = cin > 4
+    aligned_zz = case == "whole_zz"
+    cout, width = (64, 64) if aligned_zz else (512, 3)
+    kernel = whole_dram_rsram_singleton_kernel(direction, cout, cin, width, retain_cin=retain_cin, fixed_zz=case != "free")
+    artifact = _production_copy_artifact(kernel)
+    source = artifact.kernel_source
+    dma = [line for line in source.splitlines() if "suvm.copy_async" in line]
+    assert len(dma) == 1
+    tile_shape = f"{cout}x{(cin + 3) // 4}x{width}" if retain_cin else f"{cout}x{width}"
+    assert dma[0].count(f"!suvm.tile_view<{tile_shape}xbf16>") == 2
+    assert "unit = odma0" in dma[0]
+
+    if case == "free":
+        assert "_layout_stage" not in artifact.device_mod.script()
+        assert "suvm.transform_layout_async" not in source
+        assert "suvm.tile.set" not in source
+    else:
+        assert f"#suvm.layout<({cout}, {width}), ({width}, 1)>" in source
+        assert "_layout_stage" in artifact.device_mod.script()
+        if aligned_zz:
+            assert "suvm.transform_layout_async" in source
+            assert "unit = odma1" in source
+        else:
+            assert "suvm.transform_layout_async" not in source
+            assert "suvm.tile.pick" in source and "suvm.tile.set" in source
+            stores = []
+            for func in artifact.device_mod.functions.values():
+                tvm.tir.stmt_functor.post_order_visit(
+                    func.body, lambda node: stores.append(node) if isinstance(node, tvm.tir.BufferStore) else None
+                )
+            assert len(stores) == 1
+            assert len({axis.name for axis in stores[0].indices}) == 2
+            if direction == "load":
+                assert source.index("suvm.copy_async") < source.index("suvm.sync odma0") < source.index("suvm.tile.pick")
+            else:
+                assert source.index("suvm.tile.set") < source.index("suvm.sync vector") < source.index("suvm.copy_async")
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_whole_singleton_dma_rejects_dropping_mesh_axis(monkeypatch, strict):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    kernel = whole_dram_rsram_singleton_kernel("load", 512, 8, 3)
+    with pytest.raises(tvm.error.InternalError, match="requires matching effective region shapes"):
+        _production_copy_artifact(kernel)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_whole_singleton_dma_rejects_partial_zz_without_a_legal_staging_tile(monkeypatch, strict):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    kernel = whole_dram_rsram_singleton_kernel("load", 512, 5, 3, retain_cin=True, fixed_zz=True)
+    with pytest.raises(tvm.error.InternalError, match="compact staging plane does not meet RSRAM vector alignment"):
+        _production_copy_artifact(kernel)
+
+
+@target("Sunmmio")
+def whole_singleton_view_kernel(leading_stride, elem_offset, direction):
+    storage_shape = (512, 64)
+    storage_layout = make_row_major(storage_shape)
+
+    @T.prim_func
+    def kernel(storage: T.MeshTensor(storage_shape, T.placement.replicated(), T.bfloat16, layout=storage_layout)):
+        with T.Kernel(T.mesh_ncores()):
+            view = T.decl_buffer((256, 1, 64), T.bfloat16, data=storage.data, strides=(leading_stride, 64, 1), elem_offset=elem_offset)
+            local = T.alloc_shared((256, 64), T.bfloat16, scope="shared.rsram")
+            T.annotate_layout({local: make_row_major((256, 64))})
+            if direction == "load":
+                T.copy(view, local)
+            else:
+                T.copy(local, view)
+
+    return kernel
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("direction", ["load", "store"])
+@pytest.mark.parametrize(
+    "stride,offset,diagnostic",
+    [
+        (128, 0, r"requires compact strides for buffer storage\w* at axis 0, got 128, expected 64"),
+        (64, 512, r"requires zero elem_offset for buffer storage\w*, got 512"),
+    ],
+    ids=["stride", "elem_offset"],
+)
+def test_whole_singleton_dma_rejects_noncompact_buffer_address(monkeypatch, strict, direction, stride, offset, diagnostic):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    with pytest.raises(tvm.error.InternalError, match=diagnostic):
+        _production_copy_artifact(whole_singleton_view_kernel(stride, offset, direction))
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_whole_singleton_dma_keeps_transpose_consumer_layout(monkeypatch, tmp_path, strict):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    dram_shape, matrix_shape = (64, 1, 64, 1, 1), (64, 64)
+
+    @target("Sunmmio")
+    def make_kernel():
+        @T.prim_func
+        def kernel(weight: T.MeshTensor(dram_shape, T.placement.replicated(), T.bfloat16, layout=make_row_major(dram_shape))):
+            with T.Kernel(T.mesh_ncores()):
+                local = T.alloc_shared(matrix_shape, T.bfloat16, scope="shared.rsram")
+                transposed = T.alloc_shared(matrix_shape, T.bfloat16, scope="shared.rsram")
+                T.annotate_layout({transposed: make_zz_layout(matrix_shape, [0, 1], (32, 32))})
+                T.copy(weight, local)
+                T.transpose(local, transposed)
+
+        return kernel
+
+    artifact = _production_copy_artifact(make_kernel())
+    source = artifact.kernel_source
+    assert "suvm.transform_layout_async" in source
+    assert "suvm.transpose_async" in source
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_whole_singleton_dma_supports_late_sunmmio_target(monkeypatch, tmp_path, strict):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    assert tvm.target.Target.current(allow_none=True) is None
+
+    @T.prim_func
+    def kernel(weight: T.Tensor((256, 1, 64), T.bfloat16)):
+        with T.Kernel():
+            local = T.alloc_shared((256, 64), T.bfloat16, scope="shared.rsram")
+            T.annotate_layout({local: make_row_major((256, 64))})
+            T.copy(weight, local)
+
+    artifact = _production_copy_artifact(kernel)
+    copies = _calls_named(artifact.device_mod, "tl.dma_copy")
+    assert len(copies) == 1
+    assert tuple(int(x) for x in copies[0].args[0].args[2:]) == (256, 1, 64)
+    assert tuple(int(x) for x in copies[0].args[1].args[2:]) == (256, 64)
+    source = artifact.kernel_source
+    assert "unit = odma0" in source
+    assert "suvm.transform_layout_async" not in source
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
+@target("Sunmmio")
+def aligned_singleton_copy_control(direction, row_offset):
+    dram_shape = (1, 2 + row_offset, 500)
+    rsram_shape = (2, 500)
+    dram_layout = make_aligned_row_major(dram_shape, T.bfloat16, align_bytes=1024)
+    rsram_layout = make_aligned_row_major(rsram_shape, T.bfloat16, align_bytes=1024)
+
+    @T.prim_func
+    def kernel(Weight: T.MeshTensor(dram_shape, T.placement.replicated(), T.bfloat16, layout=dram_layout)):
+        with T.Kernel():
+            weights = T.alloc_shared(rsram_shape, T.bfloat16, scope="shared.rsram")
+            T.annotate_layout({weights: rsram_layout})
+            if row_offset:
+                if direction == "load":
+                    T.copy(Weight[:, row_offset:, :], weights)
+                else:
+                    T.copy(weights, Weight[:, row_offset:, :])
+            elif direction == "load":
+                T.copy(Weight, weights)
+            else:
+                T.copy(weights, Weight)
+
+    return kernel
+
+
+@pytest.mark.parametrize("direction", ["load", "store"])
+@pytest.mark.parametrize("row_offset", [0, 1], ids=["padded_whole", "padded_offset"])
+def test_singleton_copy_preserves_aligned_row_carrier(monkeypatch, tmp_path, direction, row_offset):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", False)
+    artifact = _production_copy_artifact(aligned_singleton_copy_control(direction, row_offset))
+    source = artifact.kernel_source
+    assert "suvm.copy_async" in source
+    tile = "512" if row_offset else "2x512"
+    assert f"!suvm.tile_view<{tile}xbf16>" in source
+    assert "suvm.transform_layout_async" not in source
+    assert "_layout_stage" not in artifact.device_mod.script()
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
 
 
 @pytest.mark.parametrize("dtype", [T.bfloat16, T.mxfp8, T.mxfp4])

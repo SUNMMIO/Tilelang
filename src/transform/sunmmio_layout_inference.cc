@@ -31,6 +31,7 @@
 #include "../op/utils.h"
 #include "../target/sunmmio_utils.h"
 #include "../target/utils.h"
+#include "common/attr.h"
 #include "common/global_layout_utils.h"
 
 namespace tvm {
@@ -72,6 +73,8 @@ PrimFunc SunmmioLayoutInferencePass::Run(PrimFunc f) {
 
   // Phase 5: kCommon — BFS propagation (ops derive and override defaults)
   pass.PropagateBFS();
+
+  pass.PreferCompactSingletonCopyLayouts();
 
   // Phase 5A: Alias propagation
   pass.PropagateAliases();
@@ -208,12 +211,21 @@ public:
     StmtExprVisitor::VisitStmt_(op);
   }
 
+  void VisitStmt_(const ForNode *op) final {
+    bool was_in_tiles = inside_tiles_loop_;
+    inside_tiles_loop_ |= op->annotations.count(attr::tile_level_loop);
+    StmtExprVisitor::VisitStmt_(op);
+    inside_tiles_loop_ = was_in_tiles;
+  }
+
   void VisitExpr_(const BufferLoadNode *op) final {
     RegisterBuffer(op->buffer);
     if (!inside_tileop_) {
-      // 1b: T.Tiles buffer — element-wise access outside a TileOp
+      // 1b: Track direct accesses outside tile operators.
       if (IsSunmmioSramScope(op->buffer.scope())) {
-        tiles_buffers_->insert(op->buffer);
+        if (inside_tiles_loop_) {
+          tiles_buffers_->insert(op->buffer);
+        }
         // Register with sentinel op index -1
         if (buffer_to_ops_->find(op->buffer) == buffer_to_ops_->end()) {
           (*buffer_to_ops_)[op->buffer] = {-1};
@@ -227,7 +239,9 @@ public:
     RegisterBuffer(op->buffer);
     if (!inside_tileop_) {
       if (IsSunmmioSramScope(op->buffer.scope())) {
-        tiles_buffers_->insert(op->buffer);
+        if (inside_tiles_loop_) {
+          tiles_buffers_->insert(op->buffer);
+        }
         if (buffer_to_ops_->find(op->buffer) == buffer_to_ops_->end()) {
           (*buffer_to_ops_)[op->buffer] = {-1};
         }
@@ -339,6 +353,7 @@ private:
 
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> all_buffers_;
   bool inside_tileop_ = false;
+  bool inside_tiles_loop_ = false;
 };
 
 } // namespace
@@ -561,6 +576,56 @@ void SunmmioLayoutInferencePass::PropagateBFS() {
       if (accepted) {
         enqueue_neighbors(buf, op_idx);
       }
+    }
+  }
+}
+
+void SunmmioLayoutInferencePass::PreferCompactSingletonCopyLayouts() {
+  for (auto &[buffer, entry] : layout_entries_) {
+    if (buffer.scope() != kSunmmioScopeRSRAM ||
+        entry.level != InferLevel::kFree || entry.is_immutable ||
+        tiles_buffers_.count(buffer) ||
+        buffer_data_to_buffers_.at(buffer->data).size() != 1) {
+      continue;
+    }
+    auto use = buffer_to_ops_.find(buffer);
+    if (use == buffer_to_ops_.end()) {
+      continue;
+    }
+
+    Layout compact;
+    bool compatible = true;
+    for (int i : use->second) {
+      if (i < 0) {
+        continue; // Scalar accesses follow the buffer layout.
+      }
+      const auto *copy = op_list_[i].as<CopyNode>();
+      if (!copy || copy->src_range.size() == copy->dst_range.size()) {
+        compatible = false;
+        break;
+      }
+      const Buffer &peer = copy->src.same_as(buffer) ? copy->dst : copy->src;
+      if (peer.scope() != "global" || !global_layout_map_.count(peer)) {
+        compatible = false;
+        break;
+      }
+      if (!compact.defined()) {
+        compact = sunmmio::MakeRowMajor(buffer->shape);
+      }
+      const Layout &dram = global_layout_map_[peer];
+      const bool to_dram = copy->src.same_as(buffer);
+      auto plan = copy->PlanSunmmioSingletonCopy(to_dram ? compact : dram,
+                                                 to_dram ? dram : compact,
+                                                 target_, &analyzer_);
+      if (plan != CopyNode::SunmmioSingletonCopyPlan::kDirect) {
+        compatible = false;
+        break;
+      }
+    }
+    // Run after kCommon propagation so an actual consumer can establish its
+    // layout first. Tile loops and aliases can also depend on the default.
+    if (compatible && compact.defined()) {
+      entry.layout = compact;
     }
   }
 }

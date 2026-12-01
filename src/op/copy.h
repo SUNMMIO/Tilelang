@@ -177,6 +177,14 @@ public:
     return 0;
   }
 
+  enum class SunmmioSingletonCopyPlan { kNone, kDirect, kStaged, kElementwise };
+
+  // Shared by lowering and the strict region validator. An elementwise leg
+  // only needs logical region bounds on the RSRAM endpoint.
+  SunmmioSingletonCopyPlan
+  PlanSunmmioSingletonCopy(const Layout &src_layout, const Layout &dst_layout,
+                           Target target, arith::Analyzer *analyzer) const;
+
   /*!
    * \brief Lower the copy operator to a TIR statement.
    * \param T        Arguments for lowering.

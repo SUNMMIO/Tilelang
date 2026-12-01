@@ -975,6 +975,9 @@ CopyInst CopyNode::GetCopyInst(Target target, bool disable_tma_lower,
                                const LayoutMap &layout_map,
                                arith::Analyzer *analyzer,
                                bool buffer_oob = false) const {
+  ICHECK(!annotations.count("sunmmio_singleton_copy") ||
+         TargetIsSunmmio(target))
+      << "Whole-buffer singleton DMA copy requires a Sunmmio target.";
   // disable_tma_lower is from pass_configs
   // when tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER is True,
   // we will not use tma for bulk load/store
@@ -1232,6 +1235,138 @@ Stmt CopyNode::LowerSunmmioDmaCopy(const LowerArgs &T,
   return LowerSunmmioDramRsramCopy(T, analyzer);
 }
 
+CopyNode::SunmmioSingletonCopyPlan
+CopyNode::PlanSunmmioSingletonCopy(const Layout &src_layout,
+                                   const Layout &dst_layout, Target target,
+                                   arith::Analyzer *analyzer) const {
+  using Plan = SunmmioSingletonCopyPlan;
+  const bool src_is_dram = src.scope() == "global";
+  const bool dram_rsram =
+      (src_is_dram && dst.scope() == kSunmmioScopeRSRAM) ||
+      (dst.scope() == "global" && src.scope() == kSunmmioScopeRSRAM);
+  if (!dram_rsram || src_range.size() == dst_range.size() ||
+      src->dtype != dst->dtype || sunmmio::IsMXDType(src->dtype) ||
+      !CheckSunmmioDMACopy(target)) {
+    return Plan::kNone;
+  }
+  auto is_whole_buffer = [&](const Buffer &buffer, const Array<Range> &ranges) {
+    if (ranges.size() != buffer->shape.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      if (!analyzer->CanProveEqual(ranges[i]->min, 0) ||
+          !analyzer->CanProveEqual(ranges[i]->extent, buffer->shape[i])) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!is_whole_buffer(src, src_range) || !is_whole_buffer(dst, dst_range)) {
+    return Plan::kNone;
+  }
+
+  auto buffer_name = [](const Buffer &buffer) {
+    return buffer->name.empty() ? buffer->data->name_hint : buffer->name;
+  };
+  for (const Buffer &buffer : {src, dst}) {
+    ICHECK(analyzer->CanProveEqual(buffer->elem_offset, 0))
+        << "Sunmmio whole-buffer singleton DMA copy requires zero elem_offset "
+           "for buffer "
+        << buffer_name(buffer) << ", got " << buffer->elem_offset;
+  }
+  auto src_dims = CollectStaticNonUnitDims(src_range, analyzer);
+  auto dst_dims = CollectStaticNonUnitDims(dst_range, analyzer);
+  ICHECK(src_dims && dst_dims)
+      << "Sunmmio singleton DMA copy requires positive static extents: "
+      << src->name << " -> " << dst->name;
+  ICHECK(src_dims->size() == dst_dims->size() &&
+         std::equal(src_dims->begin(), src_dims->end(), dst_dims->begin(),
+                    [](const StaticDim &a, const StaticDim &b) {
+                      return a.second == b.second;
+                    }))
+      << "Sunmmio DMA copy requires matching effective region shapes: "
+      << src->name << " " << src->shape << " -> " << dst->name << " "
+      << dst->shape;
+  // The existing DMA path can form a single-element view for all-unit copies.
+  if (src_dims->empty() || src_dims->size() > 3) {
+    return Plan::kNone;
+  }
+  auto check_compact_index_strides = [&](const Buffer &buffer,
+                                         const std::vector<StaticDim> &dims) {
+    if (buffer->strides.empty()) {
+      return;
+    }
+    // MeshTensor carries explicit logical strides as well as its separate
+    // physical layout map. Unit-axis strides do not affect its byte order.
+    PrimExpr stride = make_const(buffer->strides.back().dtype(), 1);
+    for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
+      ICHECK(analyzer->CanProveEqual(buffer->strides[it->first], stride))
+          << "Sunmmio whole-buffer singleton DMA copy requires compact strides "
+             "for buffer "
+          << buffer_name(buffer) << " at axis " << it->first << ", got "
+          << buffer->strides[it->first] << ", expected " << stride;
+      stride = analyzer->Simplify(stride * buffer->shape[it->first]);
+    }
+  };
+  check_compact_index_strides(src, *src_dims);
+  check_compact_index_strides(dst, *dst_dims);
+  // The existing DMA emitter applies explicit byte-offset annotations.
+  if (GetSrcOffsetByte() != 0 || !src_layout.defined() ||
+      !dst_layout.defined()) {
+    return Plan::kNone;
+  }
+
+  const Buffer &dram = src_is_dram ? src : dst;
+  const Buffer &rsram = src_is_dram ? dst : src;
+  const Layout &dram_layout = src_is_dram ? src_layout : dst_layout;
+  const Layout &rsram_layout = src_is_dram ? dst_layout : src_layout;
+  if (!SameLayoutIgnoringSingletonModes(
+          dram_layout, sunmmio::MakeRowMajor(dram->shape), analyzer)) {
+    return Plan::kNone;
+  }
+  if (SameLayoutIgnoringSingletonModes(
+          rsram_layout, sunmmio::MakeRowMajor(rsram->shape), analyzer)) {
+    return Plan::kDirect;
+  }
+
+  // The ODMA layout transform operates on full physical ZZ views. A compact
+  // stage for a partial block has no padded elements to transfer.
+  size_t rank = rsram->shape.size();
+  if ((rank != 2 && rank != 3) || rank != src_dims->size()) {
+    return Plan::kNone;
+  }
+  Layout canonical_zz =
+      sunmmio::MakeZZ(rsram->shape, {Integer(rank - 2), Integer(rank - 1)},
+                      GetSunmmioLayoutBlockShape(target, rsram->dtype));
+  if (!SameLayoutIgnoringSingletonModes(rsram_layout, canonical_zz, analyzer)) {
+    return Plan::kNone;
+  }
+  auto physical_shape = rsram_layout.as<CuteLayoutNode>()->GetCoveredShape();
+  for (size_t i = rank - 2; i < rank; ++i) {
+    if (!analyzer->CanProveEqual(physical_shape[i], rsram->shape[i])) {
+      ICHECK(rsram->dtype.is_bfloat16())
+          << "Sunmmio singleton DMA copy with a partial ZZ block requires "
+             "BF16 for elementwise conversion: "
+          << rsram->name;
+      // A scalar tile access to a compact stage must fit within a matrix
+      // plane. A plane with too few elements cannot be read or written as a
+      // legal vector tile, even if the full batched DMA fits.
+      const auto config = GetSunmmioTileProcessorConfig(target);
+      int64_t alignment =
+          GetSunmmioRsramAlignmentElems(config.rsram_align_bytes, rsram->dtype);
+      int64_t rows = (*src_dims)[rank - 2].second;
+      int64_t cols = (*src_dims)[rank - 1].second;
+      ICHECK_EQ((rows % alignment) * (cols % alignment) % alignment, 0)
+          << "Sunmmio singleton DMA copy cannot convert a partial ZZ block "
+             "because a compact staging plane does not meet RSRAM vector "
+             "alignment: "
+          << rsram->name << " has shape " << rsram->shape;
+      return Plan::kElementwise;
+    }
+  }
+  return Plan::kStaged;
+}
+
 Stmt CopyNode::LowerSunmmioDramRsramCopy(const LowerArgs &T,
                                          arith::Analyzer *analyzer) const {
   PrimExpr src_region = MakeRegionExpr(src, src_range, /*access_mask=*/1);
@@ -1281,9 +1416,15 @@ Stmt CopyNode::LowerSunmmioDramRsramCopy(const LowerArgs &T,
     return m.count(b) ? m[b] : Layout();
   };
   Layout src_layout = layout_of(src), dst_layout = layout_of(dst);
+  auto singleton_plan =
+      PlanSunmmioSingletonCopy(src_layout, dst_layout, T.target, analyzer);
   // FIXME: a DRAM<->RSRAM copy should always have both layouts assigned
   if (!src_layout.defined() || !dst_layout.defined())
     return dma(src_region, dst_region);
+
+  if (singleton_plan == SunmmioSingletonCopyPlan::kDirect) {
+    return dma(src_region, dst_region);
+  }
 
   constexpr int kDramRowAlignBytes = 1024;
   const auto &config = GetSunmmioTileProcessorConfig(T.target);
@@ -1618,9 +1759,16 @@ Stmt CopyNode::LowerSunmmioDramRsramCopy(const LowerArgs &T,
                              dram->name + "_layout_stage", kSunmmioScopeRSRAM);
   // Staging mirrors the DRAM layout kind (so its dma leg is plain); register it
   // so it isn't taken for the default aligned RSRAM layout.
-  Optional<Layout> stage_layout =
-      DeriveLayoutLikeForDType(dram_layout, stage_shape, dram->dtype,
-                               Optional<Array<Integer>>(), analyzer);
+  Optional<Layout> stage_layout;
+  if (singleton_plan != SunmmioSingletonCopyPlan::kNone) {
+    // Matching effective axes preserve the compact DRAM order. Deriving by
+    // rank alone would align the stage axes with trailing unit DRAM axes.
+    stage_layout = sunmmio::MakeRowMajor(stage_shape);
+  } else {
+    stage_layout =
+        DeriveLayoutLikeForDType(dram_layout, stage_shape, dram->dtype,
+                                 Optional<Array<Integer>>(), analyzer);
+  }
   ICHECK(T.RegisterScratchBuffer && stage_layout.defined())
       << "sunmmio layout transform: cannot build the staging layout.";
   // stage_layout is the DRAM layout re-derived onto the copied region's shape.
@@ -1750,6 +1898,25 @@ Stmt CopyNode::LowerSunmmioDramRsramCopy(const LowerArgs &T,
   // independently visible to the software pipeliner.
   PrimExpr stage_w = MakeRegionExpr(stage, stage_range, /*access_mask=*/2);
   PrimExpr stage_r = MakeRegionExpr(stage, stage_range, /*access_mask=*/1);
+  if (singleton_plan == SunmmioSingletonCopyPlan::kElementwise) {
+    const Buffer &read_buffer = src_is_dram ? stage : rsram;
+    const Buffer &write_buffer = src_is_dram ? rsram : stage;
+    Array<PrimExpr> indices;
+    for (size_t i = 0; i < stage_shape.size(); ++i) {
+      indices.push_back(
+          Var("copy_axis_" + std::to_string(i), stage_shape[i].dtype()));
+    }
+    Stmt local_copy =
+        BufferStore(write_buffer, BufferLoad(read_buffer, indices), indices);
+    for (size_t i = stage_shape.size(); i > 0; --i) {
+      local_copy = For(Downcast<Var>(indices[i - 1]), 0, stage_shape[i - 1],
+                       ForKind::kSerial, local_copy);
+    }
+    if (src_is_dram) {
+      return SeqStmt::Flatten(dma(src_region, stage_w), local_copy);
+    }
+    return SeqStmt::Flatten(local_copy, dma(stage_r, dst_region));
+  }
   auto xform = [&](PrimExpr a, PrimExpr b) -> Stmt {
     auto emit = [&](PrimExpr src_view, PrimExpr dst_view) {
       return Evaluate(Call(DataType::Handle(), sunmmio_layout_transform(),
