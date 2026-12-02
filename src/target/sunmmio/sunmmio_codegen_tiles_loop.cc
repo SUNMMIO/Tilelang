@@ -4283,6 +4283,16 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     }
     if (const auto *call = expr.as<CallNode>()) {
       const auto *op_node = call->op.as<OpNode>();
+      if (op_node && op_node->name == "tl.sunmmio_slide_block") {
+        auto current = lower_expr(call->args[0], state, std::nullopt);
+        int64_t lanes = Downcast<IntImm>(call->args.back())->value;
+        ICHECK(ExtractStaticShape(current.type) == std::vector<int64_t>{lanes})
+            << "slide block must lower to its complete column interval";
+        std::optional<SunMMIOValue> next;
+        if (call->args.size() == 3)
+          next = lower_expr(call->args[1], state, std::nullopt);
+        return EmitSlideBlock(current, next, lanes);
+      }
       if (op_node && op_node->name == "tl.infinity") {
         ICHECK_EQ(call->args.size(), 1U)
             << "tl.infinity expects one dtype argument";

@@ -2,6 +2,8 @@
 
 [中文](sunmmio_tilelang_user_guide_zh_cn.md) | [Quick start](sunmmio_tilelang_getting_started.md)
 
+See [logical buffer slides](buffer_slides.md) for `T.slide_up` / `T.slide_down`, static distances, cross-block semantics and prefix-scan usage.
+
 This guide is intended for users who already know basic TileLang and need to write, migrate, or debug kernels for the SunMMIO target. It focuses on the hardware structure, programming model, frontend functions, and common coding patterns that users need to understand when writing frontend code.
 
 This document uses `SunMMIO` for the hardware name and the canonical lowercase string `sunmmio` for the TileLang target. The target parser also accepts `Sunmmio` for compatibility.

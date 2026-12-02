@@ -2,6 +2,8 @@
 
 [English](sunmmio_tilelang_user_guide.md) | [快速入门](sunmmio_tilelang_getting_started_zh_cn.md)
 
+`T.slide_up` / `T.slide_down` 的移动距离、跨向量块语义和前缀和用法见[逻辑 buffer slide](buffer_slides.md)。
+
 本文面向已经熟悉基础 TileLang、但需要在 SunMMIO 目标上编写、迁移或调试 kernel 的用户。重点说明用户在前端编程时需要理解的硬件结构、编程模型、前端函数和常见写法。
 
 文档里的硬件名称使用 `SunMMIO`，TileLang target 使用规范的小写字符串 `sunmmio`；target 解析器仍兼容 `Sunmmio`。
