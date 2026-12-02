@@ -421,6 +421,24 @@ scope 对应关系：
 3. 调用 `T.gemm`。
 4. 将 C 的本地结果写回 MeshTensor shard。
 
+在 SunMMIO A4E 上，GEMM v2 可以用 FP32 保存部分和，并在最后一个 K 块直接写入独立的 BF16 tile。
+
+```python
+C_fp32 = T.alloc_shared((block_M, block_N), T.float32)
+D_bf16 = T.alloc_shared((block_M, block_N), T.bfloat16)
+
+for k in T.Pipelined(num_k_blocks, num_stages=2):
+    # 准备当前 K 块的 BF16 操作数。
+    T.gemm(
+        A_shared, B_shared, C_fp32,
+        clear_accum=(k == 0),
+        final_out=D_bf16,
+        write_final_out=(k == num_k_blocks - 1),
+    )
+```
+
+在 K 循环结束后读取 `D_bf16`。当编译器能证明只有最后一个逻辑 K 块写入 D 时，Greedy 和 ILP 都可对该模式进行流水规划。
+
 ### 2.11 Pipeline
 
 用户一般通过 `T.Pipelined` 表达循环流水线意图：
@@ -899,6 +917,8 @@ T.gemm(
     k_pack=1,
     wg_wait=0,
     mbar=None,
+    final_out=None,
+    write_final_out=None,
 )
 ```
 
@@ -906,14 +926,16 @@ T.gemm(
 
 - `A`：左操作数 buffer 或 region，硬件路径对应 ASRAM。
 - `B`：右操作数 buffer 或 region，硬件路径对应 WSRAM。
-- `C`：结果操作数 buffer 或 region，硬件路径对应 RSRAM，承担累加和输出角色。
+- `C` 是 RSRAM 中的累加区，也是默认写回目标。
 - `transpose_A`：是否按转置方式解释左操作数，默认 `False`。
 - `transpose_B`：是否按转置方式解释右操作数，默认 `False`。
 - `policy`：GEMM warp 分配策略，SunMMIO 常用默认值。
-- `clear_accum`：是否由 GEMM 操作清空结果操作数，默认 `False`。常见写法是在 GEMM 前显式 `T.clear(C)`。
+- `clear_accum=True` 从零开始计算，默认值 `False` 会读取 `C` 中已有的部分和。
 - `k_pack`：packed K 参数，SunMMIO 普通用户保持默认 `1`。
 - `wg_wait`：等待批次参数，SunMMIO 普通用户保持默认 `0`。
 - `mbar`：barrier 参数，SunMMIO 普通用户保持默认 `None`。
+- `final_out` 和 `write_final_out` 是成对传入的可选关键字参数，支持 A4E GEMM v2 的 BF16 输入和二维 FP32 累加区。启用最终写回时，`final_out` 必须覆盖独立的完整 BF16 RSRAM buffer，tile 形状和布局与 `C` 一致。
+- `write_final_out` 是标量布尔表达式。为 `True` 时只写 `final_out`，为 `False` 时写 `C`。
 - 返回值：表达 GEMM 的语句。
 
 scope 可以根据 `A/B/C` 参数角色推断；显式 scope 写法主要用于说明或需要稳定控制数据路径的场景。
@@ -1076,7 +1098,7 @@ for block, row in T.Tiles(scale.shape):
 - 支持合法的 Tiles 读写和同 dtype 的 RSRAM region copy，包括跨 MX 字段 copy。量化字段参与普通算术前须显式转换到 BF16/F32；F32 与量化类型之间使用 BF16 中转。
 - 不支持 Tiles 外的字段独立标量读写。copy 参数中仅用于描述 region 的索引仍可使用，实际访存须满足布局、对齐和有效范围约束。
 - 每个父 allocation 只允许一处 view 声明，字段可反复使用。不支持字段再派生存储别名、独立改变布局/scope、裸指针导出、直接全局 DMA 或 collective。
-- 涉及父 MX 或字段的自动 pipeline 会报错；不涉及这些存储的流水线可正常使用。
+- 本地静态二维 MXFP8 父 Buffer 采用 MXZZ 布局时，Greedy 和 ILP 均支持 `T.Pipelined(num_stages=2)`。父 Buffer 须在流水循环外分配。两个字段使用同一个父槽。循环不变量须在循环前初始化。每轮须写入后续命令会读取的所有元素。读取整个 MX 时会消费两个字段。
 - 含 `T.mx_view` 的函数当前不支持 `T.annotate_safe_value`，包括对同一函数内普通 Buffer 的该项注解。
 
 `T.mx_pack` 和 `T.mx_unpack` 保持原有复制语义。用户仍需保证读前初始化，并在消费完整 MX 前准备好对应 payload 和 scale。

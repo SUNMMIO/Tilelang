@@ -47,6 +47,7 @@
 #include "../op/comm.h"
 #include "../op/utils.h"
 #include "../target/sunmmio_utils.h"
+#include "common/attr.h"
 #include "common/mx_view.h"
 #include "common/sunmmio_physical_region.h"
 
@@ -426,20 +427,6 @@ PrimExpr GetBroadcastSrcCore(const CallNode *call) {
   return call->args[index];
 }
 
-bool RegionIntersect(const Region &lhs, const Region &rhs) {
-  if (lhs.size() != rhs.size()) {
-    return true;
-  }
-  for (size_t i = 0; i < lhs.size(); ++i) {
-    arith::IntSet lhs_set = arith::IntSet::FromRange(lhs[i]);
-    arith::IntSet rhs_set = arith::IntSet::FromRange(rhs[i]);
-    if (arith::Intersect({lhs_set, rhs_set}).IsNothing()) {
-      return false;
-    }
-  }
-  return true;
-}
-
 class UnsafeLoopDomainExprDetector : public ExprVisitor {
 public:
   bool HasUnsafeExpr() const { return has_unsafe_expr_; }
@@ -525,6 +512,7 @@ struct UnitAccess {
   SunmmioSyncUnits units{kSunmmioSyncNone};
   SunmmioSyncUnits resource_units{kSunmmioSyncNone};
   PrimExpr extra_byte_offset;
+  bool whole_storage{false};
 };
 
 bool SameUnitAccess(const UnitAccess &lhs, const UnitAccess &rhs) {
@@ -534,6 +522,7 @@ bool SameUnitAccess(const UnitAccess &lhs, const UnitAccess &rhs) {
   return same_buffer && StructuralEqual()(lhs.region, rhs.region) &&
          lhs.write == rhs.write && lhs.producer_kind == rhs.producer_kind &&
          lhs.units == rhs.units && lhs.resource_units == rhs.resource_units &&
+         lhs.whole_storage == rhs.whole_storage &&
          ((!lhs.extra_byte_offset.defined() &&
            !rhs.extra_byte_offset.defined()) ||
           (lhs.extra_byte_offset.defined() && rhs.extra_byte_offset.defined() &&
@@ -561,6 +550,9 @@ bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
       return false;
     if (left == views.end() || right == views.end())
       return true;
+    if (lhs.whole_storage || rhs.whole_storage) {
+      return lhs.write || rhs.write;
+    }
     auto normalize_field = [&](const UnitAccess &access,
                                const MXViewInfo &info) {
       if (!info.binding->annotations.count(kMXFieldLayout) ||
@@ -601,6 +593,21 @@ bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
   }
   if (!lhs.buffer->data.same_as(rhs.buffer->data)) {
     return false;
+  }
+  if (lhs.whole_storage || rhs.whole_storage) {
+    return lhs.write || rhs.write;
+  }
+  if (((lhs.units | rhs.units) & (kSunmmioSyncHlink | kSunmmioSyncVlink)) &&
+      lhs.buffer.scope() == kSunmmioScopeRSRAM) {
+    // NPU-IR treats RSRAM views of the same allocation with different
+    // shifts as aliases when verifying multicast completion.
+    PrimExpr left_shift =
+        lhs.extra_byte_offset.defined() ? lhs.extra_byte_offset : PrimExpr(0);
+    PrimExpr right_shift =
+        rhs.extra_byte_offset.defined() ? rhs.extra_byte_offset : PrimExpr(0);
+    if (!analyzer->CanProveEqual(left_shift, right_shift)) {
+      return lhs.write || rhs.write;
+    }
   }
 
   BufferRegion left_region(lhs.buffer, lhs.region);
@@ -802,7 +809,7 @@ private:
     // and link operations even when TileLang can prove affine regions disjoint.
     // Restrict cross-iteration accumulation to tile-memory operations whose
     // vector/RSRAM lowering supports the same disjoint-span proof.
-    if (pending.units != kTileMemoryUnits ||
+    if (pending.whole_storage || pending.units != kTileMemoryUnits ||
         pending.producer_kind == AccessProducerKind::kAsync) {
       return false;
     }
@@ -820,7 +827,8 @@ private:
       bool same_buffer = pending.buffer.same_as(current.buffer) ||
                          (pending.buffer->data.same_as(current.buffer->data) &&
                           StructuralEqual()(pending.buffer, current.buffer));
-      if (!same_buffer || !StructuralEqual()(pending.region, current.region)) {
+      if (current.whole_storage || !same_buffer ||
+          !StructuralEqual()(pending.region, current.region)) {
         return false;
       }
     }
@@ -931,16 +939,28 @@ private:
       return true;
     }
     if (call->op.same_as(mma_sunmmio())) {
-      ICHECK_GE(call->args.size(), 3U);
-      CollectRegionArgumentLoads(call, {0, 1, 2}, argument_loads);
+      bool has_final_out = MmaSunmmioHasFinalOut(call);
+      if (has_final_out) {
+        CollectRegionArgumentLoads(call, {0, 1, 2, kMmaSunmmioArgFinalOut},
+                                   argument_loads);
+      } else {
+        CollectRegionArgumentLoads(call, {0, 1, 2}, argument_loads);
+      }
       for (int index : {0, 1, 2}) {
         accesses->push_back(
             MakeRegionAccess(NormalizeToBufferRegion(call->args[index]), false,
                              AccessProducerKind::kAsync, kSunmmioSyncTc));
       }
-      accesses->push_back(
-          MakeRegionAccess(NormalizeToBufferRegion(call->args[2]), true,
-                           AccessProducerKind::kAsync, kSunmmioSyncTc));
+      if (!has_final_out || !is_one(call->args[kMmaSunmmioArgWriteFinalOut])) {
+        accesses->push_back(
+            MakeRegionAccess(NormalizeToBufferRegion(call->args[2]), true,
+                             AccessProducerKind::kAsync, kSunmmioSyncTc));
+      }
+      if (has_final_out && !is_zero(call->args[kMmaSunmmioArgWriteFinalOut])) {
+        accesses->push_back(MakeRegionAccess(
+            NormalizeToBufferRegion(call->args[kMmaSunmmioArgFinalOut]), true,
+            AccessProducerKind::kAsync, kSunmmioSyncTc));
+      }
       return true;
     }
     if (call->op.same_as(broadcast_())) {
@@ -1210,13 +1230,38 @@ private:
     if (op->predicate.defined()) {
       CollectTileLoads(op->predicate.value(), &accesses);
     }
+    bool scalar_rsram = !in_tiles_ &&
+                        op->buffer.scope() == kSunmmioScopeRSRAM &&
+                        op->buffer->dtype.is_scalar();
+    if (scalar_rsram) {
+      for (UnitAccess &access : accesses) {
+        access.whole_storage = true;
+      }
+      // Replacing one lane requires loading the old destination tile first.
+      accesses.push_back({op->buffer,
+                          {},
+                          false,
+                          AccessProducerKind::kTileLoad,
+                          kTileMemoryUnits,
+                          kSunmmioSyncNone,
+                          {},
+                          true});
+    }
     if (IsRsramBuffer(op->buffer)) {
       Region region;
-      for (const PrimExpr &index : op->indices) {
-        region.push_back(Range::FromMinExtent(index, 1));
+      if (!scalar_rsram) {
+        for (const PrimExpr &index : op->indices) {
+          region.push_back(Range::FromMinExtent(index, 1));
+        }
       }
-      accesses.push_back({op->buffer, std::move(region), true,
-                          AccessProducerKind::kTileStore, kTileMemoryUnits});
+      accesses.push_back({op->buffer,
+                          std::move(region),
+                          true,
+                          AccessProducerKind::kTileStore,
+                          kTileMemoryUnits,
+                          kSunmmioSyncNone,
+                          {},
+                          scalar_rsram});
     }
     SunmmioSyncUnits required = ProcessAccesses(accesses);
     return PrependSync(StmtMutator::VisitStmt_(op), required);
@@ -1342,7 +1387,10 @@ private:
       pending_.clear();
       RecordAccesses(header_loads);
       SunmmioSyncUnits header_units = PendingUnits();
+      bool parent_in_tiles = in_tiles_;
+      in_tiles_ |= op->annotations.count(tl::attr::tile_scope_entry) != 0;
       Stmt body = VisitStmt(op->body);
+      in_tiles_ = parent_in_tiles;
       body = AppendSync(std::move(body), DrainPending());
       pending_.clear();
       Stmt loop = For(op->loop_var, op->min, op->extent, op->kind, body,
@@ -1439,6 +1487,7 @@ private:
   }
 
   std::vector<UnitAccess> pending_;
+  bool in_tiles_{false};
 };
 
 class MarkMulticastBatchesRewriter : public StmtMutator {

@@ -6,6 +6,7 @@
 #include "gemm_py.h"
 
 #include "builtin.h"
+#include <tvm/tir/analysis.h>
 #include <tvm/tir/builtin.h>
 #include <tvm/tir/op.h>
 #include <tvm/tir/op_attr_types.h>
@@ -89,8 +90,22 @@ GemmPy::GemmPy(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
       {args[17].as<PrimExpr>().value(), args[18].as<PrimExpr>().value()});
   // Optional positional arg, defaults to 0. Set by the Sunmmio bf16 GEMM
   // legalization pass via a cloned Call with an extended args list.
-  if (args.size() > 19) {
-    node->accOffsetByte_ = args[19].as<IntImm>().value()->value;
+  if (args.size() > kGemmPyArgAccOffset) {
+    node->accOffsetByte_ =
+        args[kGemmPyArgAccOffset].as<IntImm>().value()->value;
+  }
+  if (args.size() > kGemmPyArgFinalOut) {
+    ICHECK_EQ(args.size(), kGemmPyFinalOutArgCount);
+    node->finalOutRegion_ = NormalizeToBufferRegion(args[kGemmPyArgFinalOut]);
+    node->writeFinalOut_ = args[kGemmPyArgWriteFinalOut];
+    ICHECK(node->writeFinalOut_.dtype().is_bool() &&
+           node->writeFinalOut_.dtype().is_scalar())
+        << "T.gemm write_final_out must be a scalar bool";
+    ICHECK(SideEffect(node->writeFinalOut_) <= CallEffectKind::kPure)
+        << "T.gemm write_final_out must be a scalar expression without memory "
+           "effects";
+    node->finalOutOffsetByte_ =
+        args[kGemmPyArgFinalOutOffset].as<IntImm>().value()->value;
   }
   data_ = std::move(node);
 }
@@ -128,6 +143,12 @@ bool GemmPyNode::allowWgmma(int block_size, Target target) const {
 }
 
 GemmInst GemmPyNode::getGemmInst(int block_size, Target target) const {
+  if (finalOutRegion_.defined()) {
+    auto mcpu = target->GetAttr<String>("mcpu");
+    ICHECK(TargetIsSunmmio(target) && mcpu.has_value() &&
+           mcpu.value() == "sunmmio-a4e")
+        << "T.gemm final_out is only supported on SunMMIO A4E";
+  }
   bool allow_tcgen5mma = allowTcgen5Mma(target);
   bool allow_wgmma = allowWgmma(block_size, target);
   if (allow_tcgen5mma) {

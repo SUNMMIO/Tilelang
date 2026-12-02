@@ -3,6 +3,7 @@
 
 #include "../../op/builtin.h"
 #include "../../op/utils.h"
+#include "../../target/sunmmio_utils.h"
 #include "tvm/ir/expr.h"
 #include "tvm/runtime/logging.h"
 #include "tvm/tir/buffer.h"
@@ -231,8 +232,20 @@ public:
   void VisitStmt_(const EvaluateNode *op) {
     const CallNode *call = op->value.as<CallNode>();
     if (call && call->op.same_as(dma_copy())) {
-      read_buffer_regions_.insert(NormalizeToBufferRegion(call->args[0]));
-      write_buffer_regions_.insert(NormalizeToBufferRegion(call->args[1]));
+      BufferRegion source = NormalizeToBufferRegion(call->args[0]);
+      BufferRegion destination = NormalizeToBufferRegion(call->args[1]);
+      read_buffer_regions_.insert(source);
+      write_buffer_regions_.insert(destination);
+      // Address calculation can read buffers other than the DMA operands.
+      BufferAccessCollector address_reads(buffer_data_to_buffer_);
+      for (const BufferRegion &region : {source, destination}) {
+        for (const Range &range : region->region) {
+          address_reads(range->min);
+          address_reads(range->extent);
+        }
+      }
+      auto reads = address_reads.GetReads();
+      read_buffer_regions_.insert(reads.begin(), reads.end());
     } else if (call && (call->op.same_as(sunmmio_layout_transform()) ||
                         call->op.same_as(sunmmio_transpose()))) {
       read_buffer_regions_.insert(NormalizeToBufferRegion(call->args[0]));
@@ -256,6 +269,10 @@ public:
       read_buffer_regions_.insert(NormalizeToBufferRegion(call->args[2]));
 
       write_buffer_regions_.insert(NormalizeToBufferRegion(call->args[2]));
+      if (MmaSunmmioHasFinalOut(call)) {
+        write_buffer_regions_.insert(
+            NormalizeToBufferRegion(call->args[kMmaSunmmioArgFinalOut]));
+      }
     } else if (call && call->op.same_as(Op::Get("tl.broadcast_"))) {
       read_buffer_regions_.insert(NormalizeToBufferRegion(call->args[0]));
       write_buffer_regions_.insert(NormalizeToBufferRegion(call->args[1]));
