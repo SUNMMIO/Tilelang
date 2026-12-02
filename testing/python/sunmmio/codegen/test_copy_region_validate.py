@@ -676,6 +676,51 @@ def test_whole_singleton_dma_supports_late_sunmmio_target(monkeypatch, tmp_path,
 
 
 @target("Sunmmio")
+def singleton_copy_consumer_kernel(cin, *, write_back, read_scalar, shared_source=False):
+    input_shape = (512, cin, 3, 1, 1)
+    output_shape = (512, cin, 3)
+    value_shape = (512, 4)
+    channel = 0 if cin == 5 else 1
+    placement = T.placement.col_shard(1)
+
+    @T.prim_func
+    def kernel(
+        source: T.MeshTensor(input_shape, placement, T.bfloat16, layout=make_row_major(input_shape)),
+        destination: T.MeshTensor(output_shape, placement, T.bfloat16, layout=make_row_major(output_shape)),
+        values: T.MeshTensor(value_shape, placement, T.bfloat16, layout=make_row_major(value_shape)),
+    ):
+        with T.Kernel(T.mesh_ncores()):
+            local_shape = (512, source.local_shape[1], 3)
+            weights = T.alloc_shared(local_shape, T.bfloat16, scope="shared.rsram")
+            T.copy(source, weights)
+            if shared_source:
+                other = T.alloc_shared(local_shape, T.bfloat16, scope="shared.rsram")
+                T.copy(source, other)
+                T.copy(other, destination)
+            if read_scalar:
+                selected = T.alloc_shared((512,), T.bfloat16, scope="shared.rsram")
+                for row in T.serial(512):
+                    selected[row] = weights[row, channel, 2]
+                T.copy(selected, values)
+            if write_back:
+                T.copy(weights, destination)
+
+    return kernel
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_singleton_dma_keeps_nd_with_same_rank_writeback(monkeypatch, tmp_path, strict):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    kernel = singleton_copy_consumer_kernel(5, write_back=True, read_scalar=False)
+    source = _production_copy_artifact(kernel).kernel_source
+    copies = [line for line in source.splitlines() if "suvm.copy_async" in line]
+    assert len(copies) == 2
+    assert all("unit = odma0" in line and line.count("!suvm.tile_view<512x2x3xbf16>") == 2 for line in copies)
+    assert "suvm.transform_layout_async" not in source
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
+@target("Sunmmio")
 def aligned_singleton_copy_control(direction, row_offset):
     dram_shape = (1, 2 + row_offset, 500)
     rsram_shape = (2, 500)

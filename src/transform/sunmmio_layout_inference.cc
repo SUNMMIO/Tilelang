@@ -595,12 +595,13 @@ void SunmmioLayoutInferencePass::PreferCompactSingletonCopyLayouts() {
 
     Layout compact;
     bool compatible = true;
+    bool has_singleton_copy = false;
     for (int i : use->second) {
       if (i < 0) {
         continue; // Scalar accesses follow the buffer layout.
       }
       const auto *copy = op_list_[i].as<CopyNode>();
-      if (!copy || copy->src_range.size() == copy->dst_range.size()) {
+      if (!copy) {
         compatible = false;
         break;
       }
@@ -614,17 +615,17 @@ void SunmmioLayoutInferencePass::PreferCompactSingletonCopyLayouts() {
       }
       const Layout &dram = global_layout_map_[peer];
       const bool to_dram = copy->src.same_as(buffer);
-      auto plan = copy->PlanSunmmioSingletonCopy(to_dram ? compact : dram,
-                                                 to_dram ? dram : compact,
-                                                 target_, &analyzer_);
-      if (plan != CopyNode::SunmmioSingletonCopyPlan::kDirect) {
+      if (!copy->CanUseCompactSunmmioDma(to_dram ? compact : dram,
+                                         to_dram ? dram : compact, target_,
+                                         &analyzer_)) {
         compatible = false;
         break;
       }
+      has_singleton_copy |= copy->src_range.size() != copy->dst_range.size();
     }
     // Run after kCommon propagation so an actual consumer can establish its
     // layout first. Tile loops and aliases can also depend on the default.
-    if (compatible && compact.defined()) {
+    if (compatible && has_singleton_copy) {
       entry.layout = compact;
     }
   }

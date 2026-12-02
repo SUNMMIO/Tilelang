@@ -261,6 +261,59 @@ static bool SameLayoutIgnoringSingletonModes(const Layout &lhs,
   return true;
 }
 
+bool IsDramRsramPair(const Buffer &src, const Buffer &dst) {
+  return (src.scope() == "global" && dst.scope() == kSunmmioScopeRSRAM) ||
+         (src.scope() == kSunmmioScopeRSRAM && dst.scope() == "global");
+}
+
+bool CoversWholeBuffer(const Buffer &buffer, const Array<Range> &ranges,
+                       arith::Analyzer *analyzer) {
+  if (ranges.size() != buffer->shape.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    if (!analyzer->CanProveEqual(ranges[i]->min, 0) ||
+        !analyzer->CanProveEqual(ranges[i]->extent, buffer->shape[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool MatchEffectiveDims(const std::vector<StaticDim> &src,
+                        const std::vector<StaticDim> &dst) {
+  return src.size() == dst.size() &&
+         std::equal(src.begin(), src.end(), dst.begin(),
+                    [](const StaticDim &a, const StaticDim &b) {
+                      return a.second == b.second;
+                    });
+}
+
+std::optional<std::pair<int64_t, PrimExpr>>
+FindNonCompactStride(const Buffer &buffer, const std::vector<StaticDim> &dims,
+                     arith::Analyzer *analyzer) {
+  if (buffer->strides.empty()) {
+    return std::nullopt;
+  }
+  // MeshTensor records logical strides separately from the physical layout.
+  // A unit-axis stride does not affect the address of any element.
+  PrimExpr stride = make_const(buffer->strides.back().dtype(), 1);
+  for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
+    if (!analyzer->CanProveEqual(buffer->strides[it->first], stride)) {
+      return std::make_pair(it->first, stride);
+    }
+    stride = analyzer->Simplify(stride * buffer->shape[it->first]);
+  }
+  return std::nullopt;
+}
+
+bool IsCompactCopyLayout(const Buffer &buffer, const Layout &layout,
+                         arith::Analyzer *analyzer) {
+  return layout.defined() &&
+         SameLayoutIgnoringSingletonModes(
+             layout, sunmmio::MakeRowMajor(buffer->shape), analyzer);
+}
+
 } // namespace
 // Constructs a Copy operator node from call arguments and annotations.
 // args[0]: source region, args[1]: destination region
@@ -1235,33 +1288,44 @@ Stmt CopyNode::LowerSunmmioDmaCopy(const LowerArgs &T,
   return LowerSunmmioDramRsramCopy(T, analyzer);
 }
 
+bool CopyNode::CanUseCompactSunmmioDma(const Layout &src_layout,
+                                       const Layout &dst_layout, Target target,
+                                       arith::Analyzer *analyzer) const {
+  if (!IsDramRsramPair(src, dst) || src->dtype != dst->dtype ||
+      sunmmio::IsMXDType(src->dtype) || GetSrcOffsetByte() != 0 ||
+      !CheckSunmmioDMACopy(target) || src->buffer_type != kDefault ||
+      dst->buffer_type != kDefault || !src->axis_separators.empty() ||
+      !dst->axis_separators.empty() ||
+      !CoversWholeBuffer(src, src_range, analyzer) ||
+      !CoversWholeBuffer(dst, dst_range, analyzer) ||
+      !analyzer->CanProveEqual(src->elem_offset, 0) ||
+      !analyzer->CanProveEqual(dst->elem_offset, 0)) {
+    return false;
+  }
+  auto src_dims = CollectStaticNonUnitDims(src_range, analyzer);
+  auto dst_dims = CollectStaticNonUnitDims(dst_range, analyzer);
+  return src_dims && dst_dims && !src_dims->empty() && src_dims->size() <= 3 &&
+         MatchEffectiveDims(*src_dims, *dst_dims) &&
+         (src_range.size() != dst_range.size() || *src_dims == *dst_dims) &&
+         !FindNonCompactStride(src, *src_dims, analyzer) &&
+         !FindNonCompactStride(dst, *dst_dims, analyzer) &&
+         IsCompactCopyLayout(src, src_layout, analyzer) &&
+         IsCompactCopyLayout(dst, dst_layout, analyzer);
+}
+
 CopyNode::SunmmioSingletonCopyPlan
 CopyNode::PlanSunmmioSingletonCopy(const Layout &src_layout,
                                    const Layout &dst_layout, Target target,
                                    arith::Analyzer *analyzer) const {
   using Plan = SunmmioSingletonCopyPlan;
   const bool src_is_dram = src.scope() == "global";
-  const bool dram_rsram =
-      (src_is_dram && dst.scope() == kSunmmioScopeRSRAM) ||
-      (dst.scope() == "global" && src.scope() == kSunmmioScopeRSRAM);
-  if (!dram_rsram || src_range.size() == dst_range.size() ||
+  if (!IsDramRsramPair(src, dst) || src_range.size() == dst_range.size() ||
       src->dtype != dst->dtype || sunmmio::IsMXDType(src->dtype) ||
       !CheckSunmmioDMACopy(target)) {
     return Plan::kNone;
   }
-  auto is_whole_buffer = [&](const Buffer &buffer, const Array<Range> &ranges) {
-    if (ranges.size() != buffer->shape.size()) {
-      return false;
-    }
-    for (size_t i = 0; i < ranges.size(); ++i) {
-      if (!analyzer->CanProveEqual(ranges[i]->min, 0) ||
-          !analyzer->CanProveEqual(ranges[i]->extent, buffer->shape[i])) {
-        return false;
-      }
-    }
-    return true;
-  };
-  if (!is_whole_buffer(src, src_range) || !is_whole_buffer(dst, dst_range)) {
+  if (!CoversWholeBuffer(src, src_range, analyzer) ||
+      !CoversWholeBuffer(dst, dst_range, analyzer)) {
     return Plan::kNone;
   }
 
@@ -1279,11 +1343,7 @@ CopyNode::PlanSunmmioSingletonCopy(const Layout &src_layout,
   ICHECK(src_dims && dst_dims)
       << "Sunmmio singleton DMA copy requires positive static extents: "
       << src->name << " -> " << dst->name;
-  ICHECK(src_dims->size() == dst_dims->size() &&
-         std::equal(src_dims->begin(), src_dims->end(), dst_dims->begin(),
-                    [](const StaticDim &a, const StaticDim &b) {
-                      return a.second == b.second;
-                    }))
+  ICHECK(MatchEffectiveDims(*src_dims, *dst_dims))
       << "Sunmmio DMA copy requires matching effective region shapes: "
       << src->name << " " << src->shape << " -> " << dst->name << " "
       << dst->shape;
@@ -1293,19 +1353,13 @@ CopyNode::PlanSunmmioSingletonCopy(const Layout &src_layout,
   }
   auto check_compact_index_strides = [&](const Buffer &buffer,
                                          const std::vector<StaticDim> &dims) {
-    if (buffer->strides.empty()) {
-      return;
-    }
-    // MeshTensor carries explicit logical strides as well as its separate
-    // physical layout map. Unit-axis strides do not affect its byte order.
-    PrimExpr stride = make_const(buffer->strides.back().dtype(), 1);
-    for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
-      ICHECK(analyzer->CanProveEqual(buffer->strides[it->first], stride))
+    if (auto mismatch = FindNonCompactStride(buffer, dims, analyzer)) {
+      const auto &[axis, expected] = *mismatch;
+      LOG(FATAL)
           << "Sunmmio whole-buffer singleton DMA copy requires compact strides "
              "for buffer "
-          << buffer_name(buffer) << " at axis " << it->first << ", got "
-          << buffer->strides[it->first] << ", expected " << stride;
-      stride = analyzer->Simplify(stride * buffer->shape[it->first]);
+          << buffer_name(buffer) << " at axis " << axis << ", got "
+          << buffer->strides[axis] << ", expected " << expected;
     }
   };
   check_compact_index_strides(src, *src_dims);
@@ -1320,12 +1374,10 @@ CopyNode::PlanSunmmioSingletonCopy(const Layout &src_layout,
   const Buffer &rsram = src_is_dram ? dst : src;
   const Layout &dram_layout = src_is_dram ? src_layout : dst_layout;
   const Layout &rsram_layout = src_is_dram ? dst_layout : src_layout;
-  if (!SameLayoutIgnoringSingletonModes(
-          dram_layout, sunmmio::MakeRowMajor(dram->shape), analyzer)) {
+  if (!IsCompactCopyLayout(dram, dram_layout, analyzer)) {
     return Plan::kNone;
   }
-  if (SameLayoutIgnoringSingletonModes(
-          rsram_layout, sunmmio::MakeRowMajor(rsram->shape), analyzer)) {
+  if (IsCompactCopyLayout(rsram, rsram_layout, analyzer)) {
     return Plan::kDirect;
   }
 
