@@ -183,6 +183,33 @@ def test_sunmmio_pipeline_ilp_inject_ffn_stage2():
     assert len(broadcasts) >= 4
 
 
+def test_sunmmio_pipeline_ilp_models_lowered_shift_alias(tmp_path):
+    """A shifted broadcast read must precede the next version's DMA write."""
+    problem_path = tmp_path / "ilp_problem.json"
+    solution_path = tmp_path / "ilp_solution.json"
+    mod = _lower("ffn", 2)
+    with (
+        tl.transform.PassContext(config={tl.PassConfigKey.TL_SUNMMIO_ILP_STAGE_SHRINK: False}),
+        _scoped_env(
+            {
+                "TL_SUNMMIO_FASTER": "200",
+                "TL_SUNMMIO_ILP_PROBLEM_JSON": problem_path,
+                "TL_SUNMMIO_ILP_SOLUTION_JSON": solution_path,
+            }
+        ),
+    ):
+        tl.transform.SunmmioPipelinePlanningILP(debug=False)(mod)
+
+    problem = json.loads(problem_path.read_text(encoding="utf-8"))
+    command_names = {int(command_id): command["name"] for command_id, command in problem["commands"].items()}
+    shifted_id, shifted_name = next((command_id, name) for command_id, name in command_names.items() if "broadcast_shifted(" in name)
+    source_buffer = shifted_name.split("broadcast_shifted(", 1)[1].split("@", 1)[0]
+    dma_id = next(command_id for command_id, name in command_names.items() if "dma_copy(" in name and f"->{source_buffer}@" in name)
+
+    assert [shifted_id, dma_id] in problem["dep_edges"]
+    assert problem["delta"][f"{shifted_id},{dma_id}"] == 1
+
+
 def _make_shifted_multiversion_pipeline():
     k = tir.Var("k", "int32")
     output = tir.decl_buffer((16,), "int32", name="output")
