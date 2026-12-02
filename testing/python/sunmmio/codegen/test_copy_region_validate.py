@@ -720,6 +720,42 @@ def test_singleton_dma_keeps_nd_with_same_rank_writeback(monkeypatch, tmp_path, 
     validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
 
 
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("cin,write_back", [(5, False), (8, True)])
+def test_scalar_consumer_reads_compact_singleton_dma_buffer(monkeypatch, tmp_path, strict, cin, write_back):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    kernel = singleton_copy_consumer_kernel(cin, write_back=write_back, read_scalar=True)
+    artifact = _production_copy_artifact(kernel)
+    source = artifact.kernel_source
+    copies = [line for line in source.splitlines() if "suvm.copy_async" in line]
+    weight_copies = [line for line in copies if "!suvm.tile_view<3072xbf16>" in line]
+    assert len(copies) == 2 + int(write_back)
+    assert len(weight_copies) == 1 + int(write_back)
+    assert all("unit = odma0" in line and line.count("!suvm.tile_view<3072xbf16>") == 2 for line in weight_copies)
+    assert "suvm.transform_layout_async" not in source
+    pick = next(line for line in source.splitlines() if "suvm.tile.pick" in line)
+    assert "!suvm.tile<32xbf16>" in pick
+    assert source.index(weight_copies[0]) < source.index("suvm.sync odma0") < source.index(pick)
+    assert "512x2x3" not in source
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
+def test_compact_scalar_read_keeps_legal_trailing_tiles(monkeypatch, tmp_path):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", False)
+    kernel = singleton_copy_consumer_kernel(128, write_back=False, read_scalar=True)
+    source = _production_copy_artifact(kernel).kernel_source
+    assert "!suvm.tile_view<512x32x3xbf16>" in source
+    assert "suvm.tile.pick" in source
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
+def test_compact_scalar_read_leaves_shared_dram_descriptor_alone(monkeypatch):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", False)
+    kernel = singleton_copy_consumer_kernel(5, write_back=False, read_scalar=True, shared_source=True)
+    with pytest.raises(tvm.error.InternalError, match="cannot infer a legal tile.pick view.*buffer=weights"):
+        _production_copy_artifact(kernel)
+
+
 @target("Sunmmio")
 def aligned_singleton_copy_control(direction, row_offset):
     dram_shape = (1, 2 + row_offset, 500)
