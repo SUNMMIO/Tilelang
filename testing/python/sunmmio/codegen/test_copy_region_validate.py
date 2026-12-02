@@ -676,7 +676,7 @@ def test_whole_singleton_dma_supports_late_sunmmio_target(monkeypatch, tmp_path,
 
 
 @target("Sunmmio")
-def singleton_copy_consumer_kernel(cin, *, write_back, read_scalar, shared_source=False):
+def singleton_copy_consumer_kernel(cin, *, write_back, read_scalar, shared_source=False, conditional=None):
     input_shape = (512, cin, 3, 1, 1)
     output_shape = (512, cin, 3)
     value_shape = (512, 4)
@@ -700,7 +700,17 @@ def singleton_copy_consumer_kernel(cin, *, write_back, read_scalar, shared_sourc
             if read_scalar:
                 selected = T.alloc_shared((512,), T.bfloat16, scope="shared.rsram")
                 for row in T.serial(512):
-                    selected[row] = weights[row, channel, 2]
+                    if conditional == "statement":
+                        if row < 511:
+                            selected[row] = weights[row + 1, channel, 2]
+                        else:
+                            selected[row] = T.bfloat16(0)
+                    elif conditional == "unsafe_expression":
+                        selected[row] = T.if_then_else(row < 511, weights[row + 1, channel, 2], T.bfloat16(0))
+                    elif conditional == "safe_expression":
+                        selected[row] = T.if_then_else(row < 511, weights[row, channel, 2], T.bfloat16(0))
+                    else:
+                        selected[row] = weights[row, channel, 2]
                 T.copy(selected, values)
             if write_back:
                 T.copy(weights, destination)
@@ -754,6 +764,32 @@ def test_compact_scalar_read_leaves_shared_dram_descriptor_alone(monkeypatch):
     kernel = singleton_copy_consumer_kernel(5, write_back=False, read_scalar=True, shared_source=True)
     with pytest.raises(tvm.error.InternalError, match="cannot infer a legal tile.pick view.*buffer=weights"):
         _production_copy_artifact(kernel)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_compact_scalar_read_rejects_expression_only_bounds(monkeypatch, strict):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    kernel = singleton_copy_consumer_kernel(8, write_back=False, read_scalar=True, conditional="unsafe_expression")
+    with pytest.raises(tvm.error.InternalError, match="cannot infer a legal tile.pick view.*buffer=weights"):
+        _production_copy_artifact(kernel)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("conditional", ["statement", "safe_expression"])
+def test_compact_scalar_read_accepts_valid_conditional_access(monkeypatch, tmp_path, strict, conditional):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    kernel = singleton_copy_consumer_kernel(8, write_back=False, read_scalar=True, conditional=conditional)
+    source = _production_copy_artifact(kernel).kernel_source
+    pick = next(line for line in source.splitlines() if "suvm.tile.pick" in line)
+    assert "!suvm.tile<32xbf16>" in pick
+    if conditional == "statement":
+        true_branch = source.split("scf.if", 1)[1].split("} else {", 1)[0]
+        loaded_tile = pick.split("suvm.tile.pick ", 1)[1].split("[", 1)[0]
+        assert f"{loaded_tile} = suvm.tile.load" in true_branch
+        assert pick in true_branch
+    else:
+        assert "arith.select" in source
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
 
 
 @target("Sunmmio")

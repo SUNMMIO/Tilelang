@@ -860,7 +860,9 @@ private:
     }
     const bool was_disabled = scalar_disabled_;
     scalar_disabled_ |= op->dtype.is_handle();
-    Visitor::VisitExpr_(op);
+    // SUVM evaluates both operands of tir.if_then_else before selecting.
+    // Prove each read using facts that already hold on entry to the call.
+    StmtExprVisitor::VisitExpr_(op);
     scalar_disabled_ = was_disabled;
   }
 
