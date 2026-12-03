@@ -4283,6 +4283,28 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     }
     if (const auto *call = expr.as<CallNode>()) {
       const auto *op_node = call->op.as<OpNode>();
+      if (op_node && op_node->name == "tl.sunmmio_slide_block") {
+        int64_t lanes = Downcast<IntImm>(call->args.back())->value;
+        auto complete_row = [&](SunMMIOValue value) {
+          // Full-row forwarding can bind a constant/scalar producer, including
+          // one folded to a scalar after fusion. Materialize its lane values;
+          // do not treat a partial vector as a scalar broadcast.
+          if (value.type.kind == SunMMIOType::Kind::kScalar) {
+            return builder_->TileFill(NewValueName(), value,
+                                      MakeTileType(value.dtype, {lanes}),
+                                      value.dtype);
+          }
+          ICHECK(ExtractStaticShape(value.type) == std::vector<int64_t>{lanes})
+              << "slide block must lower to its complete column interval";
+          return value;
+        };
+        auto current =
+            complete_row(lower_expr(call->args[0], state, std::nullopt));
+        std::optional<SunMMIOValue> next;
+        if (call->args.size() == 3)
+          next = complete_row(lower_expr(call->args[1], state, std::nullopt));
+        return EmitSlideBlock(current, next, lanes);
+      }
       if (op_node && op_node->name == "tl.infinity") {
         ICHECK_EQ(call->args.size(), 1U)
             << "tl.infinity expects one dtype argument";
