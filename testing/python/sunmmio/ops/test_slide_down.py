@@ -12,6 +12,7 @@ from tvm.ir import Op
 from testing.python.sunmmio.common.codegen_validation import (
     codegen_sunmmio_suvm_mlir,
     lower_sunmmio_kernel_to_device_tir,
+    validate_suvm_mlir_with_npuir_opt,
 )
 
 
@@ -123,8 +124,7 @@ def test_slide_direction():
         T.slide_down(None, None, axis=0)
 
 
-@pytest.mark.parametrize("observe_shift", [False, True])
-def test_full_row_forwarding_and_wait(observe_shift):
+def make_forwarding(observe_shift, producer):
     shape = (16, 256)
     src = (32, 256)
     placement = T.placement.replicated()
@@ -143,21 +143,36 @@ def test_full_row_forwarding_and_wait(observe_shift):
             T.annotate_layout({a: make_row_major(src), d: make_row_major(shape)})
             T.copy(A, a)
             for r, j in T.Tiles(shape, parallel=True, unroll=2):
-                v[r, j] = T.max(a[2 * r, j], a[2 * r + 1, j])
+                if producer == "constant":
+                    v[r, j] = T.bfloat16(2)
+                elif producer == "folded":
+                    v[r, j] = T.bfloat16(4) - T.bfloat16(2)
+                else:
+                    v[r, j] = T.max(a[2 * r, j], a[2 * r + 1, j])
             T.slide_down(v, right, 1)
             for r, j in T.Tiles(shape, parallel=True, unroll=2):
-                d[r, j] = T.max(v[r, j], right[r, j])
+                if producer == "vector":
+                    d[r, j] = T.max(v[r, j], right[r, j])
+                else:
+                    d[r, j] = v[r, j] + right[r, j]
             if observe_shift:
                 T.copy(right, E)
             T.copy(d, D)
 
-    module = lower_sunmmio_kernel_to_device_tir(main)
+    return main
+
+
+@pytest.mark.parametrize("observe_shift", [False, True])
+@pytest.mark.parametrize("producer", ["vector", "constant", "folded"])
+def test_full_row_forwarding_and_wait(observe_shift, producer, tmp_path):
+    module = lower_sunmmio_kernel_to_device_tir(make_forwarding(observe_shift, producer))
     ir = codegen_sunmmio_suvm_mlir(module)
+    validate_suvm_mlir_with_npuir_opt(ir, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
     if observe_shift:
         assert ir.count("suvm.tile.store") >= 3
     else:
         assert ir.count("suvm.tile.store") == 1
-        assert ir.count("suvm.tile.load") == 2
+        assert ir.count("suvm.tile.load") == (2 if producer == "vector" else 0)
         wait = ir.index("suvm.sync vector,rsram")
         # Current InjectSunmmioSync may retain a backedge wait on annotated
         # loops. Forwarding must still eliminate scratch stores and complete
@@ -245,3 +260,58 @@ def test_compact_even_bf16_bits(tmp_path):
     assert result.exit_code == 0
     for core in range(16):
         assert (tmp_path / "outputs" / "arg1" / f"core{core}.dat").read_bytes() == bits[:, ::2].tobytes()
+
+
+@pytest.mark.parametrize("observe_shift", [False, True])
+@pytest.mark.parametrize("producer", ["constant", "folded"])
+@pytest.mark.sunmmio_closed_runtime
+def test_scalar_producer_slide_device(observe_shift, producer, tmp_path):
+    sunsim = pytest.importorskip("sunsim")
+    shape = (16, 256)
+    values = np.full((16, 1), 2, dtype=np.float32)
+    expected = np.broadcast_to(values * 2, shape).astype(ml_dtypes.bfloat16).copy()
+    expected[:, -1] = values[:, 0]
+    shifted = np.broadcast_to(values, shape).astype(ml_dtypes.bfloat16).copy()
+    shifted[:, -1] = 0
+    placement = T.placement.replicated()
+    layout = make_row_major(shape)
+
+    @T.prim_func
+    def main(
+        D: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        E: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+    ):
+        with T.Kernel():
+            v = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+            right = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+            d = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+            T.annotate_layout({d: make_row_major(shape)})
+            for r, j in T.Tiles(shape, parallel=True, unroll=2):
+                if producer == "constant":
+                    v[r, j] = T.bfloat16(2)
+                else:
+                    v[r, j] = T.bfloat16(4) - T.bfloat16(2)
+            T.slide_down(v, right, 1)
+            for r, j in T.Tiles(shape, parallel=True, unroll=2):
+                d[r, j] = v[r, j] + right[r, j]
+            if observe_shift:
+                T.copy(right, E)
+            else:
+                T.copy(d, E)
+            T.copy(d, D)
+
+    # Keep both output arguments live in both variants. An unused input/output
+    # would exercise argument pruning instead of the scalar-slide regression.
+    kernel = tilelang.compile(main, target="sunmmio", execution_backend="sunmmio_sunsim")
+    args = dict(placement=[sunsim.R(), sunsim.R()], layout=sunsim.layout.row_major())
+    result = kernel(
+        sunsim.Output(shape, ml_dtypes.bfloat16, **args),
+        sunsim.Output(shape, ml_dtypes.bfloat16, **args),
+        working_dir=tmp_path,
+        timeout=240,
+    )
+    assert result.exit_code == 0
+    for core in range(16):
+        assert (tmp_path / "outputs" / "arg0" / f"core{core}.dat").read_bytes() == expected.tobytes()
+        expected_e = shifted if observe_shift else expected
+        assert (tmp_path / "outputs" / "arg1" / f"core{core}.dat").read_bytes() == expected_e.tobytes()
