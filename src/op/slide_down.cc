@@ -108,6 +108,10 @@ Stmt SlideDownNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   int lanes = std::min<int64_t>(full, width->value);
   while (lanes >= granule &&
          (width->value % lanes || lanes % granule ||
+          // Partitioned tile views must divide both backing rows, not only
+          // the requested logical region (e.g. 192 BF16 lanes in a 512 row).
+          !analyzer->CanProveEqual(floormod(a->shape.back(), lanes), 0) ||
+          !analyzer->CanProveEqual(floormod(b->shape.back(), lanes), 0) ||
           !analyzer->CanProveEqual(floormod(from[last], lanes), 0) ||
           !analyzer->CanProveEqual(floormod(to[last], lanes), 0))) {
     --lanes;

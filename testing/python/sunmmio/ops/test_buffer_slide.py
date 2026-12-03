@@ -46,14 +46,14 @@ def check_device(program, bits, expected, tmp_path, dtype):
     args = dict(placement=[sunsim.R(), sunsim.R()], layout=sunsim.layout.row_major())
     result = kernel(
         sunsim.Input(x, **args),
-        sunsim.Output(x.shape, x.dtype, **args),
+        sunsim.Output(expected.shape, x.dtype, **args),
         working_dir=tmp_path,
         timeout=240,
     )
     assert result.exit_code == 0
     for core in range(16):
         raw = (tmp_path / "outputs" / "arg1" / f"core{core}.dat").read_bytes()
-        np.testing.assert_array_equal(np.frombuffer(raw, bits.dtype).reshape(bits.shape), expected, err_msg=f"core {core}")
+        np.testing.assert_array_equal(np.frombuffer(raw, bits.dtype).reshape(expected.shape), expected, err_msg=f"core {core}")
 
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
@@ -172,3 +172,67 @@ def test_aligned_subregister_blocks(dtype, direction, tmp_path):
     ir = codegen_sunmmio_suvm_mlir(lower_sunmmio_kernel_to_device_tir(program))
     assert "suvm.tile.pick" not in ir and "suvm.tile.set" not in ir
     check_device(program, bits, expected, tmp_path, dtype)
+
+
+def make_backing_subregion_slide(dtype, direction, distance, pitches):
+    # Logical widths deliberately divide neither backing row in the original
+    # failing case. Mixed pitches ensure both source and destination constrain
+    # the vector block choice, independently of the region width.
+    scale = 2 if dtype == "bfloat16" else 1
+    width = 96 * scale
+    source_shape = (8, pitches[0] * scale)
+    output_shape = (8, pitches[1] * scale)
+    placement = T.placement.replicated()
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(source_shape, placement, dtype, layout=make_row_major(source_shape)),
+        B: T.MeshTensor(output_shape, placement, dtype, layout=make_row_major(output_shape)),
+    ):
+        with T.Kernel():
+            a = T.alloc_shared(source_shape, dtype, scope="shared.rsram")
+            b = T.alloc_shared(output_shape, dtype, scope="shared.rsram")
+            T.copy(A, a)
+            T.fill(b, 2)
+            if direction == "up":
+                T.slide_up(a[:, :width], b[:, :width], distance)
+            else:
+                T.slide_down(a[:, :width], b[:, :width], distance)
+            T.copy(b, B)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+@pytest.mark.parametrize("direction", ["up", "down"])
+@pytest.mark.parametrize("distance", [1, 3])
+@pytest.mark.parametrize("pitches", [(256, 256), (256, 384), (384, 256)])
+def test_slide_backing_extent_lowering(dtype, direction, distance, pitches, tmp_path):
+    program = make_backing_subregion_slide(dtype, direction, distance, pitches)
+    ir = codegen_sunmmio_suvm_mlir(lower_sunmmio_kernel_to_device_tir(program))
+    assert "suvm.tile.pick" not in ir and "suvm.tile.set" not in ir
+    # A common block still exists: retain vector lowering rather than making
+    # an unnecessarily scalar fallback merely to silence the verifier.
+    lanes = 64 if dtype == "bfloat16" else 32
+    element = "bf16" if dtype == "bfloat16" else "f32"
+    assert f"!suvm.tile<{lanes}x{element}>" in ir
+    validate_suvm_mlir_with_npuir_opt(ir, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+@pytest.mark.parametrize("direction", ["up", "down"])
+@pytest.mark.parametrize("pitches", [(256, 256), (256, 384), (384, 256)])
+@pytest.mark.sunmmio_closed_runtime
+def test_slide_backing_extent_device(dtype, direction, pitches, tmp_path):
+    scale = 2 if dtype == "bfloat16" else 1
+    width, distance = 96 * scale, 3
+    bit_type = np.uint16 if dtype == "bfloat16" else np.uint32
+    element_type = ml_dtypes.bfloat16 if dtype == "bfloat16" else np.float32
+    bits = np.random.default_rng(480).integers(0, np.iinfo(bit_type).max, (8, pitches[0] * scale), dtype=bit_type)
+    expected = np.full((8, pitches[1] * scale), 2, dtype=element_type).view(bit_type)
+    expected[:, :width] = 0
+    if direction == "up":
+        expected[:, distance:width] = bits[:, : width - distance]
+    else:
+        expected[:, : width - distance] = bits[:, distance:width]
+    check_device(make_backing_subregion_slide(dtype, direction, distance, pitches), bits, expected, tmp_path, dtype)
