@@ -2,6 +2,7 @@ import json
 import os
 from contextlib import contextmanager
 
+import pytest
 import tilelang as tl
 from tilelang import tvm
 from tilelang.utils.target import SUNMMIO_TARGET_DESC
@@ -78,7 +79,8 @@ def _scoped_env(updates):
                 os.environ[key] = value
 
 
-def test_ilp_models_layout_transform_destination_as_write(tmp_path):
+@pytest.mark.parametrize("profile", ["heuristic", "gem5_a4e_2026"])
+def test_ilp_models_layout_transform_destination_as_write(tmp_path, profile):
     problem_path = tmp_path / "layout_transform_ilp_problem.json"
     target = tvm.target.Target(SUNMMIO_TARGET_DESC)
     mod = tvm.IRModule.from_expr(_make_layout_transform_pipeline().with_attr("global_symbol", "main"))
@@ -87,6 +89,7 @@ def test_ilp_models_layout_transform_destination_as_write(tmp_path):
 
     with (
         tvm.target.Target(target),
+        tl.transform.PassContext(config={tl.PassConfigKey.TL_SUNMMIO_COST_MODEL: profile}),
         _scoped_env(
             {
                 "TL_SUNMMIO_FASTER": "20",
@@ -102,3 +105,8 @@ def test_ilp_models_layout_transform_destination_as_write(tmp_path):
     assert problem["N"] == 3
     assert [1, 2] in problem["dep_edges"]
     assert problem["delta"]["1,2"] == 0
+    if profile == "gem5_a4e_2026":
+        estimate = problem["commands"]["1"]["cost_estimate"]
+        assert estimate["status"] == "fallback"
+        assert estimate["fallback_reason"] == "missing_layout_context"
+        assert estimate["latency_cycles"] > 0

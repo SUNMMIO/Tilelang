@@ -8,10 +8,22 @@ constants were derived from a small set of isolated traces and were not broad
 enough to represent different shapes, data types, memory paths, simulator
 configurations, or future hardware revisions.
 
-The production planner therefore uses the general heuristic cost model. The
-calibration below is retained as reference data for a future target-specific,
-configurable cost-model profile. It must not be treated as a universal hardware
-contract.
+The default remains `heuristic`. To try the Gem5 command-latency profile in
+Greedy or ILP, pass `{"tl.sunmmio_cost_model": "gem5_a4e_2026"}` in the kernel's
+`pass_configs`. The profile is calibrated against Gem5 `a7ecd393` and provides
+static TensorCore and ODMA estimates and approximate VectorCore estimates. ILP
+also reserves HLink and VLink resources for broadcasts and automatically scales
+its search while retaining the raw cycle estimates in diagnostics. Set
+`tl.sunmmio_faster=1` and `TL_SUNMMIO_DISABLE_GCD_SCALING=1` to compare unscaled
+solver durations.
+
+The profile uses the heuristic for unsupported estimates by default. Set
+`tl.sunmmio_cost_model_fallback` to `False` to reject them, or set
+`tl.sunmmio_cost_model_strict` to `True` to require exact static estimates and
+unscaled ILP cycles. The profile reports raw cycles and fallback reasons in
+`TL_SUNMMIO_PIPELINE_GRAPH_JSON` (Greedy) and `TL_SUNMMIO_ILP_PROBLEM_JSON` (ILP).
+
+The earlier experiment below records historical timing observations.
 
 ## Experimental Model
 
