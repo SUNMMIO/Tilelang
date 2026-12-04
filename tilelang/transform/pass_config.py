@@ -154,6 +154,19 @@ class PassConfigKey(str, Enum):
     the positive value to scale command-latency estimates. A non-positive or
     unset ILP value selects the scaling factor automatically. Default: -1."""
 
+    TL_SUNMMIO_COST_MODEL = "tl.sunmmio_cost_model"
+    """Select the Sunmmio pipeline cost model. Default: "heuristic".
+
+    "gem5_a4e_2026" opts into Gem5-calibrated estimates and ILP link resources.
+    ILP automatically scales the search unless a factor is configured explicitly.
+    """
+
+    TL_SUNMMIO_COST_MODEL_FALLBACK = "tl.sunmmio_cost_model_fallback"
+    """Use heuristic weights for unsupported Gem5 estimates. Default: True."""
+
+    TL_SUNMMIO_COST_MODEL_STRICT = "tl.sunmmio_cost_model_strict"
+    """Require exact static Gem5 estimates and unscaled ILP cycles. Default: False."""
+
     TL_SUNMMIO_ILP_STAGE_SHRINK = "tl.sunmmio_ilp_stage_shrink"
     """Enable Sunmmio ILP stage shrink: solve at original num_stages, then try smaller stages at fixed II and reoptimize on the minimum feasible stage. Default: False."""
 

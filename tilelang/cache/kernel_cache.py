@@ -162,6 +162,12 @@ class KernelCache:
             "compile_flags": compile_flags,
             **self._get_base_key(),
         }
+        if (execution_backend in {"sunmmio", "sunmmio_sunsim"} or "sunmmio" in str(target)) and "tl.sunmmio_cost_model" not in (
+            pass_configs or {}
+        ):
+            profile = os.getenv("TL_SUNMMIO_COST_MODEL")
+            if profile is not None:
+                key_data["sunmmio_cost_model"] = profile
         # Sort keys to ensure consistency
         key_string = json.dumps(key_data, sort_keys=True)
         # Use SHA256 to generate hash key

@@ -286,6 +286,42 @@ def test_dynamic_extent_planner_and_injector_select_remainder_schedule():
     assert injected.script().count("dynamic_extent % 2") == 2
 
 
+@pytest.mark.parametrize("planner", ["greedy", "ilp"])
+@pytest.mark.parametrize("use_gem5", [False, True], ids=["default", "gem5"])
+def test_ffn_cost_model_profile(monkeypatch, tmp_path, planner, use_gem5):
+    graph_path = tmp_path / "cost_model.json"
+    monkeypatch.delenv("TL_SUNMMIO_COST_MODEL", raising=False)
+    monkeypatch.delenv("TL_SUNMMIO_FASTER", raising=False)
+    config = {}
+    if use_gem5:
+        config[tl.PassConfigKey.TL_SUNMMIO_COST_MODEL] = "gem5_a4e_2026"
+
+    if planner == "ilp":
+        monkeypatch.setenv("TL_SUNMMIO_ILP_PROBLEM_JSON", str(graph_path))
+        monkeypatch.setenv("TL_SUNMMIO_ILP_EXPORT_ONLY", "1")
+        plan = tl.transform.SunmmioPipelinePlanningILP(debug=False)
+    else:
+        monkeypatch.setenv("TL_SUNMMIO_PIPELINE_GRAPH_JSON", str(graph_path))
+        plan = tl.transform.SunmmioPipelinePlanning(debug=False)
+
+    mod = _lower_ffn()
+    with tl.transform.PassContext(config=config):
+        plan(mod)
+
+    graph = json.loads(graph_path.read_text())
+    assert graph["cost_model"]["profile"] == ("gem5_a4e_2026" if use_gem5 else "heuristic")
+    commands = graph["commands"]
+    if planner == "ilp":
+        assert bool({4, 5}.intersection(graph["R"])) == use_gem5
+        assert graph["cost_model"]["auto_faster_selected"]
+        commands = commands.values()
+    if use_gem5:
+        broadcasts = [cmd["cost_estimate"] for cmd in commands if cmd["cost_estimate"]["op_kind"] == "broadcast"]
+        assert broadcasts
+        assert all(cost["status"] == "approximate" and cost["packet_count"] > 0 for cost in broadcasts)
+        assert any(cmd["cost_estimate"]["op_kind"] == "tensor_mma" for cmd in commands)
+
+
 def test_greedy_ffn_models_collective_order_and_relative_bank_precolors(monkeypatch, tmp_path):
     graph_path = tmp_path / "greedy_ffn_graph.json"
     monkeypatch.setenv("TL_SUNMMIO_PIPELINE_GRAPH_JSON", str(graph_path))
