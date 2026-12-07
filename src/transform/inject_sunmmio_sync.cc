@@ -661,10 +661,10 @@ private:
       kSunmmioSyncVector | kSunmmioSyncRsram;
   static constexpr SunmmioSyncUnits kLinkUnits =
       kSunmmioSyncHlink | kSunmmioSyncVlink;
+  static constexpr SunmmioSyncUnits kOdmaUnits =
+      kSunmmioSyncOdma0 | kSunmmioSyncOdma1;
   static constexpr SunmmioSyncUnits kAllUnits =
-      kSunmmioSyncOdma0 | kSunmmioSyncOdma1 | kSunmmioSyncTc |
-      kSunmmioSyncHlink | kSunmmioSyncVlink | kSunmmioSyncVector |
-      kSunmmioSyncRsram;
+      kOdmaUnits | kSunmmioSyncTc | kLinkUnits | kTileMemoryUnits;
 
   struct LoopOperation {
     Stmt stmt;
@@ -725,8 +725,15 @@ private:
     SunmmioSyncUnits required = kSunmmioSyncNone;
     for (const UnitAccess &consumer : consumers) {
       for (const UnitAccess &producer : producers) {
-        if (AccessRegionsMayOverlap(producer, consumer, views_, analyzer_) &&
-            NeedsUnitSync(producer, consumer)) {
+        // A broadcast keeps the sending ODMA's configuration live until its
+        // link completes. Another transfer on that ODMA can overwrite it even
+        // when the buffer regions are disjoint.
+        bool reuses_mcast_odma = (producer.units & kLinkUnits) != 0 &&
+                                 (producer.resource_units &
+                                  consumer.resource_units & kOdmaUnits) != 0;
+        if (reuses_mcast_odma ||
+            (AccessRegionsMayOverlap(producer, consumer, views_, analyzer_) &&
+             NeedsUnitSync(producer, consumer))) {
           required |= producer.units;
         }
       }
@@ -900,7 +907,7 @@ private:
     if (!unit) {
       // ResolveSunmmioUnit runs before this pass in the production pipeline.
       // Standalone pass use remains conservative when the marker is absent.
-      return kSunmmioSyncOdma0 | kSunmmioSyncOdma1;
+      return kOdmaUnits;
     }
     return *unit == SunmmioOdmaUnit::kOdma0 ? kSunmmioSyncOdma0
                                             : kSunmmioSyncOdma1;
@@ -1044,20 +1051,6 @@ private:
     }
   }
 
-  SunmmioSyncUnits RequiredSync(const std::vector<UnitAccess> &accesses) const {
-    SunmmioSyncUnits required = kSunmmioSyncNone;
-    for (const UnitAccess &consumer : accesses) {
-      for (const UnitAccess &producer : pending_) {
-        if (!AccessRegionsMayOverlap(producer, consumer, views_, analyzer_) ||
-            !NeedsUnitSync(producer, consumer)) {
-          continue;
-        }
-        required |= producer.units;
-      }
-    }
-    return required;
-  }
-
   void CompleteUnits(SunmmioSyncUnits completed) {
     pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
                                   [&](const UnitAccess &access) {
@@ -1074,7 +1067,7 @@ private:
   SunmmioSyncUnits ProcessAccesses(const std::vector<UnitAccess> &accesses,
                                    bool completed_inline = false) {
     ObserveAccesses(accesses);
-    SunmmioSyncUnits required = RequiredSync(accesses);
+    SunmmioSyncUnits required = RequiredSyncAgainst(pending_, accesses);
     CompleteUnits(required);
     if (!completed_inline) {
       RecordAccesses(accesses);
@@ -1085,7 +1078,7 @@ private:
   SunmmioSyncUnits
   SynchronizeBeforeLoads(const std::vector<UnitAccess> &accesses) {
     ObserveAccesses(accesses);
-    SunmmioSyncUnits required = RequiredSync(accesses);
+    SunmmioSyncUnits required = RequiredSyncAgainst(pending_, accesses);
     CompleteUnits(required);
     return required;
   }
@@ -1298,9 +1291,7 @@ private:
       SunmmioSyncUnits required = kSunmmioSyncNone;
       for (const LoopOperation &older : pending) {
         required |= RequiredSyncAgainst(older.accesses, operation.accesses);
-        if ((older.units & operation.units & carry) != 0 ||
-            (older.participants.defined() &&
-             (older.resources & operation.resources) != 0)) {
+        if ((older.units & operation.units & carry) != 0) {
           required |= older.units;
         }
         // Adjacent, independent HLink/VLink configs are prepared before either
@@ -1500,11 +1491,9 @@ private:
         ICHECK(direction);
         SunmmioSyncUnits link =
             direction->value == 0 ? kSunmmioSyncHlink : kSunmmioSyncVlink;
-        SunmmioSyncUnits sending_odma = OdmaUnits(call);
         for (const UnitAccess &pending : pending_) {
           bool pending_link = (pending.units & kLinkUnits) != 0;
-          if (!pending_link || (pending.units & link) != 0 ||
-              (pending.resource_units & sending_odma) != 0) {
+          if (!pending_link || (pending.units & link) != 0) {
             required |= pending.units;
           }
         }

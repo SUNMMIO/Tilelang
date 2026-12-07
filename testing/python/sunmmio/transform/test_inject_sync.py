@@ -1009,6 +1009,53 @@ def test_multicast_pre_barrier_completes_unrelated_odma():
     assert dma_index < odma_sync < broadcast_index
 
 
+@pytest.mark.parametrize("direction, link_mask", [(0, 8), (1, 16)])
+def test_broadcast_waits_at_reuse_of_sending_odma(direction, link_mask):
+    def body(src, dst):
+        return [
+            _broadcast_regions(_region_slice(src, 1, 0, 8), _region_slice(dst, 2, 0, 8), direction=direction),
+            _dma_regions(_region_slice(src, 1, 8, 8), _region_slice(dst, 2, 8, 8), unit="odma1"),
+            _broadcast_regions(_region_slice(src, 1, 0, 8), _region_slice(dst, 2, 16, 8), direction=direction),
+        ]
+
+    result = _apply(tilelang.transform.ResolveSunmmioUnit()(_make_module(body)))
+    lines = result.script().splitlines()
+    first, second = [i for i, line in enumerate(lines) if "T.broadcast_" in line]
+    copy = next(i for i, line in enumerate(lines) if "T.dma_copy" in line)
+    waits = [i for i, line in enumerate(lines) if "T.sunmmio_sync" in line]
+    link_wait = f"T.sunmmio_sync({link_mask})"
+    if direction == 0:  # HLink uses ODMA1, while VLink uses ODMA0.
+        assert _call_lines(result, "T.sunmmio_sync") == [link_wait, "T.sunmmio_sync(2)", link_wait]
+        assert first < waits[0] < copy < waits[1] < second < waits[2]
+    else:
+        assert _call_lines(result, "T.sunmmio_sync") == [f"T.sunmmio_sync({link_mask | 2})", link_wait]
+        assert first < copy < waits[0] < second < waits[1]
+
+
+@pytest.mark.parametrize("broadcast_in_branch", [False, True])
+def test_sending_odma_reuse_waits_on_path_with_broadcast(broadcast_in_branch):
+    def body(src, dst):
+        broadcast = _broadcast_regions(_region_slice(src, 1, 0, 8), _region_slice(dst, 2, 0, 8), direction=0)
+        copy = _dma_regions(_region_slice(src, 1, 8, 8), _region_slice(dst, 2, 8, 8), unit="odma1")
+        condition = tvm.tir.Var("cond", "bool")
+        if broadcast_in_branch:
+            return [tvm.tir.IfThenElse(condition, broadcast, None), copy]
+        return [broadcast, tvm.tir.IfThenElse(condition, copy, None)]
+
+    result = _apply(tilelang.transform.ResolveSunmmioUnit()(_make_module(body)))
+    lines = result.script().splitlines()
+    assert _call_lines(result, "T.sunmmio_sync") == ["T.sunmmio_sync(8)"]
+    branch = next(i for i, line in enumerate(lines) if line.strip().startswith("if "))
+    broadcast = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
+    sync = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(8)" in line)
+    copy = next(i for i, line in enumerate(lines) if "T.dma_copy" in line)
+    if broadcast_in_branch:
+        assert branch < broadcast < sync < copy
+        assert len(lines[sync]) - len(lines[sync].lstrip()) > len(lines[copy]) - len(lines[copy].lstrip())
+    else:
+        assert broadcast < sync < branch < copy
+
+
 @pytest.mark.parametrize("control_kind", ["if", "for", "while"])
 def test_independent_control_flow_preserves_incoming_link(control_kind):
     def body(src, dst):

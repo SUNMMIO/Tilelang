@@ -779,7 +779,7 @@ def test_same_odma_copy_completes_pending_multicast_epoch(tmp_path):
     )
     lines = src.splitlines()
     submit_index = next(i for i, line in enumerate(lines) if "suvm.mcast.submit" in line)
-    vlink_sync = next(i for i, line in enumerate(lines) if "suvm.sync" in line and "vlink" in line)
+    [vlink_sync] = [i for i, line in enumerate(lines) if "suvm.sync" in line and "vlink" in line]
     post_barrier = next(i for i, line in enumerate(lines) if i > vlink_sync and "suvm.barrier.arrive_and_wait" in line)
     copy_index = next(i for i, line in enumerate(lines) if "suvm.copy_async" in line)
     assert "unit = odma0" in lines[copy_index]
