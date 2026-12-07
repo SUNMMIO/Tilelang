@@ -389,6 +389,19 @@ BarrierMaskInfo BarrierMaskInfoFromArgs(const Array<PrimExpr> &args) {
   return info;
 }
 
+BarrierMaskInfo BarrierMaskInfoFromBroadcast(const CallNode *call) {
+  auto mask = call->annotations.Get(kCommBarrierMaskAttr);
+  ICHECK(mask) << "tl.broadcast_ is missing its planned barrier mask";
+  BarrierMaskInfo info;
+  info.expr = Downcast<PrimExpr>(*mask);
+  if (auto candidates = call->annotations.Get(kCommBarrierCandidateMasksAttr)) {
+    for (const Integer &candidate : Downcast<Array<Integer>>(*candidates)) {
+      AddUniqueInt64(&info.candidates, candidate.IntValue());
+    }
+  }
+  return info;
+}
+
 bool SameBarrierMaskInfo(const BarrierMaskInfo &lhs,
                          const BarrierMaskInfo &rhs) {
   return SamePrimExpr(lhs.expr, rhs.expr) && lhs.candidates == rhs.candidates;
@@ -632,6 +645,27 @@ bool NeedsUnitSync(const UnitAccess &producer, const UnitAccess &consumer) {
   }
   return producer.producer_kind == AccessProducerKind::kTileLoad &&
          consumer.write;
+}
+
+bool IsStaticSerialLoop(const ForNode *loop) {
+  PrimExpr step_expr =
+      loop->step.value_or(make_const(loop->loop_var.dtype(), 1));
+  const auto *step = step_expr.as<IntImmNode>();
+  return loop->kind == ForKind::kSerial && !loop->thread_binding.defined() &&
+         loop->annotations.empty() && loop->min.as<IntImmNode>() &&
+         loop->extent.as<IntImmNode>() && step && step->value > 0;
+}
+
+bool IsUniformScope(const Stmt &stmt) {
+  const auto *loop = stmt.as<ForNode>();
+  const auto *block = stmt.as<BlockRealizeNode>();
+  const auto *alloc = stmt.as<AllocateNode>();
+  const auto *realize = stmt.as<BufferRealizeNode>();
+  return !stmt.as<IfThenElseNode>() && !stmt.as<WhileNode>() &&
+         !stmt.as<AssertStmtNode>() && (!loop || IsStaticSerialLoop(loop)) &&
+         (!block || is_one(block->predicate)) &&
+         (!alloc || is_one(alloc->condition)) &&
+         (!realize || is_one(realize->condition));
 }
 
 class InjectUnitSyncRewriter : public StmtMutator {
@@ -1118,27 +1152,9 @@ private:
         pending_.end());
   }
 
-  static bool IsStaticSerialLoop(const ForNode *loop) {
-    PrimExpr step_expr =
-        loop->step.value_or(make_const(loop->loop_var.dtype(), 1));
-    const auto *step = step_expr.as<IntImmNode>();
-    return loop->kind == ForKind::kSerial && !loop->thread_binding.defined() &&
-           loop->annotations.empty() && loop->min.as<IntImmNode>() &&
-           loop->extent.as<IntImmNode>() && step && step->value > 0;
-  }
-
   Stmt VisitStmt(const Stmt &stmt) final {
-    const auto *loop = stmt.as<ForNode>();
-    const auto *block = stmt.as<BlockRealizeNode>();
-    const auto *alloc = stmt.as<AllocateNode>();
-    const auto *realize = stmt.as<BufferRealizeNode>();
-    bool uniform = uniform_loop_scope_ && !stmt.as<IfThenElseNode>() &&
-                   !stmt.as<WhileNode>() && !stmt.as<AssertStmtNode>() &&
-                   (!loop || IsStaticSerialLoop(loop)) &&
-                   (!block || is_one(block->predicate)) &&
-                   (!alloc || is_one(alloc->condition)) &&
-                   (!realize || is_one(realize->condition));
-    bool saved = std::exchange(uniform_loop_scope_, uniform);
+    bool saved = std::exchange(uniform_loop_scope_,
+                               uniform_loop_scope_ && IsUniformScope(stmt));
     Stmt result = StmtMutator::VisitStmt(stmt);
     uniform_loop_scope_ = saved;
     return result;
@@ -1769,12 +1785,35 @@ private:
   std::vector<UnitAccess> pending_;
 };
 
-class MarkMulticastBatchesRewriter : public StmtMutator {
+class PlanMulticastBarriersRewriter : public StmtMutator {
+public:
+  PlanMulticastBarriersRewriter(const Stmt &before_sync,
+                                arith::Analyzer *analyzer)
+      : analyzer_(analyzer) {
+    PostOrderVisit(before_sync, [&](const ObjectRef &node) {
+      const auto *call = node.as<CallNode>();
+      if (call && call->op.same_as(sunmmio_sync())) {
+        explicit_syncs_.insert(ffi::GetRef<Call>(call));
+      }
+    });
+  }
+
 private:
-  static bool IsBroadcast(const Stmt &stmt) {
+  static const CallNode *GetCall(const Stmt &stmt) {
     const auto *evaluate = stmt.as<EvaluateNode>();
-    const auto *call = evaluate ? evaluate->value.as<CallNode>() : nullptr;
-    return call && call->op.same_as(broadcast_());
+    return evaluate ? evaluate->value.as<CallNode>() : nullptr;
+  }
+
+  static const CallNode *GetBroadcast(const Stmt &stmt) {
+    const auto *call = GetCall(stmt);
+    return call && call->op.same_as(broadcast_()) ? call : nullptr;
+  }
+
+  static SunmmioSyncUnits Link(const CallNode *broadcast) {
+    const auto *direction =
+        broadcast->args[kBroadcastArgDirection].as<IntImmNode>();
+    ICHECK(direction && (direction->value == 0 || direction->value == 1));
+    return direction->value == 0 ? kSunmmioSyncHlink : kSunmmioSyncVlink;
   }
 
   static Stmt SetBatchEnd(const Stmt &stmt, bool is_end) {
@@ -1784,6 +1823,7 @@ private:
     auto *node = call.CopyOnWrite();
     if (is_end) {
       node->annotations.Set(kCommMcastBatchEndAttr, Integer(1));
+      node->annotations.erase(kCommSharedMcastBarrierAttr);
     } else {
       node->annotations.erase(kCommMcastBatchEndAttr);
     }
@@ -1792,7 +1832,121 @@ private:
 
   Stmt VisitStmt_(const EvaluateNode *op) final {
     Stmt stmt = StmtMutator::VisitStmt_(op);
-    return IsBroadcast(stmt) ? SetBatchEnd(stmt, true) : stmt;
+    return GetBroadcast(stmt) ? SetBatchEnd(stmt, true) : stmt;
+  }
+
+  Stmt VisitStmt(const Stmt &stmt) final {
+    bool saved =
+        std::exchange(uniform_scope_, uniform_scope_ && IsUniformScope(stmt));
+    Stmt rewritten = StmtMutator::VisitStmt(stmt);
+    uniform_scope_ = saved;
+    return rewritten;
+  }
+
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key != tir::attr::thread_extent ||
+        Downcast<IterVar>(op->node)->thread_tag != "blockIdx.x") {
+      return StmtMutator::VisitStmt_(op);
+    }
+    Var old_core_id = std::exchange(core_id_, Downcast<IterVar>(op->node)->var);
+    const auto *extent = op->value.as<IntImmNode>();
+    int old_core_count = std::exchange(
+        core_count_, extent && extent->value > 0 && extent->value <= 64
+                         ? static_cast<int>(extent->value)
+                         : 0);
+    Stmt rewritten = StmtMutator::VisitStmt_(op);
+    core_id_ = old_core_id;
+    core_count_ = old_core_count;
+    return rewritten;
+  }
+
+  bool HasFixedBarrierGroups(const BarrierMaskInfo &info) const {
+    if (core_count_ == 0) {
+      return false;
+    }
+    if (const auto *mask = info.expr.as<IntImmNode>()) {
+      return mask->value != 0 &&
+             IsMaskWithinMesh(UnsignedMask(mask->value), core_count_);
+    }
+    // Resolve a fixed partition of the active cores, such as one barrier per
+    // physical row. Each core must select the same group as all its peers.
+    uint64_t covered = 0;
+    for (int64_t candidate : info.candidates) {
+      uint64_t mask = UnsignedMask(candidate);
+      if ((covered & mask) != 0 || !IsMaskWithinMesh(mask, core_count_)) {
+        return false;
+      }
+      covered |= mask;
+    }
+    for (int core = 0; core < core_count_; ++core) {
+      Map<Var, PrimExpr> replacement{
+          {core_id_, IntImm(core_id_.dtype(), core)}};
+      std::optional<int64_t> mask =
+          EvalInt64(Substitute(info.expr, replacement), analyzer_);
+      if (!mask || (UnsignedMask(*mask) & (uint64_t{1} << core)) == 0 ||
+          std::find(info.candidates.begin(), info.candidates.end(), *mask) ==
+              info.candidates.end()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void PlanSharedBarrier(Array<Stmt> *sequence, size_t index) const {
+    const auto *next = GetBroadcast((*sequence)[index]);
+    const auto *wait = GetCall((*sequence)[index - 1]);
+    const auto *previous = GetBroadcast((*sequence)[index - 2]);
+    if (!next || !previous || !wait || !wait->op.same_as(sunmmio_sync()) ||
+        wait->annotations.count(kSunmmioCloseMcast) ||
+        explicit_syncs_.count(ffi::GetRef<Call>(wait)) ||
+        next->annotations.count(kSunmmioCloseMcast)) {
+      return;
+    }
+    SunmmioSyncUnits link = Link(next);
+    const auto *wait_mask = wait->args[0].as<IntImmNode>();
+    if (!wait_mask || wait_mask->value != link) {
+      return;
+    }
+
+    // A single broadcast or a batch with one broadcast per link precedes the
+    // wait. The other link has already launched when the matching wait runs.
+    const auto *other =
+        index >= 3 ? GetBroadcast((*sequence)[index - 3]) : nullptr;
+    if (other && index >= 4 && GetBroadcast((*sequence)[index - 4])) {
+      return;
+    }
+    if (other && Link(previous) != link) {
+      std::swap(previous, other);
+    }
+    auto sending_odma = GetSunmmioOdmaUnit(next);
+    if (Link(previous) != link || !sending_odma ||
+        GetSunmmioOdmaUnit(previous) != sending_odma ||
+        !next->args[kBroadcastArgLaneMask].as<IntImmNode>() ||
+        !SamePrimExpr(previous->args[kBroadcastArgLaneMask],
+                      next->args[kBroadcastArgLaneMask])) {
+      return;
+    }
+    BarrierMaskInfo participants = BarrierMaskInfoFromBroadcast(next);
+    if (!SameBarrierMaskInfo(BarrierMaskInfoFromBroadcast(previous),
+                             participants) ||
+        !HasFixedBarrierGroups(participants)) {
+      return;
+    }
+    SunmmioSyncUnits other_link = kSunmmioSyncNone;
+    if (other) {
+      other_link = Link(other);
+      auto other_odma = GetSunmmioOdmaUnit(other);
+      if (other_link == link || !other_odma || other_odma == sending_odma ||
+          !other->args[kBroadcastArgLaneMask].as<IntImmNode>() ||
+          !HasFixedBarrierGroups(BarrierMaskInfoFromBroadcast(other))) {
+        return;
+      }
+    }
+    const auto *evaluate = (*sequence)[index].as<EvaluateNode>();
+    Call call = ffi::GetRef<Call>(next);
+    call.CopyOnWrite()->annotations.Set(kCommSharedMcastBarrierAttr,
+                                        Integer(other_link));
+    sequence->Set(index, Evaluate(call, evaluate->span));
   }
 
   Stmt VisitStmt_(const SeqStmtNode *op) final {
@@ -1808,12 +1962,23 @@ private:
       }
     }
     for (size_t i = 0; i + 1 < sequence.size(); ++i) {
-      if (IsBroadcast(sequence[i]) && IsBroadcast(sequence[i + 1])) {
+      if (GetBroadcast(sequence[i]) && GetBroadcast(sequence[i + 1])) {
         sequence.Set(i, SetBatchEnd(sequence[i], false));
+      }
+    }
+    if (uniform_scope_) {
+      for (size_t i = 2; i < sequence.size(); ++i) {
+        PlanSharedBarrier(&sequence, i);
       }
     }
     return SeqStmt::Flatten(sequence);
   }
+
+  arith::Analyzer *analyzer_;
+  std::unordered_set<Call, ObjectPtrHash, ObjectPtrEqual> explicit_syncs_;
+  bool uniform_scope_{true};
+  Var core_id_;
+  int core_count_{0};
 };
 
 class InjectBroadcastBarriersRewriter : public StmtMutator {
@@ -2177,17 +2342,7 @@ private:
           AddUniqueBarrierMaskInfo(&masks, info);
         }
         if (call->op.same_as(broadcast_())) {
-          auto mask = call->annotations.Get(kCommBarrierMaskAttr);
-          ICHECK(mask) << "tl.broadcast_ is missing its planned barrier mask";
-          BarrierMaskInfo info;
-          info.expr = Downcast<PrimExpr>(mask.value());
-          if (auto candidates =
-                  call->annotations.Get(kCommBarrierCandidateMasksAttr)) {
-            for (const Integer &candidate :
-                 Downcast<Array<Integer>>(candidates.value())) {
-              AddUniqueInt64(&info.candidates, candidate.IntValue());
-            }
-          }
+          BarrierMaskInfo info = BarrierMaskInfoFromBroadcast(call);
           ICHECK(!info.candidates.empty() ||
                  !ExprUsesAnyVar(info.expr, scoped_vars_))
               << "dynamic multicast barrier mask depends on a local "
@@ -2292,10 +2447,10 @@ PrimFunc RewriteSunmmioSync(PrimFunc func, arith::Analyzer *analyzer) {
   Target target = func->GetAttr<Target>(tvm::attr::kTarget).value();
   InjectBroadcastBarriersRewriter inject_barriers(target, analyzer);
   func.CopyOnWrite()->body = inject_barriers(func->body);
+  PlanMulticastBarriersRewriter plan_mcast_barriers(func->body, analyzer);
   InjectUnitSyncRewriter inject_unit_sync(analyzer);
   func.CopyOnWrite()->body = inject_unit_sync(func->body);
-  MarkMulticastBatchesRewriter mark_mcast_batches;
-  func.CopyOnWrite()->body = mark_mcast_batches(func->body);
+  func.CopyOnWrite()->body = plan_mcast_barriers(func->body);
   InitReusableBarriersRewriter init_barriers;
   func.CopyOnWrite()->body = init_barriers(func->body);
   return func;

@@ -491,22 +491,16 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     ctx_.CompletePendingSyncUnits(units_mask);
   };
 
-  auto drain_pending_before_barrier = [&]() {
-    SunmmioMlirContext::SyncUnitMask pending = ctx_.PendingSyncUnits();
-    emit_sync(pending);
-    ctx_.CloseCompletedMcastEpochs(link_units,
-                                   type.MakeDebugLoc("multicast_post_barrier"));
-    ICHECK_EQ(ctx_.PendingSyncUnits(), SunmmioMlirContext::kNoSyncUnits)
-        << "barrier reached with pending asynchronous operations";
-  };
-
-  auto emit_planned_barrier_wait =
-      [&](const std::string &barrier_key,
-          const std::optional<int64_t> &participant_mask,
-          const std::vector<int64_t> &candidates, mlir::Value dynamic_mask) {
-        drain_pending_before_barrier();
-        emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
-                                      dynamic_mask);
+  auto drain_pending_before_barrier =
+      [&](SunmmioMlirContext::SyncUnitMask shared_link =
+              SunmmioMlirContext::kNoSyncUnits) {
+        SunmmioMlirContext::SyncUnitMask pending = ctx_.PendingSyncUnits();
+        emit_sync(pending);
+        ctx_.CloseCompletedMcastEpochs(
+            link_units & ~shared_link,
+            type.MakeDebugLoc("multicast_post_barrier"));
+        ICHECK_EQ(ctx_.PendingSyncUnits(), SunmmioMlirContext::kNoSyncUnits)
+            << "barrier reached with pending asynchronous operations";
       };
 
   auto odma_sync_unit = [&](mlir::suvm::Unit unit) {
@@ -804,9 +798,26 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
       ctx_.CloseCompletedMcastEpochs(
           prepared_links, type.MakeDebugLoc("multicast_post_barrier"));
     }
-    // Preserve the sending ODMA's single config slot, but allow this config to
-    // overlap unrelated work before the pre-barrier drains all pending units.
-    complete_mcast_using_odma(sending_odma);
+    bool uses_hlink = direction == mlir::suvm::McastDirection::row;
+    auto &previous =
+        uses_hlink ? ctx_.pending_hlink_epoch : ctx_.pending_vlink_epoch;
+    const auto &other =
+        uses_hlink ? ctx_.pending_vlink_epoch : ctx_.pending_hlink_epoch;
+    auto planned_other_link =
+        get_int_attr(SunMMIOCallAttrKey::kSharedMcastBarrier);
+    bool share_barrier =
+        planned_other_link && ctx_.prepared_mcast_epochs.empty() && previous &&
+        previous->link_complete && previous->sending_odma == sending_odma &&
+        previous->barrier_key == barrier_key &&
+        previous->participant_mask == participant_mask &&
+        previous->candidate_masks == candidates &&
+        (!other ||
+         (!other->link_complete && other->sending_odma != sending_odma)) &&
+        SunmmioMlirContext::MapSyncUnits(*planned_other_link) ==
+            (other ? other->link : SunmmioMlirContext::kNoSyncUnits);
+    if (!share_barrier) {
+      complete_mcast_using_odma(sending_odma);
+    }
     emit_sync(sending_odma);
     auto direction_attr =
         mlir::suvm::McastDirectionAttr::get(&ctx_.mlir_ctx, direction);
@@ -815,9 +826,15 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
         ctx_.builder, type.MakeDebugLoc("broadcast_config"), src, dst,
         send_mask, recv_mask, lane_mask, direction_attr, unit_attr,
         mlir::UnitAttr{});
-    drain_pending_before_barrier();
-    emit_planned_barrier_wait(barrier_key, participant_mask, candidates,
-                              dynamic_participant_mask);
+    // The previous transfer has released its configuration slot. Its peers
+    // will rendezvous at the new pre-barrier after configuring this transfer.
+    drain_pending_before_barrier(
+        share_barrier ? link_mask : SunmmioMlirContext::kNoSyncUnits);
+    emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
+                                  dynamic_participant_mask);
+    if (share_barrier) {
+      previous.reset();
+    }
     SunmmioMlirContext::PendingMcastEpoch epoch{link_mask,
                                                 sending_odma,
                                                 false,

@@ -41,6 +41,7 @@ constexpr const char *kHasLaneMask = "has_lane_mask";
 constexpr const char *kHasDynamicParticipantMask =
     "has_dynamic_participant_mask";
 constexpr const char *kMcastBatchEnd = "mcast_batch_end";
+constexpr const char *kSharedMcastBarrier = "shared_mcast_barrier";
 constexpr const char *kSyncUnits = "sync_units";
 constexpr const char *kCloseMcast = "close_mcast";
 } // namespace SunMMIOCallAttrKey

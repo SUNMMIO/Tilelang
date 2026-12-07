@@ -3270,6 +3270,10 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     }
     attrs[SunMMIOCallAttrKey::kMcastBatchEnd] =
         op->annotations.count(tl::kCommMcastBatchEndAttr) != 0;
+    if (auto shared = op->annotations.Get(tl::kCommSharedMcastBarrierAttr)) {
+      attrs[SunMMIOCallAttrKey::kSharedMcastBarrier] =
+          Downcast<Integer>(*shared).IntValue();
+    }
 
     attrs[SunMMIOCallAttrKey::kDirection] =
         std::string(direction == 0 ? "row" : "col");

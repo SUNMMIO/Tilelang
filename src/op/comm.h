@@ -20,6 +20,10 @@ constexpr const char *kCommBarrierMaskAttr = "tl.comm_barrier_mask";
 constexpr const char *kCommBarrierCandidateMasksAttr =
     "tl.comm_barrier_candidate_masks";
 constexpr const char *kCommMcastBatchEndAttr = "tl.comm_mcast_batch_end";
+// A preceding multicast shares this broadcast's pre-barrier. The value is
+// the other link in the preceding batch, or zero for a single-link batch.
+constexpr const char *kCommSharedMcastBarrierAttr =
+    "tl.comm_shared_mcast_barrier";
 constexpr const char *kCommPutRecvMaskAttr = "tl.comm_put_recv_mask";
 constexpr const char *kAttrAllowRank3Multicast =
     "tl.allow_rank3_allreduce_multicast";

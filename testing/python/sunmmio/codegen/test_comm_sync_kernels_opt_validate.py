@@ -282,6 +282,38 @@ def mcast_then_same_odma_copy_kernel(dtype="bfloat16"):
 
 
 @target("Sunmmio")
+def shared_mcast_barrier_kernel(batched, same_group):
+    next_source = (0, 0) if same_group else (1, 0)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((32, 32), "bfloat16"),
+        H: T.Tensor((64, 32), "bfloat16"),
+        V: T.Tensor((32, 32), "bfloat16"),
+    ):
+        with T.Kernel():
+            a_stage = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            w_stage = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            h_ping = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            h_pong = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            v_panel = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+
+            T.copy(A, a_stage)
+            T.copy(A, w_stage)
+            T.comm.broadcast(a_stage, h_ping, (0, 0), direction="h")
+            if batched:
+                T.comm.broadcast(w_stage, v_panel, (0, 0), direction="v")
+            T.comm.broadcast(a_stage, h_pong, next_source, direction="h")
+            T.copy(h_ping, H[0, 0])
+            T.copy(h_pong, H[32, 0])
+            if not batched:
+                T.copy(w_stage, v_panel)
+            T.copy(v_panel, V)
+
+    return main
+
+
+@target("Sunmmio")
 def sync_if_broadcast_kernel(
     M=128,
     N=128,
@@ -784,6 +816,36 @@ def test_same_odma_copy_completes_pending_multicast_epoch(tmp_path):
     copy_index = next(i for i, line in enumerate(lines) if "suvm.copy_async" in line)
     assert "unit = odma0" in lines[copy_index]
     assert submit_index < vlink_sync < post_barrier < copy_index
+
+
+@pytest.mark.parametrize("batched, same_group, barrier_count", [(False, True, 3), (True, True, 5), (False, False, 4)])
+def test_multicast_shares_post_and_pre_barriers(tmp_path, batched, same_group, barrier_count):
+    src = _validate_kernel(
+        shared_mcast_barrier_kernel(batched, same_group),
+        tmp_path,
+        mlir_filename="shared_mcast_barrier.mlir",
+        opt_args=STRICT_OPT_ARGS,
+    )
+    lines = src.splitlines()
+    configs = [i for i, line in enumerate(lines) if "suvm.mcast.config" in line]
+    submits = [i for i, line in enumerate(lines) if "suvm.mcast.submit" in line]
+    h_waits = [i for i, line in enumerate(lines) if "suvm.sync" in line and "hlink" in line]
+    barriers = [i for i, line in enumerate(lines) if "suvm.barrier.arrive_and_wait" in line]
+    assert len(h_waits) == 2
+    assert len(barriers) == barrier_count
+    assert len(configs) == len(submits) == 2 + int(batched)
+    assert submits[0] < h_waits[0] < configs[-1] < submits[-1] < h_waits[-1] < barriers[-1]
+    between = [i for i in barriers if h_waits[0] < i < submits[-1]]
+    if batched:
+        [v_wait] = [i for i, line in enumerate(lines) if "suvm.sync" in line and "vlink" in line]
+        assert submits[1] < h_waits[0] < configs[-1] < v_wait < between[0] < between[1]
+        assert lines[between[0]].strip() == lines[barriers[1]].strip()
+    elif same_group:
+        [shared] = between
+        assert configs[-1] < shared
+    else:
+        [post_a, pre_b] = between
+        assert post_a < configs[-1] < pre_b
 
 
 def test_sync_if_broadcast_kernel_codegen_validates_with_npuir_opt(tmp_path):

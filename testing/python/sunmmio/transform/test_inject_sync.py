@@ -1106,19 +1106,55 @@ def test_broadcast_link_sync_is_placed_before_dependent_consumer():
 
 
 def test_repeated_broadcasts_reuse_barrier_and_wait_each_launch():
-    mod = _apply(
-        _make_module(
-            lambda src, dst: [
-                _broadcast(src, dst, src_core=0),
-                _broadcast(dst, src, src_core=0),
-            ]
-        )
+    mod = _make_module(
+        lambda src, dst: [
+            _broadcast(src, dst, src_core=0),
+            _broadcast(dst, src, src_core=0),
+        ]
     )
+    mod = _apply(tilelang.transform.ResolveSunmmioUnit()(mod))
     script = mod.script()
     assert len(_call_lines(mod, "T.barrier_init")) == 1
     assert not _call_lines(mod, "T.barrier_arrive_and_wait")
     assert script.count("T.broadcast_") == 2
     assert script.count("T.sunmmio_sync(8)") == 2
+    assert "tl.comm_shared_mcast_barrier=0" in _call_lines(mod, "T.broadcast_")[1]
+
+
+@pytest.mark.parametrize("horizontal_first", [True, False])
+def test_multicast_batch_shares_barrier_for_matching_per_core_group(horizontal_first):
+    def body(src, dst):
+        row = _broadcast_regions(_region_slice(src, 1, 0, 8), _region_slice(dst, 2, 0, 8))
+        col = _broadcast_regions(_region_slice(src, 1, 8, 8), _region_slice(dst, 2, 8, 8), direction=1)
+        next_row = _broadcast_regions(_region_slice(src, 1, 0, 8), _region_slice(dst, 2, 16, 8))
+        batch = [row, col] if horizontal_first else [col, row]
+        return [*batch, next_row]
+
+    mod = _apply(tilelang.transform.ResolveSunmmioUnit()(_make_module(body)))
+    broadcasts = _call_lines(mod, "T.broadcast_")
+    assert "tl.comm_shared_mcast_barrier=16" in broadcasts[-1]
+    assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(8)", "T.sunmmio_sync(24)"]
+
+
+@pytest.mark.parametrize("scope", ["serial_loop", "branch", "loop_boundary", "explicit_sync", "copy"])
+def test_multicast_barrier_sharing_respects_control_and_access_boundaries(scope):
+    def body(src, dst):
+        first = _broadcast_regions(_region_slice(src, 1, 0, 8), _region_slice(dst, 2, 0, 8), src_core=0)
+        second = _broadcast_regions(_region_slice(src, 1, 0, 8), _region_slice(dst, 2, 16, 8), src_core=0)
+        if scope in ("serial_loop", "loop_boundary"):
+            statements = tvm.tir.SeqStmt([first, second]) if scope == "serial_loop" else first
+            loop = tvm.tir.For(tvm.tir.Var("i", "int32"), 0, 4, tvm.tir.ForKind.SERIAL, statements)
+            return loop if scope == "serial_loop" else [loop, second]
+        if scope == "branch":
+            return tvm.tir.IfThenElse(tvm.tir.Var("cond", "bool"), tvm.tir.SeqStmt([first, second]), None)
+        if scope == "explicit_sync":
+            wait = tvm.tir.Evaluate(tvm.tir.call_intrin("handle", tvm.ir.Op.get("tl.sunmmio_sync"), 8))
+            return [first, wait, second]
+        copy = _dma_regions(_region_slice(src, 1, 8, 8), _region_slice(dst, 2, 8, 8), unit="odma1")
+        return [first, copy, second]
+
+    mod = _apply(tilelang.transform.ResolveSunmmioUnit()(_make_module(body)))
+    assert ("tl.comm_shared_mcast_barrier" in mod.script()) == (scope == "serial_loop")
 
 
 def test_broadcast_without_src_core_uses_per_group_barriers():
