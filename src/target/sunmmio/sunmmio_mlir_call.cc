@@ -53,31 +53,6 @@ template <typename OpType> void VerifyAsyncOp(OpType op, const char *callee) {
       << callee << " generated an invalid SUVM operation";
 }
 
-SunmmioMlirContext::SyncUnitMask MapSyncUnits(int64_t mask) {
-  constexpr tl::SunmmioSyncUnits kKnownUnits =
-      tl::kSunmmioSyncOdma0 | tl::kSunmmioSyncOdma1 | tl::kSunmmioSyncTc |
-      tl::kSunmmioSyncHlink | tl::kSunmmioSyncVlink | tl::kSunmmioSyncVector |
-      tl::kSunmmioSyncRsram;
-  ICHECK_GE(mask, 0) << "Sunmmio sync unit mask must be non-negative";
-  ICHECK_EQ(static_cast<tl::SunmmioSyncUnits>(mask) & ~kKnownUnits, 0U)
-      << "Sunmmio sync unit mask contains unsupported bits: " << mask;
-
-  SunmmioMlirContext::SyncUnitMask units = SunmmioMlirContext::kNoSyncUnits;
-  auto add = [&](tl::SunmmioSyncUnits bit, mlir::suvm::SyncUnits unit) {
-    if ((static_cast<tl::SunmmioSyncUnits>(mask) & bit) != 0) {
-      units |= SunmmioMlirContext::ToSyncUnitMask(unit);
-    }
-  };
-  add(tl::kSunmmioSyncOdma0, mlir::suvm::SyncUnits::odma0);
-  add(tl::kSunmmioSyncOdma1, mlir::suvm::SyncUnits::odma1);
-  add(tl::kSunmmioSyncTc, mlir::suvm::SyncUnits::tc);
-  add(tl::kSunmmioSyncHlink, mlir::suvm::SyncUnits::hlink);
-  add(tl::kSunmmioSyncVlink, mlir::suvm::SyncUnits::vlink);
-  add(tl::kSunmmioSyncVector, mlir::suvm::SyncUnits::vector);
-  add(tl::kSunmmioSyncRsram, mlir::suvm::SyncUnits::rsram);
-  return units;
-}
-
 SunMMIOType ConvertMemTensorType(mlir::suvm::MemTensorType memtensor_type,
                                  DataType dtype) {
   SunMMIOType type;
@@ -313,6 +288,13 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     ICHECK(value) << "SunMMIO call attr `" << key << "` must be bool";
     return *value;
   };
+  bool close_mcast =
+      get_bool_attr(SunMMIOCallAttrKey::kCloseMcast).value_or(false);
+  if (close_mcast && callee != "tl.sunmmio_sync") {
+    ctx_.CloseCompletedMcastsBeforeBoundary(
+        type.MakeDebugLoc("multicast_post_barrier"),
+        /*close_drained_links=*/true);
+  }
   auto get_string_attr = [&](const char *key) -> std::optional<std::string> {
     auto it = attrs.find(key);
     if (it == attrs.end()) {
@@ -491,11 +473,17 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
         emit_raw_barrier_arrive_and_wait(barrier_it->second);
       };
 
+  const auto link_units =
+      SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::hlink) |
+      SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vlink);
   auto emit_sync = [&](SunmmioMlirContext::SyncUnitMask requested_units) {
-    if (!ctx_.HasPendingSyncUnits(requested_units)) {
+    const auto pending = ctx_.PendingSyncUnits();
+    if ((pending & requested_units) == 0) {
       return;
     }
-    SunmmioMlirContext::SyncUnitMask units_mask = requested_units;
+    // A planned barrier or ODMA config reuse may already have synchronized a
+    // link. NPU-IR rejects synchronizing an idle link, even in a mixed mask.
+    const auto units_mask = requested_units & (pending | ~link_units);
     mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
     mlir::suvm::SyncOp::create(
         ctx_.builder, type.MakeDebugLoc("sunmmio_sync"),
@@ -506,10 +494,7 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
   auto drain_pending_before_barrier = [&]() {
     SunmmioMlirContext::SyncUnitMask pending = ctx_.PendingSyncUnits();
     emit_sync(pending);
-    SunmmioMlirContext::SyncUnitMask links =
-        SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::hlink) |
-        SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vlink);
-    ctx_.CloseCompletedMcastEpochs(links,
+    ctx_.CloseCompletedMcastEpochs(link_units,
                                    type.MakeDebugLoc("multicast_post_barrier"));
     ICHECK_EQ(ctx_.PendingSyncUnits(), SunmmioMlirContext::kNoSyncUnits)
         << "barrier reached with pending asynchronous operations";
@@ -603,10 +588,17 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     return SunMMIOValue{ret_dtype, result_name, ret_type};
   } else if (callee == "tl.sunmmio_sync") {
     int64_t mask = get_int_attr(SunMMIOCallAttrKey::kSyncUnits).value_or(0);
-    SunmmioMlirContext::SyncUnitMask units_mask = MapSyncUnits(mask);
+    SunmmioMlirContext::SyncUnitMask units_mask =
+        SunmmioMlirContext::MapSyncUnits(mask);
     ICHECK_NE(units_mask, SunmmioMlirContext::kNoSyncUnits)
         << "tl.sunmmio_sync requires at least one hardware unit";
-    emit_sync(units_mask);
+    if (close_mcast) {
+      ICHECK_EQ(ctx_.PendingSyncUnits(), units_mask)
+          << "planned multicast completion does not match pending operations";
+      drain_pending_before_barrier();
+    } else {
+      emit_sync(units_mask);
+    }
     return SunMMIOValue{ret_dtype, result_name, ret_type};
   } else if (callee.rfind("tl.device_lib.", 0) == 0) {
     // Check the actual emitted view shapes, after layout/rank adaptation.

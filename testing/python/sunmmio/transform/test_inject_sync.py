@@ -811,6 +811,49 @@ def test_disjoint_dma_for_keeps_required_backedge_wait():
     assert syncs[0].args[0].value == 1
 
 
+@pytest.mark.parametrize("extent, use_plan", [(0, False), (1, False), (3, True), (4, True)])
+def test_dma_loop_with_prologue_proves_positive_static_trip_count(extent, use_plan):
+    def body(src, dst):
+        i = tvm.tir.Var("i", "int32")
+        loop = tvm.tir.For(i, 0, extent, tvm.tir.ForKind.SERIAL, _dma(src, dst))
+        return [_dma(src, dst), loop, _dma(dst, src, unit="odma1")]
+
+    result = _apply(_make_module(body))
+    assert ("tl.sunmmio_loop_carried_sync" in result.script()) == use_plan
+    if use_plan:
+        syncs = _calls_in_loop(result, "i", "tl.sunmmio_sync")
+        assert [sync.args[0].value for sync in syncs] == [1]
+        assert _call_lines(result, "T.sunmmio_sync") == ["T.sunmmio_sync(1)", "T.sunmmio_sync(1)"]
+
+
+def test_dma_loop_in_condition_keeps_conservative_wait():
+    def body(src, dst):
+        i = tvm.tir.Var("i", "int32")
+        condition = tvm.tir.Var("condition", "bool")
+        loop = tvm.tir.For(i, 0, 4, tvm.tir.ForKind.SERIAL, _dma(src, dst))
+        return tvm.tir.IfThenElse(condition, tvm.tir.SeqStmt([_dma(src, dst), loop]), None)
+
+    result = _apply(_make_module(body))
+    assert "tl.sunmmio_loop_carried_sync" not in result.script()
+    assert _calls_in_loop(result, "i", "tl.sunmmio_sync")[0].args[0].value == 1
+
+
+def test_multicast_loop_cannot_carry_a_different_barrier_group():
+    def body(src, dst):
+        def broadcast(src_core):
+            call = _broadcast(src, dst, src_core=src_core).value
+            unit = tvm.tir.call_intrin("handle", tvm.ir.Op.get("tl.odma_unit"), tvm.tir.StringImm("odma1"))
+            return tvm.tir.Evaluate(tvm.tir.Call("handle", call.op, [*call.args, unit]))
+
+        i = tvm.tir.Var("i", "int32")
+        loop = tvm.tir.For(i, 0, 3, tvm.tir.ForKind.SERIAL, broadcast(4))
+        return [broadcast(0), loop]
+
+    result = _apply(_make_module(body))
+    assert "tl.sunmmio_loop_carried_sync" not in result.script()
+    assert _calls_in_loop(result, "i", "tl.sunmmio_sync")[0].args[0].value == 8
+
+
 @pytest.mark.parametrize("condition", [tvm.tir.IntImm("bool", 0), tvm.tir.Var("cond", "bool")])
 def test_independent_while_carries_pending_dma_to_later_consumer(condition):
     def body(src, dst):

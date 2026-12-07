@@ -2953,6 +2953,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
   }
   std::vector<SunMMIOValue> operands;
   SunMMIOCallAttrs attrs;
+  if (op->annotations.count(tl::kSunmmioCloseMcast) != 0) {
+    attrs[SunMMIOCallAttrKey::kCloseMcast] = true;
+  }
   if (callee == "tir.if_then_else") {
     ICHECK_EQ(op->args.size(), 3U) << "tir.if_then_else expects 3 arguments";
     SunMMIOType bool_ty{SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};

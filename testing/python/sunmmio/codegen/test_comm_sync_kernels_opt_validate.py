@@ -609,6 +609,166 @@ def test_multicast_batch_submits_both_links_before_independent_tc(tmp_path):
     assert any(index > vlink_sync for index in barrier_indices)
 
 
+@target("Sunmmio")
+def loop_carried_dma_kernel(extent=4):
+    @T.prim_func
+    def main(
+        A: T.Tensor(((extent + 1) * 32, 32), "bfloat16"),
+        B: T.Tensor(((extent + 1) * 32, 32), "bfloat16"),
+    ):
+        with T.Kernel():
+            stage = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            T.copy(A[0, 0], stage)
+            for i in T.serial(extent):
+                T.copy(stage, B[i * 32, 0])
+                T.copy(A[(i + 1) * 32, 0], stage)
+            T.copy(stage, B[extent * 32, 0])
+
+    return main
+
+
+@target("Sunmmio")
+def loop_carried_tc_kernel():
+    @T.prim_func
+    def main(
+        A: T.Tensor((32, 32), "bfloat16"),
+        W: T.Tensor((32, 32), "bfloat16"),
+        C: T.Tensor((32, 32), "float32"),
+    ):
+        with T.Kernel():
+            a_stage = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            w_stage = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            a_panel = T.alloc_shared((32, 32), "bfloat16")
+            w_panel = T.alloc_shared((32, 32), "bfloat16")
+            accum = T.alloc_shared((32, 32), "float32", scope="shared.rsram")
+            T.copy(A, a_stage)
+            T.copy(W, w_stage)
+            T.copy(a_stage, a_panel)
+            T.comm.broadcast(w_stage, w_panel, (0, 0), direction="v")
+            T.gemm(a_panel, w_panel, accum, clear_accum=True)
+            for _ in T.serial(4):
+                T.gemm(a_panel, w_panel, accum, clear_accum=False)
+            T.copy(accum, C)
+
+    return main
+
+
+@target("Sunmmio")
+def loop_carried_mcast_kernel(use_hlink, use_vlink, extent=4):
+    @T.prim_func
+    def main(
+        A: T.Tensor((32, 32), "bfloat16"),
+        W: T.Tensor((32, 32), "bfloat16"),
+        H: T.Tensor((32, 32), "bfloat16"),
+        V: T.Tensor((32, 32), "bfloat16"),
+    ):
+        with T.Kernel():
+            a_stage = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            w_stage = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            h_ping = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            h_pong = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            v_ping = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            v_pong = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            T.copy(A, a_stage)
+            T.copy(W, w_stage)
+            if not use_hlink:
+                T.copy(a_stage, h_ping)
+                T.copy(a_stage, h_pong)
+            if not use_vlink:
+                T.copy(w_stage, v_ping)
+                T.copy(w_stage, v_pong)
+            if use_hlink:
+                T.comm.broadcast(a_stage, h_ping, (0, 0), direction="h")
+            if use_vlink:
+                T.comm.broadcast(w_stage, v_ping, (0, 0), direction="v")
+            for _ in T.serial(extent):
+                if use_hlink:
+                    T.comm.broadcast(a_stage, h_pong, (0, 0), direction="h")
+                if use_vlink:
+                    T.comm.broadcast(w_stage, v_pong, (0, 0), direction="v")
+                if use_hlink:
+                    T.comm.broadcast(a_stage, h_ping, (0, 0), direction="h")
+                if use_vlink:
+                    T.comm.broadcast(w_stage, v_ping, (0, 0), direction="v")
+            T.copy(h_ping, H)
+            T.copy(v_ping, V)
+
+    return main
+
+
+def _split_serial_loop(src, operation):
+    lines = src.splitlines()
+    for start, line in enumerate(lines):
+        if "scf.for" not in line:
+            continue
+        indent = line[: len(line) - len(line.lstrip())]
+        end = next(i for i in range(start + 1, len(lines)) if lines[i] == indent + "}")
+        body = lines[start + 1 : end]
+        if any(operation in stmt for stmt in body):
+            return lines[:start], body, lines[end + 1 :]
+    raise AssertionError(f"expected a serial loop containing {operation}")
+
+
+def test_dma_completion_can_cross_serial_loop(tmp_path):
+    src = _validate_kernel(
+        loop_carried_dma_kernel(),
+        tmp_path,
+        mlir_filename="loop_carried_dma.mlir",
+        opt_args=STRICT_OPT_ARGS,
+    )
+    prologue, body, epilogue = _split_serial_loop(src, "suvm.copy_async")
+    assert any("suvm.copy_async" in line for line in prologue)
+    waits = [i for i, line in enumerate(body) if "suvm.sync odma0" in line]
+    copies = [i for i, line in enumerate(body) if "suvm.copy_async" in line]
+    assert len(copies) == len(waits) == 2
+    assert waits[0] < copies[0] < waits[1] < copies[1]
+    assert next(line.strip() for line in epilogue if line.strip()) == "suvm.sync odma0"
+
+
+def test_tc_completion_can_cross_serial_loop(tmp_path):
+    src = _validate_kernel(
+        loop_carried_tc_kernel(),
+        tmp_path,
+        mlir_filename="loop_carried_tc.mlir",
+        opt_args=STRICT_OPT_ARGS,
+    )
+    prologue, body, epilogue = _split_serial_loop(src, "suvm.tc.mma")
+    assert any("suvm.tc.mma" in line for line in prologue)
+    waits = [i for i, line in enumerate(body) if "suvm.sync tc" in line]
+    mmas = [i for i, line in enumerate(body) if "suvm.tc.mma" in line]
+    assert waits[0] < mmas[0] <= mmas[-1]
+    assert waits[-1] < mmas[-1]
+    assert any("suvm.sync tc" in line for line in epilogue)
+
+
+@pytest.mark.parametrize("links", [("hlink",), ("vlink",), ("hlink", "vlink")])
+def test_multicast_completion_can_cross_serial_loop(tmp_path, links):
+    src = _validate_kernel(
+        loop_carried_mcast_kernel("hlink" in links, "vlink" in links),
+        tmp_path,
+        mlir_filename="loop_carried_mcast.mlir",
+        opt_args=STRICT_OPT_ARGS,
+    )
+    prologue, body, epilogue = _split_serial_loop(src, "suvm.mcast.submit")
+
+    def is_link_wait(line):
+        return "suvm.sync" in line and all(link in line for link in links)
+
+    assert sum("suvm.mcast.submit" in line for line in prologue) == len(links)
+    assert not any(is_link_wait(line) for line in prologue)
+    submits = [i for i, line in enumerate(body) if "suvm.mcast.submit" in line]
+    waits = [i for i, line in enumerate(body) if is_link_wait(line)]
+    assert len(submits) == 2 * len(links)
+    assert len(waits) == 2
+    assert waits[0] < submits[0] <= submits[len(links) - 1] < waits[1] < submits[-1]
+    for wait, submit in zip(waits, submits[:: len(links)]):
+        assert any("suvm.barrier.arrive_and_wait" in line for line in body[wait + 1 : submit])
+    wait = next(i for i, line in enumerate(epilogue) if is_link_wait(line))
+    barrier = next(i for i, line in enumerate(epilogue) if "suvm.barrier.arrive_and_wait" in line)
+    copy = next(i for i, line in enumerate(epilogue) if "suvm.copy_async" in line)
+    assert wait < barrier < copy
+
+
 def test_same_odma_copy_completes_pending_multicast_epoch(tmp_path):
     src = _validate_kernel(
         mcast_then_same_odma_copy_kernel(),

@@ -1,6 +1,7 @@
 #include "sunmmio_mlir_context.h"
 
 #include "../../layout/cute_layout.h"
+#include "../sunmmio_utils.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "npuir/Dialect/SUVM/IR/Interfaces.h"
@@ -15,6 +16,32 @@ namespace tvm {
 namespace codegen {
 
 SunmmioMlirContext::SunmmioMlirContext() : builder(&mlir_ctx) {}
+
+SunmmioMlirContext::SyncUnitMask
+SunmmioMlirContext::MapSyncUnits(int64_t mask) {
+  constexpr tl::SunmmioSyncUnits kKnownUnits =
+      tl::kSunmmioSyncOdma0 | tl::kSunmmioSyncOdma1 | tl::kSunmmioSyncTc |
+      tl::kSunmmioSyncHlink | tl::kSunmmioSyncVlink | tl::kSunmmioSyncVector |
+      tl::kSunmmioSyncRsram;
+  ICHECK_GE(mask, 0) << "Sunmmio sync unit mask must be non-negative";
+  ICHECK_EQ(static_cast<tl::SunmmioSyncUnits>(mask) & ~kKnownUnits, 0U)
+      << "Sunmmio sync unit mask contains unsupported bits: " << mask;
+
+  SunmmioMlirContext::SyncUnitMask units = SunmmioMlirContext::kNoSyncUnits;
+  auto add = [&](tl::SunmmioSyncUnits bit, mlir::suvm::SyncUnits unit) {
+    if ((static_cast<tl::SunmmioSyncUnits>(mask) & bit) != 0) {
+      units |= SunmmioMlirContext::ToSyncUnitMask(unit);
+    }
+  };
+  add(tl::kSunmmioSyncOdma0, mlir::suvm::SyncUnits::odma0);
+  add(tl::kSunmmioSyncOdma1, mlir::suvm::SyncUnits::odma1);
+  add(tl::kSunmmioSyncTc, mlir::suvm::SyncUnits::tc);
+  add(tl::kSunmmioSyncHlink, mlir::suvm::SyncUnits::hlink);
+  add(tl::kSunmmioSyncVlink, mlir::suvm::SyncUnits::vlink);
+  add(tl::kSunmmioSyncVector, mlir::suvm::SyncUnits::vector);
+  add(tl::kSunmmioSyncRsram, mlir::suvm::SyncUnits::rsram);
+  return units;
+}
 
 SunmmioMlirContext::PendingSyncState
 SunmmioMlirContext::MergePendingSyncStates(const PendingSyncState &lhs,
@@ -38,10 +65,6 @@ SunmmioMlirContext::SyncUnitMask SunmmioMlirContext::PendingSyncUnits() const {
     units |= entry.second;
   }
   return units;
-}
-
-bool SunmmioMlirContext::HasPendingSyncUnits(SyncUnitMask units) const {
-  return (PendingSyncUnits() & units) != kNoSyncUnits;
 }
 
 void SunmmioMlirContext::CompletePendingSyncUnits(SyncUnitMask units) {
@@ -178,6 +201,29 @@ void SunmmioMlirContext::CloseCompletedMcastEpochs(SyncUnitMask links,
   };
   close(mlir::suvm::SyncUnits::hlink, &pending_hlink_epoch);
   close(mlir::suvm::SyncUnits::vlink, &pending_vlink_epoch);
+}
+
+void SunmmioMlirContext::CloseCompletedMcastsBeforeBoundary(
+    mlir::Location loc, bool close_drained_links) {
+  SubmitPreparedMcasts(loc);
+  SyncUnitMask completed = kNoSyncUnits;
+  for (const auto *epoch : {&pending_hlink_epoch, &pending_vlink_epoch}) {
+    if (epoch->has_value() && epoch->value().link_complete) {
+      completed |= epoch->value().link;
+    }
+  }
+  if (completed == kNoSyncUnits) {
+    return;
+  }
+  SyncUnitMask pending = PendingSyncUnits();
+  if (pending != kNoSyncUnits) {
+    mlir::suvm::SyncOp::create(
+        builder, loc,
+        mlir::suvm::SyncUnitsAttr::get(&mlir_ctx, ToSyncUnits(pending)));
+    CompletePendingSyncUnits(pending);
+  }
+  CloseCompletedMcastEpochs(
+      close_drained_links ? completed | pending : completed, loc);
 }
 
 void SunmmioMlirContext::CompleteConsumedTileLoads(mlir::Operation *consumer) {

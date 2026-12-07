@@ -42,6 +42,7 @@ constexpr const char *kHasDynamicParticipantMask =
     "has_dynamic_participant_mask";
 constexpr const char *kMcastBatchEnd = "mcast_batch_end";
 constexpr const char *kSyncUnits = "sync_units";
+constexpr const char *kCloseMcast = "close_mcast";
 } // namespace SunMMIOCallAttrKey
 
 enum class TileUnaryOp {
