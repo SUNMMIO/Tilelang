@@ -1254,8 +1254,6 @@ CostModel::EstimateTensorCoreDelayGem5A4E(const tir::Stmt &stmt,
   const auto *clear_imm = call->args[5].as<IntImmNode>();
   if (!trans_a_imm || !trans_b_imm)
     return UnsupportedGem5("tensor_mma", "dynamic_tensor_transpose");
-  if (!clear_imm)
-    return UnsupportedGem5("tensor_mma", "dynamic_clear_accum");
   if (trans_a_imm->value != 0)
     return UnsupportedGem5("tensor_mma", "tensor_trans_a_unsupported");
 
@@ -1327,51 +1325,51 @@ CostModel::EstimateTensorCoreDelayGem5A4E(const tir::Stmt &stmt,
       return UnsupportedGem5("tensor_mma", "bf16_tensor_row_not_even");
     row /= 2;
   }
-  bool preload_result = clear_imm->value == 0;
-  int ld_dtype = st_dtype;
-  uint64_t min_blk_st =
+  const uint64_t min_blk_st =
       st_dtype == 1 ? (act_dtype == 1 ? 2 : 3) : (act_dtype == 1 ? 3 : 7);
-  uint64_t min_blk = min_blk_st;
-  if (preload_result) {
-    uint64_t min_blk_ld =
-        ld_dtype == 1 ? (act_dtype == 1 ? 2 : 3) : (act_dtype == 1 ? 3 : 7);
-    min_blk += min_blk_ld;
-  }
-  if ((act_dtype == 1 && row <= 16 && col <= 32) ||
-      (act_dtype != 1 && row <= 32 && col <= 32)) {
-    min_blk = 1;
-  } else {
-    min_blk = std::max<uint64_t>(min_blk, 4);
-  }
-  uint64_t gap = act_dtype == 1
-                     ? std::max<uint64_t>(CeilDivI64(acc, 32), min_blk)
-                     : std::max<uint64_t>(CeilDivI64(acc, 64), min_blk);
-  uint64_t row_tiles = CeilDivI64(row, act_dtype == 1 ? 16 : 32);
-  uint64_t col_tiles = CeilDivI64(col, 32);
-  uint64_t tile_count = 0;
-  if (!CheckedMulU64(row_tiles, col_tiles, &tile_count) ||
-      !CheckedMulU64(tile_count, gap, &tile_count) ||
-      tile_count > static_cast<uint64_t>(INT64_MAX)) {
-    return UnsupportedGem5("tensor_mma", "tensor_latency_overflow");
-  }
-  uint64_t delay =
-      kGem5TensorCompletionDelay + tile_count + kGem5TensorFirstResultDelay;
-  if (act_dtype != 1 && (acc / 64) >= min_blk)
-    delay += 1;
-  if (preload_result) {
-    uint64_t row_col = 0;
-    if (!CheckedMulU64(row, col, &row_col)) {
-      return UnsupportedGem5("tensor_mma", "tensor_latency_overflow");
+  const uint64_t row_tiles = CeilDivI64(row, act_bf16 ? 16 : 32);
+  const uint64_t col_tiles = CeilDivI64(col, 32);
+  auto estimate_delay = [&](bool preload_result) -> std::optional<uint64_t> {
+    // The preloaded result has the same dtype as the accumulator store.
+    uint64_t min_blk = min_blk_st + (preload_result ? min_blk_st : 0);
+    if (row <= (act_bf16 ? 16U : 32U) && col <= 32) {
+      min_blk = 1;
+    } else {
+      min_blk = std::max<uint64_t>(min_blk, 4);
     }
-    delay += TensorBackpressureExtraCycles(act_dtype, ld_dtype, st_dtype,
-                                           row_col, acc);
-  }
-  if (delay > static_cast<uint64_t>(INT64_MAX))
+    uint64_t gap = std::max<uint64_t>(
+        CeilDivI64(acc, act_bf16 ? 32 : 64), min_blk);
+    uint64_t tile_count = 0;
+    if (!CheckedMulU64(row_tiles, col_tiles, &tile_count) ||
+        !CheckedMulU64(tile_count, gap, &tile_count) ||
+        tile_count > static_cast<uint64_t>(INT64_MAX)) {
+      return std::nullopt;
+    }
+    uint64_t delay =
+        kGem5TensorCompletionDelay + tile_count + kGem5TensorFirstResultDelay;
+    if (!act_bf16 && (acc / 64) >= min_blk)
+      delay += 1;
+    if (preload_result) {
+      uint64_t row_col = 0;
+      if (!CheckedMulU64(row, col, &row_col))
+        return std::nullopt;
+      delay += TensorBackpressureExtraCycles(act_dtype, st_dtype, st_dtype,
+                                             row_col, acc);
+    }
+    if (delay > static_cast<uint64_t>(INT64_MAX))
+      return std::nullopt;
+    return delay;
+  };
+
+  const auto delay = estimate_delay(clear_imm && clear_imm->value == 0);
+  if (!delay)
     return UnsupportedGem5("tensor_mma", "tensor_latency_overflow");
+  if (!clear_imm && estimate_delay(true) != delay)
+    return UnsupportedGem5("tensor_mma", "dynamic_clear_accum");
 
   CostEstimate estimate =
       MakeGem5Estimate("tensor_mma", CostEstimateStatus::kExactStatic);
-  estimate.latency_cycles = static_cast<int64_t>(delay);
+  estimate.latency_cycles = static_cast<int64_t>(*delay);
   estimate.issue_finish_cycles = estimate.latency_cycles;
   estimate.latency_source = "TensorCore::calculateOpDelayCycles";
   estimate.input_dtype = DTypeName(act_type);
