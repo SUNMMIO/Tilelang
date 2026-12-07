@@ -21,6 +21,40 @@ def _async_call(op_name, *args):
     return tir.Evaluate(tir.Call("handle", tvm.ir.Op.get(op_name), list(args)))
 
 
+@pytest.mark.parametrize(
+    ("columns", "reduction", "clear_cycles", "accumulate_cycles"),
+    [(640, 512, 357, 357), (64, 128, 45, 49)],
+)
+def test_gem5_mma_cost_with_dynamic_clear_accum(
+    columns, reduction, clear_cycles, accumulate_cycles
+):
+    a = tir.decl_buffer((32, reduction), "bfloat16", scope="shared.asram")
+    w = tir.decl_buffer((reduction, columns), "bfloat16", scope="shared.wsram")
+    c = tir.decl_buffer((32, columns), "float32", scope="shared.rsram")
+    estimate_cost = tvm.get_global_func("tl.sunmmio.EstimateCostForTesting")
+
+    def estimate(clear):
+        mma = _async_call(
+            "tl.mma_sunmmio",
+            _region(a, [0, 0], 1, [32, reduction]),
+            _region(w, [0, 0], 1, [reduction, columns]),
+            _region(c, [0, 0], 3, [32, columns]),
+            False, False, clear, 0,
+        )
+        stmt = tir.BlockRealize([], True, tir.Block([], [], [], "mma", mma))
+        return estimate_cost(1, stmt, "gem5_a4e_2026", True)
+
+    assert int(estimate(True)["latency_cycles"]) == clear_cycles
+    assert int(estimate(False)["latency_cycles"]) == accumulate_cycles
+    dynamic = estimate(tir.Var("clear", "bool"))
+    if clear_cycles == accumulate_cycles:
+        assert dynamic["status"] == "exact_static"
+        assert int(dynamic["latency_cycles"]) == clear_cycles
+    else:
+        assert dynamic["status"] == "fallback"
+        assert dynamic["fallback_reason"] == "dynamic_clear_accum"
+
+
 def _make_layout_transform_pipeline():
     A = tir.decl_buffer((8, 16), "float32", name="A")
     B = tir.decl_buffer((8, 16), "float32", name="B")
