@@ -462,15 +462,8 @@ def test_scalar_index_write_precedes_dma(mode, dma_index, tmp_path, monkeypatch)
         assert graph["delta"][f"0,{dma}"] == 0
 
 
-@pytest.mark.parametrize("mode", ["greedy", "ilp"])
-def test_dynamic_pipeline_fetches_only_the_requested_tiles(mode):
-    modules = []
-    planned, injected = _inspect_compile(_scale_kernel("serial", dynamic=True), mode, inspect_injected=modules.append)
-    _assert_applied(planned["k"], mode)
-    assert all(str(loop.annotations["tl.sunmmio.pipeline.fallback_reason"]) == "runtime_short_extent" for loop in injected.values())
-
+def _dma_copies_at_limit(func, limit_values):
     tir = tvm.tir
-    func = modules[0]["main"]
 
     def simplify(body):
         return tir.transform.Simplify()(tvm.IRModule.from_expr(func.with_body(body)))["main"].body
@@ -482,30 +475,117 @@ def test_dynamic_pipeline_fetches_only_the_requested_tiles(mode):
             return node
         return None
 
-    for iterations in range(5):
+    def specialize_limit(node):
+        if isinstance(node, tir.BufferLoad) and node.buffer.name == "limit":
+            return tir.const(limit_values[int(node.indices[0])], node.dtype)
+        return None
 
-        def specialize_limit(node, limit=iterations - 1):
-            if isinstance(node, tir.BufferLoad) and node.buffer.name == "limit":
-                return tir.const(limit, node.dtype)
+    def unroll_input_copies(node):
+        if not any(source.args[0].buffer.name == "Input" for source, _ in _dma_operands(node.body)):
+            return None
+        assert isinstance(node.min, tir.IntImm) and isinstance(node.extent, tir.IntImm)
+        copies = [
+            tir.stmt_functor.substitute(node.body, {node.loop_var: tir.const(i, node.loop_var.dtype)})
+            for i in range(int(node.min), int(node.min) + int(node.extent))
+        ]
+        if not copies:
+            return tir.Evaluate(0)
+        return copies[0] if len(copies) == 1 else tir.SeqStmt(copies)
+
+    body = simplify(tir.stmt_functor.ir_transform(func.body, preserve_region, specialize_limit, ["tir.Call", "tir.BufferLoad"]))
+    body = simplify(tir.stmt_functor.ir_transform(body, None, unroll_input_copies, ["tir.For"]))
+    return _dma_operands(body)
+
+
+@pytest.mark.parametrize("mode", ["greedy", "ilp"])
+def test_dynamic_pipeline_fetches_only_the_requested_tiles(mode):
+    modules = []
+    planned, injected = _inspect_compile(_scale_kernel("serial", dynamic=True), mode, inspect_injected=modules.append)
+    _assert_applied(planned["k"], mode)
+    assert all(str(loop.annotations["tl.sunmmio.pipeline.fallback_reason"]) == "runtime_short_extent" for loop in injected.values())
+
+    for iterations in range(5):
+        copies = _dma_copies_at_limit(modules[0]["main"], (iterations - 1,))
+        source_rows = [source.args[0].indices[0] for source, _ in copies if source.args[0].buffer.name == "Input"]
+        assert all(isinstance(row, tvm.tir.IntImm) for row in source_rows), (iterations, source_rows)
+        assert sorted(int(row) for row in source_rows) == [32 * k for k in range(iterations)]
+
+
+def _mutable_loop_bounds_kernel(dynamic_min):
+    shape = (128, 32)
+    tile = (32, 32)
+    bounds_shape = (256,)
+    placement = T.placement.replicated()
+    layout = make_zz_layout(shape)
+
+    @T.prim_func
+    def main(
+        Input: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        Bounds: T.MeshTensor(bounds_shape, placement, T.int32, layout=make_row_major(bounds_shape)),
+        Output: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+    ):
+        with T.Kernel():
+            limit = T.alloc_shared(bounds_shape, T.int32, scope="shared.rsram")
+            src = T.alloc_shared(tile, T.bfloat16, scope="shared.rsram")
+            dst = T.alloc_shared(tile, T.bfloat16, scope="shared.rsram")
+            T.copy(Bounds, limit)
+            for k in T.Pipelined(limit[1] if dynamic_min else 0, limit[0], num_stages=2):
+                limit[0] = 0
+                if dynamic_min:
+                    limit[1] = 0
+                T.copy(Input[k * 32 : (k + 1) * 32, :], src)
+                for i, j in T.Tiles(tile):
+                    dst[i, j] = src[i, j] + T.bfloat16(1)
+                T.copy(dst, Output[k * 32 : (k + 1) * 32, :])
+
+    return main
+
+
+@pytest.mark.parametrize("mode", ["greedy", "ilp"])
+@pytest.mark.parametrize("dynamic_min", [False, True], ids=["extent", "min-and-extent"])
+def test_pipeline_snapshots_mutable_loop_bounds(mode, dynamic_min):
+    modules = []
+    planned, _ = _inspect_compile(_mutable_loop_bounds_kernel(dynamic_min), mode, inspect_injected=modules.append)
+    _assert_applied(planned["k"], mode, fixed=("limit",))
+    # Discard block region metadata so only executable loads are counted.
+    func = tl.transform.LowerOpaqueBlock()(modules[0])["main"]
+    tir = tvm.tir
+    region_op = tvm.ir.Op.get("tl.tileop.region")
+
+    def count_limit_loads(stmt):
+        loads = []
+
+        def skip_limit_descriptor(node):
+            # The initial DMA uses a BufferLoad to identify the destination
+            # storage. It does not read the value of the loop bound.
+            if isinstance(node, tir.Call) and node.op.same_as(region_op) and node.args[0].buffer.name == "limit":
+                return node
             return None
 
-        def unroll_input_copies(node):
-            if not any(source.args[0].buffer.name == "Input" for source, _ in _dma_operands(node.body)):
-                return None
-            assert isinstance(node.min, tir.IntImm) and isinstance(node.extent, tir.IntImm)
-            copies = [
-                tir.stmt_functor.substitute(node.body, {node.loop_var: tir.const(i, node.loop_var.dtype)})
-                for i in range(int(node.min), int(node.min) + int(node.extent))
-            ]
-            if not copies:
-                return tir.Evaluate(0)
-            return copies[0] if len(copies) == 1 else tir.SeqStmt(copies)
+        def collect_load(node):
+            if isinstance(node, tir.BufferLoad) and node.buffer.name == "limit":
+                loads.append(node)
 
-        body = simplify(tir.stmt_functor.ir_transform(func.body, preserve_region, specialize_limit, ["tir.Call", "tir.BufferLoad"]))
-        body = simplify(tir.stmt_functor.ir_transform(body, None, unroll_input_copies, ["tir.For"]))
-        source_rows = [source.args[0].indices[0] for source, _ in _dma_operands(body) if source.args[0].buffer.name == "Input"]
-        assert all(isinstance(row, tir.IntImm) for row in source_rows), (iterations, source_rows)
-        assert sorted(int(row) for row in source_rows) == [32 * k for k in range(iterations)]
+        tir.stmt_functor.ir_transform(stmt, skip_limit_descriptor, collect_load, ["tir.Call", "tir.BufferLoad"])
+        return len(loads)
+
+    bound_loads = []
+
+    def collect_binding(node):
+        if isinstance(node, tir.LetStmt):
+            count = count_limit_loads(tir.Evaluate(node.value))
+            if count:
+                bound_loads.append(count)
+
+    tir.stmt_functor.post_order_visit(func.body, collect_binding)
+    assert len(bound_loads) == (2 if dynamic_min else 1)
+    assert count_limit_loads(func.body) == sum(bound_loads)
+
+    for start, stop in [(1, 1), (3, 4), (1, 4)] if dynamic_min else [(0, 0), (0, 1), (0, 4)]:
+        copies = _dma_copies_at_limit(func, (stop, start))
+        output_rows = [dest.args[0].indices[0] for _, dest in copies if dest.args[0].buffer.name == "Output"]
+        assert all(isinstance(row, tir.IntImm) for row in output_rows), (start, stop, output_rows)
+        assert sorted(int(row) for row in output_rows) == [32 * k for k in range(start, stop)]
 
 
 def _remapped_buffers(loop, mode):

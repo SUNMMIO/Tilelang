@@ -162,6 +162,65 @@ def test_gemm_final_output_preserves_activation_staging_source(tmp_path):
 
 
 @target("Sunmmio")
+def gemm_reuses_final_output_as_activation(use_view):
+    shape = (32, 32)
+    placement = T.placement.replicated()
+    layout = make_zz_layout(shape)
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        B: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        Output: T.MeshTensor(shape, placement, T.float32, layout=layout),
+    ):
+        with T.Kernel(T.mesh_ncores()):
+            reused = T.alloc_shared(shape, T.bfloat16)
+            activation = T.alloc_shared(shape, T.bfloat16)
+            weight = T.alloc_shared(shape, T.bfloat16)
+            acc = T.alloc_shared(shape, T.float32)
+            result = T.alloc_shared(shape, T.float32)
+            T.copy(A, reused)
+            T.copy(A, activation)
+            T.copy(B, weight)
+            T.gemm(reused, weight, acc, clear_accum=True)
+            T.gemm(activation, weight, acc, clear_accum=False, final_out=reused, write_final_out=True)
+            if use_view:
+                view = T.decl_buffer(shape, T.bfloat16, data=reused.data, scope="shared")
+                T.gemm(view, weight, result, clear_accum=True)
+            else:
+                T.gemm(reused, weight, result, clear_accum=True)
+            T.copy(result, Output)
+
+    return main
+
+
+@pytest.mark.parametrize("mode", ["greedy", "ilp"])
+@pytest.mark.parametrize("use_view", [False, True], ids=["same-buffer", "buffer-view"])
+def test_gemm_infers_rsram_for_reused_final_output(tmp_path, mode, use_view):
+    with tl.transform.PassContext(config={tl.PassConfigKey.TL_SUNMMIO_PIPELINE_MODE: mode}):
+        src = _lower_to_llvm(gemm_reuses_final_output_as_activation(use_view), tmp_path)
+    storage = _view_storage(src)
+    copies = list(COPY.finditer(src))
+    mmas = list(MMA.finditer(src))
+    assert len(mmas) == 6
+
+    def latest_activation_copy(mma):
+        activation = storage[mma.group(2)]
+        return next(copy for copy in reversed(copies) if copy.start() < mma.start() and storage[copy.group(2)] == activation)
+
+    for first, final, last in zip(mmas[:2], mmas[2:4], mmas[4:], strict=True):
+        output = storage[final.group(1)]
+        assert final.group(1) != final.group(4)
+        assert re.search(rf"^\s*{re.escape(output[0])} = suvm\.alloc\(\).*#suvm\.memory_space<rsram>", src, re.M)
+
+        before = latest_activation_copy(first)
+        after = latest_activation_copy(last)
+        assert storage[before.group(1)] == storage[after.group(1)] == output
+        assert before.start() < first.start() < final.start() < after.start() < last.start()
+        assert re.search(r"^\s*suvm\.sync [^\n]*\btc\b", src[final.end() : after.start()], re.M)
+
+
+@target("Sunmmio")
 def gemm_final_output_slice_kernel(partial, write_final_out):
     shape = (32, 32)
     d_shape = (64, 32) if partial else shape

@@ -216,7 +216,7 @@ def partial_parent_copy_kernel(read_lower=False, *, stages=2):
 
 
 @target("sunmmio")
-def initialized_partial_payload_kernel(observe_row=None, *, stages=2):
+def initialized_partial_payload_kernel(observe_row=None, *, stages=2, initial_extent=None):
     placement = T.placement.replicated()
     half = BLOCK[0] // 2
     output_shape = (BATCH[0] // 2, BATCH[1])
@@ -232,13 +232,18 @@ def initialized_partial_payload_kernel(observe_row=None, *, stages=2):
         Last: T.MeshTensor((half, BLOCK[1]), placement, T.bfloat16, layout=last_layout),
     ):
         with T.Kernel():
+            if initial_extent is not None:
+                limit = T.alloc_shared((256,), T.int32, scope="shared.rsram")
+                limit[0] = initial_extent
             src = T.alloc_shared(BLOCK, T.bfloat16, scope="shared.rsram")
             mx = T.alloc_shared(parent_shape, T.mxfp8, scope="shared.rsram")
             out = T.alloc_shared((half, BLOCK[1]), T.bfloat16, scope="shared.rsram")
             data, _scale = T.mx_view(mx)
             for i, j in T.Tiles(parent_shape):
                 data[i, j] = T.Cast(T.float8_e4m3fn, T.bfloat16(-3))
-            for k in T.Pipelined(4, num_stages=stages):
+            for k in T.Pipelined(limit[0] if initial_extent is not None else 4, num_stages=stages):
+                if initial_extent is not None:
+                    limit[0] = 0
                 T.copy(A[k * BLOCK[0] : (k + 1) * BLOCK[0], :], src)
                 for i, j in T.Tiles(BLOCK):
                     data[i, j] = T.Cast(T.float8_e4m3fn, src[i, j])
@@ -319,7 +324,7 @@ def gemm_consumer_kernel():
     return main
 
 
-def compile_pipeline(kernel, mode, tmp_path, monkeypatch, *, check_plan=None):
+def compile_pipeline(kernel, mode, tmp_path, monkeypatch, *, check_plan=None, check_device=None):
     problem_path = tmp_path / "problem.json"
     monkeypatch.setenv(
         "TL_SUNMMIO_PIPELINE_GRAPH_JSON" if mode == "greedy" else "TL_SUNMMIO_ILP_PROBLEM_JSON",
@@ -349,6 +354,8 @@ def compile_pipeline(kernel, mode, tmp_path, monkeypatch, *, check_plan=None):
     assert "mx_pipeline_slots" in plans[0]
     if check_plan is not None:
         check_plan(plans[0])
+    if check_device is not None:
+        check_device(artifact.device_mod)
     assert "tl.mx_pack" not in artifact.device_mod.script()
     validate_suvm_mlir_with_npuir_opt(artifact.kernel_source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
     return json.loads(problem_path.read_text()), artifact.kernel_source
@@ -456,6 +463,44 @@ def test_mx_pipeline_live_out_copies_only_written_payload_region(mode, observe_r
 
     _, source = compile_pipeline(initialized_partial_payload_kernel(observe_row), mode, tmp_path, monkeypatch, check_plan=check_live_out)
     assert source.count("suvm.unpack ") == 2
+
+
+@pytest.mark.parametrize("mode", ["greedy", "ilp"])
+@pytest.mark.parametrize("initial_extent", [3, 4], ids=["odd", "even"])
+def test_mx_pipeline_live_out_uses_entry_extent(mode, initial_extent, tmp_path, monkeypatch):
+    def check_plan(plan):
+        assert len(plan["mx_pipeline_live_out_regions"]) == 1
+
+    def check_device(mod):
+        tir = tvm.tir
+        bindings = []
+        parity_tests = []
+
+        def visit_condition(expr):
+            if isinstance(expr, tir.BufferLoad):
+                assert expr.buffer.name != "limit"
+            if isinstance(expr, tir.FloorMod):
+                parity_tests.append(expr)
+
+        def visit(node):
+            if isinstance(node, tir.LetStmt) and isinstance(node.value, tir.BufferLoad) and node.value.buffer.name == "limit":
+                bindings.append(node.var)
+            if isinstance(node, tir.IfThenElse):
+                tir.stmt_functor.post_order_visit(node.condition, visit_condition)
+
+        for func in mod.functions.values():
+            tir.stmt_functor.post_order_visit(func.body, visit)
+        (entry_extent,) = bindings
+        assert any(test.a.same_as(entry_extent) and isinstance(test.b, tir.IntImm) and int(test.b) == 2 for test in parity_tests)
+
+    compile_pipeline(
+        initialized_partial_payload_kernel(0, initial_extent=initial_extent),
+        mode,
+        tmp_path,
+        monkeypatch,
+        check_plan=check_plan,
+        check_device=check_device,
+    )
 
 
 @pytest.mark.parametrize("mode", ["greedy", "ilp"])

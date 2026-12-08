@@ -10,6 +10,7 @@
 #include "../tileview/tileview.h"
 #include "common/loop_fusion_utils.h"
 #include "common/remap_buffer_rewriter.h"
+#include "common/sunmmio_pipeline_loop_bounds.h"
 #include "sunmmio_pipeline_planning/mx_pipeline.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "sunmmio_pipeline_planning/stmt_read_write_collector.h"
@@ -982,6 +983,7 @@ private:
       pipeline_allocs.push_back(it);
     }
 
+    PipelineLoopBounds bounds(&for_node);
     auto rewriter = PipelineBodyRewriter(versioned_buffers, bank_peer_buffers,
                                          version_axis_buffers, writer_phases,
                                          reader_phases, for_node);
@@ -1103,17 +1105,20 @@ private:
       ICHECK(dispatched_epilogue.defined());
       for_body.push_back(dispatched_epilogue);
     }
-    Stmt injected = mx_slots_.Finish(SeqStmt::Flatten(for_body), op);
+    Stmt injected =
+        mx_slots_.Finish(SeqStmt::Flatten(for_body), for_node.get());
     if (uses_mx_slots && static_extent == nullptr) {
       Stmt sequential = make_sequential_fallback("runtime_short_extent", false);
-      return IfThenElse(GT(for_node->extent, Integer(max_body_iter_offset)),
-                        injected, sequential);
+      return bounds.Wrap(
+          IfThenElse(GT(for_node->extent, Integer(max_body_iter_offset)),
+                     injected, sequential));
     }
     // A dynamic loop can skip all iterations, including its prefetch prologue.
     if (static_extent == nullptr && !prologue_orders.empty()) {
-      return IfThenElse(GT(for_node->extent, Integer(0)), injected);
+      return bounds.Wrap(
+          IfThenElse(GT(for_node->extent, Integer(0)), injected));
     }
-    return injected;
+    return bounds.Wrap(injected);
   }
 
   Map<Var, Buffer> buffer_data_to_buffer_;

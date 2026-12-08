@@ -286,7 +286,9 @@ private:
 
     std::unordered_map<const VarNode *, Buffer> remapped_buffers_by_var;
     for (const auto &it : buffer_remap_) {
-      if (original_alloc_buffers_.count(it.first)) {
+      // Views of a final output share the original allocation.
+      if (original_alloc_buffers_.count(it.first) ||
+          final_output_vars_.count(it.first->data)) {
         continue;
       }
       remapped_buffers_by_var[it.second->data.get()] = it.second;
@@ -421,11 +423,8 @@ private:
           << ", final_out=" << out_shape;
       CollectOperandScope(out_region, kSunmmioScopeRSRAM);
       const Buffer &buffer = out_region->buffer;
-      if (buffer_remap_.count(buffer) &&
-          buffer_remap_[buffer].scope() != kSunmmioScopeRSRAM) {
-        // A final output must be written in RSRAM. Stage its other uses as
-        // GEMM inputs rather than staging or reading an output region.
-        buffer_remap_.Set(buffer, RemapBufferScope(buffer, kSunmmioScopeRSRAM));
+      if (buffer.scope() == "shared" || buffer.scope() == "shared.dyn") {
+        PinFinalOutputToRsram(buffer);
       }
     }
   }
@@ -667,6 +666,34 @@ private:
                   buffer->offset_factor, buffer->buffer_type);
   }
 
+  void PinFinalOutputToRsram(const Buffer &buffer) {
+    const Var &data = buffer->data;
+    final_output_vars_.insert(data);
+    const Var &mapped = var_remap_.at(data);
+    const auto *ptr_type =
+        TVM_TYPE_AS(mapped->type_annotation, PointerTypeNode);
+    if (ptr_type->storage_scope == kSunmmioScopeRSRAM) {
+      return;
+    }
+    Var rsram(data->name_hint,
+              PointerType(ptr_type->element_type, kSunmmioScopeRSRAM));
+    // Earlier GEMM operands may already have a bank-specific remap.
+    // Give every view of this allocation the same RSRAM pointer.
+    var_remap_.Set(data, rsram);
+
+    Array<Buffer> aliases;
+    for (const auto &[original, replacement] : buffer_remap_) {
+      if (original->data.same_as(data)) {
+        aliases.push_back(original);
+      }
+    }
+    for (const Buffer &alias : aliases) {
+      Buffer replacement = buffer_remap_.at(alias);
+      replacement.CopyOnWrite()->data = rsram;
+      buffer_remap_.Set(alias, replacement);
+    }
+  }
+
   bool FeedsGemmOperand(const Buffer &buffer) const {
     for (const auto &[dst, info] : buffer_source_map_) {
       if (info.src_buffer->data.same_as(buffer->data) &&
@@ -679,6 +706,15 @@ private:
 
   void PinCopySourcesToRsram() {
     for (const Buffer &buffer : copy_source_buffers_) {
+      // Reuse the pointer already installed for the final output.
+      if (final_output_vars_.count(buffer->data)) {
+        if (!buffer_remap_.count(buffer)) {
+          Buffer replacement = buffer;
+          replacement.CopyOnWrite()->data = var_remap_.at(buffer->data);
+          buffer_remap_.Set(buffer, replacement);
+        }
+        continue;
+      }
       if (buffer.scope() == kSunmmioScopeRSRAM)
         continue;
       bool inferred_scope =
@@ -716,6 +752,7 @@ private:
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       copy_source_buffers_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> gemm_operand_vars_;
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> final_output_vars_;
 
   std::set<Buffer> buffers_to_infer;
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>

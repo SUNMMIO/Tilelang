@@ -10,6 +10,7 @@
 #include "common/ast_traverser.h"
 #include "common/loop_fusion_utils.h"
 #include "common/remap_buffer_rewriter.h"
+#include "common/sunmmio_pipeline_loop_bounds.h"
 #include "common/sunmmio_pipeline_utils.h"
 #include "sunmmio_pipeline_planning/mx_pipeline.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
@@ -1362,6 +1363,7 @@ private:
       }
     }
 
+    PipelineLoopBounds bounds(&for_node);
     auto rewriter = SunmmioILPPipelineBodyRewriter(
         rewritten_buffers, runtime_buffers, banked_buffers, bank_peer_buffers,
         bank_start_phases, bank_read_delta_parities, bank_writer_phases,
@@ -1473,7 +1475,7 @@ private:
           variant.push_back(
               rewrite_stmt(pipeline_body_seq->seq[id], id, replaced_loop_var));
         }
-        return mx_slots_.Finish(SeqStmt::Flatten(variant), op);
+        return mx_slots_.Finish(SeqStmt::Flatten(variant), for_node.get());
       }
 
       PrimExpr even_base = Integer(2) * for_node->loop_var;
@@ -1513,21 +1515,22 @@ private:
             pipeline_body_seq->seq[id], id, replaced_loop_var,
             logical_iter_parity));
       }
-      return mx_slots_.Finish(SeqStmt::Flatten(variant), op);
+      return mx_slots_.Finish(SeqStmt::Flatten(variant), for_node.get());
     };
 
     if (static_extent != nullptr) {
       int steady_count_value =
           static_extent->value - steady_state_max_iter_offset;
       ICHECK_GT(steady_count_value, 0);
-      return build_pipeline_variant((steady_count_value % 2) != 0);
+      return bounds.Wrap(build_pipeline_variant((steady_count_value % 2) != 0));
     }
 
     if (!requires_parity_specialization) {
       Stmt injected = build_pipeline_variant(false);
       Stmt sequential = make_sequential_fallback("runtime_short_extent", false);
-      return IfThenElse(GT(for_node->extent, Integer(max_logical_iter_offset)),
-                        injected, sequential);
+      return bounds.Wrap(
+          IfThenElse(GT(for_node->extent, Integer(max_logical_iter_offset)),
+                     injected, sequential));
     }
 
     // Specialize the complete pipeline, including its producers, by the
@@ -1540,8 +1543,9 @@ private:
     Stmt injected =
         IfThenElse(has_even_steady_count, even_variant, odd_variant);
     Stmt sequential = make_sequential_fallback("runtime_short_extent", false);
-    return IfThenElse(GT(for_node->extent, Integer(max_logical_iter_offset)),
-                      injected, sequential);
+    return bounds.Wrap(
+        IfThenElse(GT(for_node->extent, Integer(max_logical_iter_offset)),
+                   injected, sequential));
   }
 
   Map<Var, Buffer> buffer_data_to_buffer_;
