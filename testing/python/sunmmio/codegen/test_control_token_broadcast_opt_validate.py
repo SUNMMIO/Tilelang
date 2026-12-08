@@ -3,10 +3,12 @@ import os
 import pytest
 import tilelang.testing
 from tilelang import tvm
+from tilelang.layout import make_nz_layout, make_zz_layout
 from tilelang.utils.target import determine_target
 
 from testing.python.sunmmio.common.codegen_validation import (
     assert_source_contains,
+    codegen_sunmmio_suvm_mlir,
     validate_suvm_mlir_with_npuir_opt,
     write_sunmmio_codegen_logs,
 )
@@ -235,6 +237,78 @@ def test_unit_sync_marker_prunes_link_completed_by_odma_reuse(
     assert len(sync_lines) == 2
     assert sync_lines[0] == f"suvm.sync{link_name}"
     assert sync_lines[1] == "suvm.syncodma0,odma1"
+
+
+@pytest.mark.parametrize("overlap", [False, True], ids=["independent", "overwrite-weight"])
+def test_multicast_waits_only_for_dependent_local_work(tmp_path, overlap):
+    def make_buffer(name, scope, dtype="bfloat16"):
+        data = tvm.tir.Var(f"{name}_data", tvm.ir.PointerType(tvm.ir.PrimType(dtype), scope))
+        return tvm.tir.decl_buffer((32, 32), dtype, name=name, data=data, scope=scope)
+
+    def mma(weight, clear):
+        return tvm.tir.call_intrin(
+            "handle",
+            tvm.ir.Op.get("tl.mma_sunmmio"),
+            _region(activation, 1),
+            _region(weight, 1),
+            _region(accum, 3),
+            tvm.tir.IntImm("bool", False),
+            tvm.tir.IntImm("bool", False),
+            tvm.tir.IntImm("bool", clear),
+            tvm.tir.IntImm("int32", 0),
+        )
+
+    activation = make_buffer("Activation", "shared.asram")
+    ping = make_buffer("Ping", "shared.wsram")
+    dst = ping if overlap else make_buffer("Pong", "shared.wsram")
+    accum = make_buffer("Accum", "shared.rsram", "float32")
+    weights = make_buffer("Weights", "shared.rsram")
+    copy_src = make_buffer("CopySrc", "shared.rsram")
+    copy_dst = make_buffer("CopyDst", "shared.rsram")
+    buffers = [activation, ping, accum, weights, copy_src, copy_dst]
+    if not overlap:
+        buffers.append(dst)
+    body = tvm.tir.SeqStmt(
+        [
+            tvm.tir.Evaluate(mma(ping, clear=True)),
+            tvm.tir.Evaluate(_dma(copy_src, copy_dst)),
+            tvm.tir.Evaluate(_broadcast(weights, dst, direction=1)),
+            tvm.tir.Evaluate(mma(dst, clear=False)),
+        ]
+    )
+    for buf in reversed(buffers):
+        body = tvm.tir.Allocate(buf.data, buf.dtype, buf.shape, True, tvm.tir.DeclBuffer(buf, body))
+    stmt = _with_thread_extent(body)
+    zz = make_zz_layout((32, 32))
+    nz = make_nz_layout((32, 32), [0, 1], (32, 32))
+    func = _primfunc_from_stmt(stmt).with_attr("layout_map", {activation: zz, accum: zz, weights: nz, ping: nz, dst: nz})
+    target = determine_target("Sunmmio", return_object=True)
+    mod = _resolve_transfer_units(tvm.IRModule({"main": func}), target, inject_sync=True)
+    src = codegen_sunmmio_suvm_mlir(mod)
+    [broadcast] = [line for line in mod.script().splitlines() if "T.broadcast_(" in line]
+    expected_deferred = 2 if overlap else 6  # ODMA1 can overlap in both cases.
+    assert f"tl.comm_mcast_deferred_sync={expected_deferred}" in broadcast
+    validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+    ops = src.splitlines()
+    first_mma, second_mma = [i for i, line in enumerate(ops) if "suvm.tc.mma" in line]
+    [copy] = [i for i, line in enumerate(ops) if "suvm.copy_async" in line]
+    [submit] = [i for i, line in enumerate(ops) if "suvm.mcast.submit" in line]
+    barriers = [i for i, line in enumerate(ops) if "suvm.barrier.arrive_and_wait" in line]
+    assert "unit = odma1" in ops[copy]
+    assert first_mma < copy < min(barriers) < submit < second_mma
+
+    def wait_after(start, unit):
+        return next(i for i in range(start + 1, len(ops)) if "suvm.sync" in ops[i] and unit in ops[i].strip().split()[1].split(","))
+
+    tc_wait = wait_after(first_mma, "tc")
+    assert submit < wait_after(copy, "odma1")
+    vlink_wait = wait_after(submit, "vlink")
+    assert submit < vlink_wait < min(max(barriers), second_mma)
+    if overlap:
+        assert copy < tc_wait < min(barriers)
+    else:
+        assert submit < tc_wait < second_mma
 
 
 def test_broadcast_dynamic_row_mask_uses_per_group_barrier_ids(tmp_path):

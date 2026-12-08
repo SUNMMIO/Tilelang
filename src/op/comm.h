@@ -20,6 +20,9 @@ constexpr const char *kCommBarrierMaskAttr = "tl.comm_barrier_mask";
 constexpr const char *kCommBarrierCandidateMasksAttr =
     "tl.comm_barrier_candidate_masks";
 constexpr const char *kCommMcastBatchEndAttr = "tl.comm_mcast_batch_end";
+// Local unit waits that InjectSunmmioSync proved can follow this multicast.
+constexpr const char *kCommMcastDeferredSyncAttr =
+    "tl.comm_mcast_deferred_sync";
 // A preceding multicast shares this broadcast's pre-barrier. The value is
 // the other link in the preceding batch, or zero for a single-link batch.
 constexpr const char *kCommSharedMcastBarrierAttr =

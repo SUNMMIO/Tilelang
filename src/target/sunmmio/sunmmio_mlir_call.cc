@@ -491,13 +491,15 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
 
   auto drain_pending_before_barrier =
       [&](SunmmioMlirContext::SyncUnitMask shared_link =
+              SunmmioMlirContext::kNoSyncUnits,
+          SunmmioMlirContext::SyncUnitMask deferred_units =
               SunmmioMlirContext::kNoSyncUnits) {
-        SunmmioMlirContext::SyncUnitMask pending = ctx_.PendingSyncUnits();
-        emit_sync(pending);
+        emit_sync(ctx_.PendingSyncUnits() & ~deferred_units);
         ctx_.CloseCompletedMcastEpochs(
             link_units & ~shared_link,
             type.MakeDebugLoc("multicast_post_barrier"));
-        ICHECK_EQ(ctx_.PendingSyncUnits(), SunmmioMlirContext::kNoSyncUnits)
+        ICHECK_EQ(ctx_.PendingSyncUnits() & ~deferred_units,
+                  SunmmioMlirContext::kNoSyncUnits)
             << "barrier reached with pending asynchronous operations";
       };
 
@@ -826,8 +828,16 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
         mlir::UnitAttr{});
     // The previous transfer has released its configuration slot. Its peers
     // will rendezvous at the new pre-barrier after configuring this transfer.
+    // Keep only the local work that TIR proved independent of this broadcast.
+    int64_t deferred =
+        get_int_attr(SunMMIOCallAttrKey::kMcastDeferredSync).value_or(0);
+    constexpr int64_t local_units =
+        tl::kSunmmioSyncOdma0 | tl::kSunmmioSyncOdma1 | tl::kSunmmioSyncTc;
+    ICHECK_EQ(deferred & ~local_units, 0)
+        << "only local TC and ODMA waits can be deferred past a multicast";
     drain_pending_before_barrier(
-        share_barrier ? link_mask : SunmmioMlirContext::kNoSyncUnits);
+        share_barrier ? link_mask : SunmmioMlirContext::kNoSyncUnits,
+        SunmmioMlirContext::MapSyncUnits(deferred));
     emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
                                   dynamic_participant_mask);
     if (share_barrier) {
