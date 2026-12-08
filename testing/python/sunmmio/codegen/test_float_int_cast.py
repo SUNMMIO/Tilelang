@@ -10,7 +10,7 @@ from testing.python.sunmmio.common.codegen_validation import (
 )
 
 
-def cast_kernel(dst_dtype, count=1024, vector=True, src_dtype="float32"):
+def cast_kernel(dst_dtype, count=1024, vector=True, src_dtype="float32", via_uint=False):
     shape = (1024,)
     placement = T.placement.replicated()
     layout = make_row_major(shape)
@@ -28,7 +28,10 @@ def cast_kernel(dst_dtype, count=1024, vector=True, src_dtype="float32"):
                 T.fill(b, T.cast(73, dst_dtype))
             if vector:
                 for j in T.Tiles((count,), parallel=True):
-                    b[j] = T.cast(a[j], dst_dtype)
+                    if via_uint:
+                        b[j] = T.cast(T.cast(a[j], "uint32"), dst_dtype)
+                    else:
+                        b[j] = T.cast(a[j], dst_dtype)
             else:
                 for j in T.serial(count):
                     b[j] = T.cast(a[j], dst_dtype)
@@ -50,12 +53,14 @@ def test_float_int_cast_codegen(dst_dtype, count, tmp_path):
 
 @pytest.mark.parametrize(
     "src_dtype,dst_dtype",
-    [("int32", "uint16"), ("uint32", "uint16"), ("float32", "bfloat16"), ("bfloat16", "float32")],
+    [("int32", "uint16"), ("uint32", "uint16"), ("uint32", "float32"), ("float32", "bfloat16"), ("bfloat16", "float32")],
 )
 def test_other_casts_keep_conversion_semantics(src_dtype, dst_dtype, tmp_path):
     src = codegen_sunmmio_suvm_mlir(lower_sunmmio_kernel_to_device_tir(cast_kernel(dst_dtype, src_dtype=src_dtype)))
     lowered = validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
     assert "llvm.riscv.sunmmio.vftrunc" not in lowered.stdout
+    if src_dtype == "uint32" and dst_dtype == "float32":
+        assert "llvm.riscv.sunmmio.vcvt.fp32.uint32" in lowered.stdout
     if dst_dtype == "uint16":
         assert "llvm.riscv.sunmmio.vcvt.uint16.uint32" in lowered.stdout
         assert "llvm.riscv.sunmmio.vcvt.uint16.int32" not in lowered.stdout
@@ -118,3 +123,21 @@ def test_integer_narrowing_device(src_dtype, tmp_path):
     for core in range(16):
         actual = np.fromfile(tmp_path / "outputs" / "arg1" / f"core{core}.dat", np.uint16)
         np.testing.assert_array_equal(actual, data.astype(np.uint16), err_msg=f"core {core}")
+
+
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.sunmmio_toolchain
+@pytest.mark.sunmmio_sunsim
+def test_uint32_roundtrip_device(tmp_path):
+    import numpy as np
+    import sunsim
+
+    data = np.resize(np.array([0.75, 2**31, 2**31 + 256, 2**32 - 256], dtype=np.float32), 1024)
+    expected = data.astype(np.uint32).astype(np.float32)
+    kernel = tilelang.compile(cast_kernel("float32", via_uint=True), target="sunmmio", execution_backend="sunmmio_sunsim")
+    args = dict(placement=[sunsim.R(), sunsim.R()], layout=sunsim.layout.row_major())
+    result = kernel(sunsim.Input(data, **args), sunsim.Output(data.shape, np.float32, **args), working_dir=tmp_path, timeout=120)
+    assert result.exit_code == 0
+    for core in range(16):
+        actual = np.fromfile(tmp_path / "outputs" / "arg1" / f"core{core}.dat", np.float32)
+        np.testing.assert_array_equal(actual, expected)

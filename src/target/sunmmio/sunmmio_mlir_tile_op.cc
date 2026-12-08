@@ -30,12 +30,20 @@ void BindRequiredResult(SunmmioMlirContext &ctx, const std::string &result_name,
 }
 
 mlir::Value GetTileCastOp(SunmmioMlirContext &ctx, mlir::Value src_value,
-                          const SunMMIOType &dst_type) {
+                          DataType src_dtype, const SunMMIOType &dst_type) {
   mlir::Location loc = MapMlirLoc(ctx);
   mlir::Type dst_mlir_type = MapMlirType(ctx, dst_type);
   auto tile_type = mlir::dyn_cast<mlir::suvm::TileType>(dst_mlir_type);
   ICHECK(tile_type) << "Expected SUVM tile type for tile.cast result";
   auto src_tile_type = mlir::cast<mlir::suvm::TileType>(src_value.getType());
+  if (src_dtype == DataType::UInt(32) && tile_type.getElementType().isF32()) {
+    auto unsigned_type = mlir::suvm::TileType::get(
+        src_tile_type.getShape(),
+        mlir::IntegerType::get(&ctx.mlir_ctx, 32, mlir::IntegerType::Unsigned));
+    src_value = mlir::suvm::TileBitCastOp::create(ctx.builder, loc,
+                                                  unsigned_type, src_value)
+                    .getResult();
+  }
   if (src_tile_type.getElementType().isF32() &&
       tile_type.getElementType().isInteger(32)) {
     // TIR floating-to-integer casts truncate toward zero.
@@ -263,7 +271,7 @@ SunMMIOValue SunmmioMlirTileOp::Cast(const std::string &result_name,
                                      const SunMMIOType &dst_type,
                                      DataType dst_dtype) {
   mlir::Value src_value = ctx_.LookupValue(v, "missing_tile_cast_src");
-  mlir::Value cast_value = GetTileCastOp(ctx_, src_value, dst_type);
+  mlir::Value cast_value = GetTileCastOp(ctx_, src_value, v.dtype, dst_type);
   BindRequiredResult(ctx_, result_name, cast_value, "suvm.tile.cast");
   return SunMMIOValue{dst_dtype, result_name, dst_type};
 }
