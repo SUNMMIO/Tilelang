@@ -3761,6 +3761,12 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         [&](CompareOp op, const PrimExpr &lhs_expr, const PrimExpr &rhs_expr,
             const std::optional<std::vector<int64_t>> &forced_shape,
             std::optional<DataType> operand_preferred_dtype) {
+          // A uniform predicate produces a scalar i1. Its operands have
+          // no mask lane width constraint, even for a BF16 select.
+          if (operand_preferred_dtype &&
+              !infer_tile_expr_shape(lhs_expr, state) &&
+              !infer_tile_expr_shape(rhs_expr, state))
+            operand_preferred_dtype.reset();
           SunMMIOValue lhs =
               lower_expr(lhs_expr, state, operand_preferred_dtype);
           SunMMIOValue rhs =

@@ -67,21 +67,32 @@ def test_uniform_division_in_tiles(tmp_path, dtype, operation, opcode):
         assert "arith.muli" in src and "arith.subi" in src
 
 
-def test_uniform_floor_division_keeps_width_in_bf16_select(tmp_path):
+@pytest.mark.parametrize("swap", [False, True])
+def test_uniform_floor_division_keeps_width_in_bf16_select(tmp_path, swap):
     placement = T.placement.replicated()
 
     @T.prim_func
-    def main(A: T.MeshTensor((32, 32), placement, T.bfloat16), B: T.MeshTensor((32, 32), placement, T.bfloat16), x: T.int32, y: T.int32):
+    def main(
+        A: T.MeshTensor((32, 32), placement, T.bfloat16),
+        B: T.MeshTensor((32, 32), placement, T.bfloat16),
+        x: T.int32,
+        y: T.int32,
+        z: T.int32,
+    ):
         with T.Kernel(T.mesh_ncores()):
             a = T.alloc_shared((32, 32), T.bfloat16)
             b = T.alloc_shared((32, 32), T.bfloat16)
             T.copy(A, a)
             for i, j in T.Tiles(a):
-                b[i, j] = a[i, j] + T.if_then_else(T.floordiv(x, y) == 4, T.bfloat16(1), T.bfloat16(0))
+                if swap:
+                    b[i, j] = a[i, j] + T.if_then_else(z + 1 == T.floordiv(x, y), T.bfloat16(1), T.bfloat16(0))
+                else:
+                    b[i, j] = a[i, j] + T.if_then_else(T.floordiv(x, y) == z + 1, T.bfloat16(1), T.bfloat16(0))
             T.copy(b, B)
 
     src = validate_sunmmio_codegen_with_npuir_opt(main, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
     (division,) = (line for line in src.splitlines() if "arith.floordivsi" in line)
     assert division.endswith(": i32")
     quotient = division.split("=")[0].strip()
-    assert any(f"arith.cmpi eq, {quotient}," in line and line.endswith(": i32") for line in src.splitlines())
+    assert any("arith.cmpi eq," in line and quotient in line and line.endswith(": i32") for line in src.splitlines())
+    assert not any("arith.addi" in line and line.endswith(": i16") for line in src.splitlines())
