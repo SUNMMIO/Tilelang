@@ -562,7 +562,14 @@ private:
                              ? " The unroll hint was not applied because it "
                                "only targets legalized tile loops."
                              : "");
-        return StripTileLoopAnnotations(loop);
+        Stmt fallback = StripTileLoopAnnotations(loop);
+        if (domain.size() == 1) {
+          For candidate = Downcast<For>(fallback);
+          candidate.CopyOnWrite()->annotations.Set(attr::kScalarTileReuse,
+                                                   Integer(1));
+          return candidate;
+        }
+        return fallback;
       }
       active_tileview_plan_ = plan.value();
       if (active_tileview_plan_.requires_aligned_1d_bridge) {

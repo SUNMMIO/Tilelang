@@ -32,6 +32,8 @@ constexpr const char *kTileLoopStage = "tile.loop_stage";
 // Requests a backend unroll count for the outermost materialized loop of a
 // T.Tiles scope. The frontend restricts the supported tuning factors.
 constexpr const char *kTileLoopUnroll = "tile.loop_unroll";
+// A scalar T.Tiles fallback that codegen may group by physical tile.
+constexpr const char *kScalarTileReuse = "tile.scalar_reuse";
 
 // ---- these attrs will be added / normalized by legalize_tiles_loop pass ----
 // tile.tile_size stores the chosen execution tile shape on the scope root.

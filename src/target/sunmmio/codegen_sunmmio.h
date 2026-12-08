@@ -450,6 +450,7 @@ private:
   std::vector<SunMMIOValue>
   CollectLocalVarLiveOutValues(const tir::Stmt &stmt) const;
   bool TryLowerTilesScope(const tir::ForNode *op);
+  bool TryLowerScalarTileReuse(const tir::ForNode *op);
   void EmitFor(const tir::ForNode *op);
   void EmitIf(const tir::IfThenElseNode *op);
   void EmitWhile(const tir::WhileNode *op);
