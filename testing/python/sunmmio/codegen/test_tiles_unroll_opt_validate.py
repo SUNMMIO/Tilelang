@@ -197,8 +197,15 @@ def test_rank3_tiles_unroll_includes_serial_domain_axis_only(factor, tmp_path, m
     )
 
     # The surrounding repeat loop is unannotated; b, i and j share the hint.
-    assert src.count("scf.for ") == 4
-    assert src.count("llvm.loop_annotation = #loop_annotation") == (0 if factor is None else 3)
+    lines = src.splitlines()
+    loops = [i for i, line in enumerate(lines) if line.lstrip().startswith("scf.for ")]
+    assert len(loops) == 4
+    ends = []
+    for i in loops:
+        indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
+        ends.append(next(j for j in range(i + 1, len(lines)) if lines[j].startswith(indent + "}")))
+    assert ends == sorted(ends, reverse=True)
+    assert ["llvm.loop_annotation = #loop_annotation" in lines[j] for j in ends] == [False] + [factor is not None] * 3
 
 
 def test_tiles_unroll_omission_preserves_unannotated_codegen(tmp_path, monkeypatch):
