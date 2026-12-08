@@ -131,7 +131,11 @@ private:
             return;
           }
           if (producer) {
-            legal &= !l->buffer->data.same_as(out->data) &&
+            // A slide consumes all lanes at once. A shorter vector
+            // partition of the producer cannot feed this fused operation.
+            const auto *pitch = l->buffer->shape.back().as<IntImmNode>();
+            legal &= pitch && pitch->value % lanes_ == 0 &&
+                     !l->buffer->data.same_as(out->data) &&
                      !l->buffer->data.same_as(v->data) &&
                      !l->buffer->data.same_as(right->data) &&
                      !UsesVar(l->indices[0], [&](const VarNode *var) {

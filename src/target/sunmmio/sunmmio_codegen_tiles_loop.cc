@@ -5206,7 +5206,7 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
             DataType::Int(32));
         std::vector<SunMMIOValue> live_out_values =
             collect_tile_live_out_values(state);
-        std::string iv = "%" + loop->loop_var->name_hint;
+        std::string iv = NewValueName();
         builder_->BeginFor(iv, min, upper, step, loop->annotations,
                            live_out_values);
         EnterScope();
@@ -5446,7 +5446,7 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         NewValueName(), BinaryOp::kAdd, ArithmeticFlavor::kIndex, min, extent,
         SunMMIOType{SunMMIOType::Kind::kIndex, DataType::Int(32), 1, {}},
         DataType::Int(32));
-    std::string iv = "%" + loop->loop_var->name_hint;
+    std::string iv = NewValueName();
     std::vector<SunMMIOValue> live_out_values =
         collect_tile_live_out_values(state);
     if (!live_out_values.empty()) {

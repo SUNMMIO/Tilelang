@@ -236,3 +236,27 @@ def test_slide_backing_extent_device(dtype, direction, pitches, tmp_path):
     else:
         expected[:, : width - distance] = bits[:, distance:width]
     check_device(make_backing_subregion_slide(dtype, direction, distance, pitches), bits, expected, tmp_path, dtype)
+
+
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("start", [0, 1])
+def test_rank3_slide_updates_every_row(start, tmp_path):
+    shape = (2, 2, 256)
+    placement = T.placement.replicated()
+    layout = make_row_major(shape)
+
+    @T.prim_func
+    def main(A: T.MeshTensor(shape, placement, T.float32, layout=layout), B: T.MeshTensor(shape, placement, T.float32, layout=layout)):
+        with T.Kernel():
+            a = T.alloc_shared(shape, T.float32, scope="shared.rsram")
+            b = T.alloc_shared(shape, T.float32, scope="shared.rsram")
+            T.copy(A, a)
+            T.copy(A, b)
+            T.slide_up(a[:, :, start : start + 128], b[:, :, start : start + 128], 31)
+            T.copy(b, B)
+
+    bits = np.arange(1, 1025, dtype=np.float32).reshape(shape).view(np.uint32)
+    expected = bits.copy()
+    expected[:, :, start : start + 31] = 0
+    expected[:, :, start + 31 : start + 128] = bits[:, :, start : start + 97]
+    check_device(main, bits, expected, tmp_path, "float32")

@@ -1606,7 +1606,7 @@ void CodeGenTileLangSunMMIO::EmitFor(const tir::ForNode *op) {
       NewValueName(), BinaryOp::kAdd, ArithmeticFlavor::kIndex, min, extent,
       SunMMIOType{SunMMIOType::Kind::kIndex, DataType::Int(32), 1, {}},
       DataType::Int(32));
-  std::string iv = "%" + op->loop_var->name_hint;
+  std::string iv = NewValueName();
   builder_->BeginFor(iv, min, upper, step, op->annotations,
                      local_live_out_values);
   EnterScope();

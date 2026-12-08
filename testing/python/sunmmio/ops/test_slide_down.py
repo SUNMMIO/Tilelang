@@ -124,9 +124,9 @@ def test_slide_direction():
         T.slide_down(None, None, axis=0)
 
 
-def make_forwarding(observe_shift, producer):
+def make_forwarding(observe_shift, producer, pitch=256):
     shape = (16, 256)
-    src = (32, 256)
+    src = (32, pitch)
     placement = T.placement.replicated()
 
     @T.prim_func
@@ -315,3 +315,11 @@ def test_scalar_producer_slide_device(observe_shift, producer, tmp_path):
         assert (tmp_path / "outputs" / "arg0" / f"core{core}.dat").read_bytes() == expected.tobytes()
         expected_e = shifted if observe_shift else expected
         assert (tmp_path / "outputs" / "arg1" / f"core{core}.dat").read_bytes() == expected_e.tobytes()
+
+
+@pytest.mark.parametrize("pitch", [320, 384])
+def test_forwarding_keeps_split_producer_materialized(pitch, tmp_path):
+    module = lower_sunmmio_kernel_to_device_tir(make_forwarding(False, "vector", pitch))
+    ir = codegen_sunmmio_suvm_mlir(module)
+    validate_suvm_mlir_with_npuir_opt(ir, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+    assert ir.count("suvm.tile.store") >= 3
