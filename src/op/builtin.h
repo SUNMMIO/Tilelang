@@ -336,6 +336,7 @@ TVM_DLL const Op &sunmmio_slide_block();
 TVM_DLL const Op &sunmmio_slide_region();
 TVM_DLL const Op &sunmmio_slide_window();
 TVM_DLL const Op &sunmmio_pack_even();
+TVM_DLL const Op &sunmmio_pack_odd();
 
 /*!
  * \brief tvm intrinsic for mma operation of Sunmmio target.

@@ -52,10 +52,11 @@ from a compatible producer through the slide to its consumer when its strict
 single-use and layout checks hold. Other distances use the generalized buffer
 path; this does not promise cross-stage register residency for a scan.
 
-The B06 pooling companion optimization recognizes full-row BF16 even-lane
-stores such as `out[r,j] = input[r,2*j]`. It preserves the selected BF16 bits via
-bitcast/narrowing and a contiguous store. This is not a public general shuffle
-or odd-lane packing API.
+The B06 pooling companion optimization recognizes full-row BF16 even/odd
+stores such as `out[r,j] = input[r,2*j+parity]`, for constant parity 0 or 1.
+The public `T.pack_even` and `T.pack_odd` APIs share this lowering. See
+[lane packing](lane_packing.md) for the supported contract. These operations
+are not a general shuffle API.
 
 ## Inclusive prefix sum
 

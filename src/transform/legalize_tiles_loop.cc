@@ -551,8 +551,8 @@ private:
         TilesParallelWriteChecker::Check(ffi::GetRef<For>(loop));
       }
       if (domain.size() == 1) {
-        if (auto packed = TryPackEven(loop, layout_map_, tile_processor_config_,
-                                      allocated_))
+        if (auto packed = TryPackLanes(loop, layout_map_,
+                                       tile_processor_config_, allocated_))
           return packed.value();
       }
       auto scope_loops = CollectTileLoopChain(loop);

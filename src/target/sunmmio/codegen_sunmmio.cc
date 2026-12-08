@@ -2987,6 +2987,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     return builder_->Select(NewValueName(), cond, tv, fv, tv.type, dtype);
   } else if (callee == "tl.sunmmio_slide_region" ||
              callee == "tl.sunmmio_pack_even" ||
+             callee == "tl.sunmmio_pack_odd" ||
              callee == "tl.sunmmio_slide_window") {
     auto view = [&](const PrimExpr &arg) {
       auto region = NormalizeRegionTracked(arg);
@@ -3041,7 +3042,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
       builder_->TileStore(result, dst, std::nullopt);
       return SunMMIOValue{op->dtype, "", MapType(op->dtype)};
     }
-    if (callee == "tl.sunmmio_pack_even") {
+    if (callee == "tl.sunmmio_pack_even" || callee == "tl.sunmmio_pack_odd") {
       auto src = view(op->args[1]);
       auto value = builder_->TileLoad(NewValueName(), src,
                                       MakeTileType(dtype, {2 * lanes}),
@@ -3049,9 +3050,14 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
       auto i32 = DataType::Int(32), i16 = DataType::Int(16);
       auto pairs = builder_->TileBitcast(NewValueName(), value,
                                          MakeTileType(i32, {lanes}), i32);
-      auto even = builder_->Cast(NewValueName(), pairs,
-                                 MakeTileType(i16, {lanes}), i16);
-      auto result = builder_->TileBitcast(NewValueName(), even,
+      if (callee == "tl.sunmmio_pack_odd") {
+        pairs = builder_->Binary(
+            NewValueName(), BinaryOp::kShr, ArithmeticFlavor::kUnsignedInt,
+            pairs, EvalExpr(IntImm(i32, 16)), MakeTileType(i32, {lanes}), i32);
+      }
+      auto packed = builder_->Cast(NewValueName(), pairs,
+                                   MakeTileType(i16, {lanes}), i16);
+      auto result = builder_->TileBitcast(NewValueName(), packed,
                                           MakeTileType(dtype, {lanes}), dtype);
       builder_->TileStore(result, dst, std::nullopt);
       return SunMMIOValue{op->dtype, "", MapType(op->dtype)};

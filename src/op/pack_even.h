@@ -6,8 +6,8 @@
 namespace tvm {
 namespace tl {
 Optional<tir::Stmt>
-TryPackEven(const tir::ForNode *loop, const Map<tir::Buffer, Layout> &layouts,
-            const SunmmioTileProcessorConfig &config,
-            const std::unordered_set<const tir::BufferNode *> &allocated);
+TryPackLanes(const tir::ForNode *loop, const Map<tir::Buffer, Layout> &layouts,
+             const SunmmioTileProcessorConfig &config,
+             const std::unordered_set<const tir::BufferNode *> &allocated);
 }
 } // namespace tvm

@@ -985,7 +985,8 @@ private:
       return true;
     }
     if (call->op.same_as(sunmmio_slide_region()) ||
-        call->op.same_as(sunmmio_pack_even())) {
+        call->op.same_as(sunmmio_pack_even()) ||
+        call->op.same_as(sunmmio_pack_odd())) {
       if (call->args.size() == 3)
         CollectRegionArgumentLoads(call, {0, 1, 2}, argument_loads);
       else
