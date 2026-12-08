@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Callable
 from collections.abc import Sequence
 
@@ -12,8 +13,9 @@ from tilelang.engine.param import KernelParam
 from tilelang.jit.adapter.base import BaseKernelAdapter
 from tilelang.utils.target import determine_target, target_is_sunmmio
 
-from .abi import RuntimeScalarSourceKind, SunmmioKernelABI
+from .abi import RuntimeScalarSourceKind, SunmmioKernelABI, _require_primary_prim_func
 from .libgen import (
+    SunmmioKernelArtifact,
     SunmmioLibraryGenerator,
     SunmmioSuDeckLibraryGenerator,
     SunmmioSunsimLibraryGenerator,
@@ -201,6 +203,14 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
     This adapter intentionally accepts native sunsim markers instead of wrapping
     NumPy arrays implicitly. Outputs must be passed explicitly; out_idx-based
     auto-allocation is reserved for a later runtime TensorSpec path.
+
+    For multi-chip execution, call the compiled kernel with ``group=`` and
+    ``rank_args=``. The compiled ``world_size`` must match the number of chips
+    in the group. Tuple ``rank_args[r]`` goes to ``group[r]`` and the adapter inserts
+    ``r`` at the parameter annotated with ``T.dist.RankId``. Supply the other
+    arguments in signature order. Allocate tensors on each chip in the same
+    order with ``group[r].global_tensor``. Read each output's ``result`` after
+    the group runs successfully.
     """
 
     def _make_lib_generator(self, verbose: bool) -> SunmmioSunsimLibraryGenerator:
@@ -213,19 +223,74 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
                 "Do not pass out_idx; use sunsim.Output or sunsim.Inout at the call site."
             )
 
-        def func(*args: Any, **kwargs: Any):
+        def func(*args: Any, group: Any = None, rank_args: Sequence[Sequence[Any]] | None = None, **kwargs: Any):
             sunsim = self._import_sunsim()
-            runtime_args = self._prepare_sunsim_args(args, sunsim)
             artifact = self.lib_generator.artifact
             if artifact is None:
                 raise RuntimeError(
                     "Sunmmio sunsim adapter was created without a materialized ELF artifact. "
                     "Materialize the artifact through SunmmioSunsimLibraryGenerator before constructing the adapter."
                 )
+            if group is not None or rank_args is not None:
+                if args or group is None or rank_args is None:
+                    raise ValueError("Pass both group and rank_args without positional kernel arguments for a multi-chip launch.")
+                return self._run_group(sunsim, artifact, group, rank_args, **kwargs)
+
+            runtime_args = self._prepare_sunsim_args(args, sunsim)
             kwargs.setdefault("kernel_name", artifact.runtime_kernel_name)
             return sunsim.run(elf=artifact.elf_path, args=runtime_args, **kwargs)
 
         return func
+
+    def _run_group(
+        self,
+        sunsim: Any,
+        artifact: SunmmioKernelArtifact,
+        group: Any,
+        rank_args: Sequence[Sequence[Any]],
+        *,
+        timeout: float = 600.0,
+        working_dir: str | os.PathLike[str] | None = None,
+    ) -> Any:
+        if not hasattr(sunsim, "CommGroup"):
+            raise RuntimeError("Multi-chip Sunmmio execution requires a sunsim version with CommGroup support.")
+        if not isinstance(group, sunsim.CommGroup):
+            raise TypeError("Multi-chip Sunmmio execution requires a sunsim.CommGroup.")
+
+        rank_index = self.abi.rank_id_index
+        prim_func = _require_primary_prim_func(self.ir_module)
+        world_size = int(prim_func.attrs["tl.dist.world_size"]) if prim_func.attrs and "tl.dist.world_size" in prim_func.attrs else 1
+        if world_size < 2 or rank_index is None:
+            raise ValueError("A multi-chip kernel must be compiled with world_size > 1 and a T.dist.RankId parameter.")
+        if len(group) != world_size or len(rank_args) != world_size:
+            raise ValueError(
+                f"Kernel world_size={world_size} requires {world_size} chips and argument tuples, "
+                f"got {len(group)} chips and {len(rank_args)} tuples."
+            )
+        mesh_features = {str(feature) for feature in self.target.attrs.get("mattr", ())}
+        if not {"device_mesh_nrow_4", "device_mesh_ncol_4"} <= mesh_features:
+            raise ValueError("Sunmmio CommGroup requires a 4x4 mesh on each chip.")
+
+        workdir = Path(working_dir) if working_dir is not None else None
+        device_args = []
+        for rank, values in enumerate(rank_args):
+            args = list(values)
+            args.insert(rank_index, rank)
+            self._validate_abi_arg_count(args)
+            for index, param in enumerate(self.params):
+                value = args[index]
+                if param.is_scalar():
+                    if isinstance(value, sunsim.commgroup.GlobalTensor):
+                        raise TypeError(f"Sunmmio chip {rank} argument {index} is a scalar slot, got a GlobalTensor.")
+                elif not isinstance(value, sunsim.commgroup.GlobalTensor) or value.device != rank:
+                    raise TypeError(
+                        f"Sunmmio chip {rank} argument {index} must be a GlobalTensor allocated with group[{rank}].global_tensor."
+                    )
+            device_args.append(self.abi.materialize_runtime_args(args, self._resolve_sunsim_marker_dim))
+
+        for rank, args in enumerate(device_args):
+            group[rank].compute.launch(artifact.elf_path, artifact.runtime_kernel_name, args=args)
+        return group.run(timeout=timeout, working_dir=workdir)
 
     @staticmethod
     def _import_sunsim():

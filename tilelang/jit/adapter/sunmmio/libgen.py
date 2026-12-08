@@ -27,6 +27,8 @@ SUNMMIO_CLANG_CFLAGS = (
 SUNMMIO_LDFLAGS = (
     "-fuse-ld=lld",
     "-Wl,--defsym=_su_kernarg_addr=DTCM_KERNARGS_START",
+    # CommGroup can relocate the RSRAM arena in a copy of the ELF.
+    "-Wl,--emit-relocs,--no-relax",
     "-Wl,--no-warn-mismatch,--gc-sections",
     "-lnosys",
 )
@@ -795,7 +797,10 @@ class SunmmioSunsimLibraryGenerator(SunmmioLibraryGenerator):
     ) -> Path:
         elf_path = build_dir / SUNMMIO_KERNEL_ELF_FILE
         device_linker_script = toolchain.resolve_device_ld(_target_mcpu(self.target))
-        pwln_linker_script = _write_sunsim_pwln_linker_script(build_dir / "pwln.ld")
+        linker_flags = [f"-Wl,-T,{device_linker_script}"]
+        if ".r.sram.common" not in device_linker_script.read_text(encoding="utf-8"):
+            pwln_linker_script = _write_sunsim_pwln_linker_script(build_dir / "pwln.ld")
+            linker_flags.append(f"-Wl,-T,{pwln_linker_script}")
         _run_command(
             [
                 toolchain.clangxx,
@@ -803,8 +808,7 @@ class SunmmioSunsimLibraryGenerator(SunmmioLibraryGenerator):
                 kernel_obj,
                 thunk_obj,
                 *SUNMMIO_LDFLAGS,
-                f"-Wl,-T,{device_linker_script}",
-                f"-Wl,-T,{pwln_linker_script}",
+                *linker_flags,
                 "-o",
                 elf_path,
             ],

@@ -1392,6 +1392,7 @@ define void @elem_add_kernel(ptr addrspace(4) %0) #0 !sunmmio.kernel_meta !1 {
     assert all("-flto=full" in command for command in commands)
     assert all(not flag.startswith("--sysroot=") for command in commands for flag in command)
     assert "-Wl,--defsym=_su_kernarg_addr=DTCM_KERNARGS_START" in commands[2]
+    assert "-Wl,--emit-relocs,--no-relax" in commands[2]
     assert f"-Wl,-T,{device_ld}" in commands[2]
     assert f"-Wl,-T,{tmp_path / 'pwln.ld'}" in commands[2]
     assert ".r.sram.common RSRAM_BASE" in (tmp_path / "pwln.ld").read_text(encoding="utf-8")
