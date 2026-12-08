@@ -13,7 +13,12 @@ from testing.python.sunmmio.transform.test_legalize_gemm import (
     _collect_legalize_stage_shadows,
     _copy_buf,
 )
-from testing.python.sunmmio.common.codegen_validation import validate_sunmmio_codegen_with_npuir_opt
+from testing.python.sunmmio.common.compile_pipeline import compile_test
+from testing.python.sunmmio.common.codegen_validation import (
+    codegen_sunmmio_suvm_mlir,
+    validate_sunmmio_codegen_with_npuir_opt,
+    validate_suvm_mlir_with_npuir_opt,
+)
 
 
 def snapshot_kernel(shape=(32, 32), start=(0, 0), width=32, output_dtype="float32"):
@@ -91,15 +96,14 @@ def test_snapshot_region_lowering(shape, start, width, output_dtype, tmp_path):
 
 
 @pytest.mark.parametrize("kind", ["nd", "nz", "zz", "missing", "function", "scope"])
-def test_snapshot_uses_declared_source_layout(kind):
+def test_snapshot_uses_declared_source_layout(kind, tmp_path):
     # Pass-level contract test. Deliberately vary the source layout *after*
     # inference; this does not claim every format is a legal ASRAM DMA route.
-    mod = apply_pipeline_up_to_legalize_gemm(tvm.IRModule({"main": snapshot_kernel()}), legalize=False)
     expected = {
         "nd": make_row_major((32, 32)),
         "nz": make_nz_layout((32, 32), [0, 1], [32, 32]),
         "zz": make_zz_layout((32, 32)),
-        "function": make_zz_layout((32, 32)),
+        "function": make_zz_layout((32, 64)),
         "scope": make_zz_layout((32, 32)),
     }
     seen = []
@@ -129,20 +133,42 @@ def test_snapshot_uses_declared_source_layout(kind):
             annotations,
         )
 
-    func = mod["main"]
-    mod["main"] = func.with_body(tvm.tir.stmt_functor.ir_transform(func.body, None, replace, ["tir.Block"]))
-    assert seen
-    if kind in ("function", "scope"):
-        fallback = expected["nd"] if kind == "scope" else expected["zz"]
-        mod["main"] = mod["main"].with_attr("layout_map", {seen[0]: getattr(fallback, "_layout", fallback)})
+    def set_source_layout(mod):
+        func = mod["main"]
+        mod["main"] = func.with_body(tvm.tir.stmt_functor.ir_transform(func.body, None, replace, ["tir.Block"]))
+        assert seen
+        if kind in ("function", "scope"):
+            fallback = expected["nd"] if kind == "scope" else make_zz_layout(tuple(seen[0].shape))
+            mod["main"] = mod["main"].with_attr("layout_map", {seen[0]: getattr(fallback, "_layout", fallback)})
+
+    def check_snapshot(result):
+        _, layout = snapshot_layout(result)
+        assert is_same_layout(layout, expected[kind])
+        tvm.ir.assert_structural_equal(result, tl.transform.LegalizeSunmmioGemm()(result))
+
+    if kind == "function":
+        # Move only the original source to function scope after inference.
+        # The subsequent clear and replay must agree on ZZ through LLVM.
+        program = snapshot_kernel((64, 128), (32, 64), 64)
+        _, device = compile_test(
+            program,
+            target="sunmmio",
+            test_config={
+                "SunmmioLayoutInference": {"formal_verify": set_source_layout},
+                "LegalizeSunmmioGemm": {"formal_verify": check_snapshot},
+            },
+        )
+        ir = codegen_sunmmio_suvm_mlir(device)
+        validate_suvm_mlir_with_npuir_opt(ir, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+        return
+
+    mod = apply_pipeline_up_to_legalize_gemm(tvm.IRModule({"main": snapshot_kernel()}), legalize=False)
+    set_source_layout(mod)
     if kind == "missing":
         with pytest.raises(tvm.error.InternalError, match="missing source layout"):
             tl.transform.LegalizeSunmmioGemm()(mod)
     else:
-        result = tl.transform.LegalizeSunmmioGemm()(mod)
-        _, layout = snapshot_layout(result)
-        assert is_same_layout(layout, expected[kind])
-        tvm.ir.assert_structural_equal(result, tl.transform.LegalizeSunmmioGemm()(result))
+        check_snapshot(tl.transform.LegalizeSunmmioGemm()(mod))
 
 
 @pytest.mark.parametrize("a_dtype", ["bfloat16", "custom[mxfp8]8"])
