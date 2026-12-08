@@ -267,7 +267,7 @@ from tilelang.layout import (
 
 mesh 维度解析后，对于普通、按字节存储 dtype 的静态连续 rank-1 DRAM shard，若本地有效数据不足 1024 字节，编译器会使其物理覆盖至少达到 1024 字节；全局 tensor 显式指定 compact row-major 时也适用。逻辑 shape 和有效元素数不变。如果因此调整了用户显式声明后派生的 shard 布局，编译器会输出包含 buffer 名称、逻辑长度及调整前后覆盖字节数的 warning；host 必须提供对应的每核 padding。例如 BF16 `[1536]` 沿四个 mesh 列分片，每核仍有 384 个有效元素，但使用 512 元素（1024 字节）的物理覆盖。更大的显式布局、带 stride 的 view，以及非 MeshTensor 的原始 buffer 不由此规则改写。
 
-对相同 shape 的完整 DRAM↔RSRAM buffer copy，布局推导会将带 padding 的 rank-1 row-major 覆盖传播到没有冲突约束的 RSRAM buffer，避免仅因 padding 不一致触发布局转换。普通 RSRAM 对齐要求仍为 64 字节；采用更强的 1024 字节覆盖是为了配合 DRAM 搬运。归约输出与写回等非 strict 的一维 row-major 布局请求若仅覆盖长度不同，可保留更大的覆盖范围。显式或 strict 的 SRAM 布局不被覆盖；padding 也不会成为有效计算或归约输入。
+对相同 shape 的完整 DRAM↔RSRAM buffer copy，布局推导会将带 padding 的 rank-1 row-major 覆盖传播到没有冲突约束的 RSRAM buffer，避免仅因 padding 不一致触发布局转换。普通 RSRAM 对齐要求仍为 64 字节；采用更强的 1024 字节覆盖是为了配合 DRAM 搬运。归约输出与写回等非 strict 的一维 row-major 布局请求若仅覆盖长度不同，可保留更大的覆盖范围。显式或 strict 的 SRAM 布局不被覆盖；padding 也不会成为有效计算或归约输入。同一个 RSRAM buffer 用于输入和输出拷贝时，两端 DRAM shard 需要兼容的物理覆盖。例如，144 个 FP32 元素的输入覆盖 1024 字节、输出覆盖 2048 字节时，当前后端无法生成所需的一维布局转换。
 
 显式 layout 主要用于高级场景，例如需要与外部固定数据格式对接、复现已有 layout、或调试 layout 相关问题。此时可以手动构造 layout：
 
