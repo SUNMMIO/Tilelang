@@ -18,6 +18,7 @@
 #include <tvm/arith/pattern.h>
 #include <tvm/ir/op.h>
 #include <tvm/node/structural_equal.h>
+#include <tvm/node/structural_hash.h>
 #include <tvm/runtime/logging.h>
 
 namespace tvm {
@@ -33,6 +34,33 @@ bool IsSunmmioLocalVarBuffer(const tir::Buffer &buffer) {
   }
   return buffer.scope() == "local.var";
 }
+
+// An FP32 consumer outside a foldable multiply still materializes the
+// promotion. Compare expressions structurally: two uses of a[i,j] need
+// not share a TIR node.
+class RequiredPromotions : public StmtExprVisitor {
+public:
+  std::unordered_set<PrimExpr, StructuralHash, StructuralEqual> casts;
+
+private:
+  void VisitExpr_(const CastNode *op) final {
+    if (op->dtype == DataType::Float(32) &&
+        op->value.dtype() == DataType::BFloat(16))
+      casts.insert(ffi::GetRef<PrimExpr>(op));
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const MulNode *op) final {
+    for (const PrimExpr &arg : {op->a, op->b}) {
+      const auto *cast = arg.as<CastNode>();
+      if (op->dtype == DataType::Float(32) && cast &&
+          cast->value.dtype() == DataType::BFloat(16))
+        VisitExpr(cast->value);
+      else
+        VisitExpr(arg);
+    }
+  }
+};
 
 struct TilesScopeInfo {
   const ForNode *root{nullptr};
@@ -624,6 +652,8 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     return false;
   }
 
+  RequiredPromotions required_promotions;
+  required_promotions(op->body);
   TilesScopeInfo scope;
   scope.root = op;
   scope.domain_shape =
@@ -3679,7 +3709,8 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         if (op == BinaryOp::kMul && dtype == DataType::Float(32)) {
           const auto *cast = operand.as<CastNode>();
           if (cast && cast->dtype == dtype &&
-              cast->value.dtype() == DataType::BFloat(16)) {
+              cast->value.dtype() == DataType::BFloat(16) &&
+              !required_promotions.casts.count(operand)) {
             MarkVisitedExprRoot(operand);
             return lower_expr(cast->value, state, std::nullopt);
           }

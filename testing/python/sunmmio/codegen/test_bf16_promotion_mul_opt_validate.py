@@ -31,6 +31,8 @@ def kernel(mode):
                     c[i, j] = T.Cast(T.float32, a[i, j] * b[i, j])
                 elif mode == "narrow_before":
                     c[i, j] = T.Cast(T.float32, T.Cast(T.bfloat16, a[i, j])) * b[i, j]
+                elif mode == "reused":
+                    c[i, j] = T.Cast(T.float32, a[i, j]) * b[i, j] + T.Cast(T.float32, a[i, j])
                 elif mode == "add_control":
                     c[i, j] = T.Cast(T.float32, a[i, j]) + b[i, j]
                 else:
@@ -60,3 +62,9 @@ def test_rounding_boundaries_and_operand_types(tmp_path, mode, monkeypatch):
     if mode == "bf16_product":
         # A BF16 product rounded before promotion is NOT an FP32 product.
         assert "tile<32x32xbf16> -> !suvm.tile<32x32xf32>" in src
+
+
+def test_mul_reuses_promotion_needed_by_add(tmp_path):
+    ir = validate_sunmmio_codegen_with_npuir_opt(kernel("reused"), tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+    (multiply,) = (line for line in ir.splitlines() if "suvm.tile.mulf" in line)
+    assert "bf16" not in multiply
