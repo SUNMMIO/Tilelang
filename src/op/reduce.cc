@@ -1371,8 +1371,10 @@ Stmt CumSumOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
       ICHECK(T.layout_map.count(buffer))
           << "Sunmmio cumsum requires inferred contiguous layout";
       auto *layout = T.layout_map[buffer].as<CuteLayoutNode>();
-      ICHECK(layout && layout->GetModeStride().size() == 1 &&
-             analyzer->CanProveEqual(layout->GetModeStride()[0], 1))
+      Var index("scan_index");
+      analyzer->Bind(index, Range::FromMinExtent(0, buffer->shape[0]));
+      ICHECK(layout &&
+             analyzer->CanProveEqual(layout->Forward({index})[0], index))
           << "Sunmmio cumsum requires contiguous rank-1 layout";
     }
     ICHECK(analyzer->CanProveEqual(src->shape[0], dst->shape[0]))

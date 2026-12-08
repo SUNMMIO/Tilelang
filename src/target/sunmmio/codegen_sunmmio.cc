@@ -2994,9 +2994,20 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
       MarkVisitedExprTree(row->extent);
       MarkVisitedExprTree(buffer->shape.back());
       const BufferBinding &binding = LookupBuffer(buffer);
-      ICHECK_EQ(binding.buffer_type.layout_hstride.size(), rank);
-      ICHECK(
-          analyzer.CanProveEqual(binding.buffer_type.layout_hstride.back(), 1));
+      const auto &type = binding.buffer_type;
+      ICHECK_EQ(type.layout_dim_levels.size(), rank);
+      const size_t row_modes = type.layout_dim_levels.back();
+      ICHECK_GT(row_modes, 0U);
+      ICHECK_LE(row_modes, type.layout_hstride.size());
+      ICHECK_EQ(type.layout_hshape.size(), type.layout_hstride.size());
+      PrimExpr stride = Integer(1);
+      for (size_t i = type.layout_hstride.size() - row_modes;
+           i < type.layout_hstride.size(); ++i) {
+        ICHECK(analyzer.CanProveEqual(type.layout_hstride[i], stride) ||
+               analyzer.CanProveEqual(type.layout_hshape[i], 1))
+            << "Sunmmio cumsum requires a contiguous row";
+        stride = stride * type.layout_hshape[i];
+      }
       return length->value;
     };
     int64_t length = validate(source);
