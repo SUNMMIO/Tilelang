@@ -109,7 +109,8 @@ bool CanAdaptDataAliasLayout(const tir::Buffer &source,
   for (size_t i = view->shape.size(); i > 0; --i) {
     if (!view->strides.empty() &&
         !analyzer.CanProveEqual(tir::Cast(i64, view->strides[i - 1]),
-                                view_size))
+                                view_size) &&
+        !analyzer.CanProveEqual(view->shape[i - 1], 1))
       return false;
     view_size = view_size * tir::Cast(i64, view->shape[i - 1]);
   }

@@ -81,11 +81,11 @@ def test_decl_buffer_rejects_noncompact_backing_strides(strides, tmp_path):
 
 def test_flat_sibling_layout_cannot_hide_backing_strides():
     mod = lower_sunmmio_kernel_to_device_tir(declared_flat_copy((8, 512), (1024, 1), write_to_matrix=True))
-    ((symbol, func),) = mod.functions.items()
-    # The flat alias and the backing parameter share a data variable. Put
-    # the inferred flat entry before the parameter, as can happen after lowering.
-    layouts = dict(sorted(func.attrs["global_layout_map"].items(), key=lambda item: len(item[0].shape)))
-    mod.update_func(symbol, func.with_attr("global_layout_map", layouts))
+    (func,) = mod.functions.values()
+    matrix = next(param for param in func.params if param.name == "matrix")
+    layouts = [buf for buf in func.attrs["global_layout_map"] if buf.data.same_as(matrix)]
+    assert len(layouts) == 1
+    assert tuple(int(v) for v in layouts[0].strides) == (1024, 1)
     with pytest.raises(tvm.error.InternalError, match="layout_dim_levels rank mismatch"):
         codegen_sunmmio_suvm_mlir(mod)
 
@@ -119,3 +119,25 @@ def test_decl_buffer_can_address_second_row(tmp_path):
     assert "2x512xbf16, #suvm.layout<(2, 512), (512, 1)>, #suvm.memory_space<global>" in mlir
     assert mlir.count("suvm.copy_async") == 2
     assert "suvm.transform_layout_async" not in mlir
+
+
+@pytest.mark.parametrize("singleton", [False, True])
+def test_declared_matrix_uses_backing_layout(singleton, tmp_path):
+    source_shape = (512,) if singleton else (8, 512)
+    matrix_shape = (1, 512) if singleton else (8, 512)
+    strides = (2048, 1) if singleton else (512, 1)
+    row_index = 0 if singleton else 1
+
+    @T.prim_func
+    def main(source: T.Tensor(source_shape, T.bfloat16), output: T.Tensor((512,), T.bfloat16)):
+        with (
+            T.Kernel(T.mesh_ncores()),
+            T.decl_buffer((512,), T.bfloat16, data=source.data) as _unused,
+            T.decl_buffer(matrix_shape, T.bfloat16, data=source.data, strides=strides) as matrix,
+        ):
+            row = T.alloc_shared((512,), T.bfloat16, scope="shared.rsram")
+            T.copy(matrix[row_index, 0:512], row)
+            T.copy(row, output)
+
+    ir = validate_sunmmio_codegen_with_npuir_opt(main, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+    assert ir.count("suvm.copy_async") == 2
