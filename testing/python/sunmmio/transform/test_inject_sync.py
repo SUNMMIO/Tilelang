@@ -1210,15 +1210,16 @@ def test_multicast_batch_shares_barrier_for_matching_per_core_group(horizontal_f
     assert _call_lines(mod, "T.sunmmio_sync") == ["T.sunmmio_sync(8)", "T.sunmmio_sync(24)"]
 
 
-@pytest.mark.parametrize("scope", ["serial_loop", "branch", "loop_boundary", "explicit_sync", "copy"])
+@pytest.mark.parametrize("scope", ["serial_loop", "deferred_loop", "branch", "loop_boundary", "explicit_sync", "copy"])
 def test_multicast_barrier_sharing_respects_control_and_access_boundaries(scope):
     def body(src, dst):
         first = _broadcast_regions(_region_slice(src, 1, 0, 8), _region_slice(dst, 2, 0, 8), src_core=0)
         second = _broadcast_regions(_region_slice(src, 1, 0, 8), _region_slice(dst, 2, 16, 8), src_core=0)
-        if scope in ("serial_loop", "loop_boundary"):
-            statements = tvm.tir.SeqStmt([first, second]) if scope == "serial_loop" else first
-            loop = tvm.tir.For(tvm.tir.Var("i", "int32"), 0, 4, tvm.tir.ForKind.SERIAL, statements)
-            return loop if scope == "serial_loop" else [loop, second]
+        if scope in ("serial_loop", "deferred_loop", "loop_boundary"):
+            statements = first if scope == "loop_boundary" else tvm.tir.SeqStmt([first, second])
+            annotations = {"tl.sunmmio_loop_deferred_sync": 4} if scope == "deferred_loop" else {}
+            loop = tvm.tir.For(tvm.tir.Var("i", "int32"), 0, 4, tvm.tir.ForKind.SERIAL, statements, annotations=annotations)
+            return [loop, second] if scope == "loop_boundary" else loop
         if scope == "branch":
             return tvm.tir.IfThenElse(tvm.tir.Var("cond", "bool"), tvm.tir.SeqStmt([first, second]), None)
         if scope == "explicit_sync":
@@ -1228,7 +1229,7 @@ def test_multicast_barrier_sharing_respects_control_and_access_boundaries(scope)
         return [first, copy, second]
 
     mod = _apply(tilelang.transform.ResolveSunmmioUnit()(_make_module(body)))
-    assert ("tl.comm_shared_mcast_barrier" in mod.script()) == (scope == "serial_loop")
+    assert ("tl.comm_shared_mcast_barrier" in mod.script()) == (scope in ("serial_loop", "deferred_loop"))
 
 
 def test_broadcast_without_src_core_uses_per_group_barriers():

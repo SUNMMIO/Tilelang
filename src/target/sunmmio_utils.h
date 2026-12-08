@@ -100,6 +100,9 @@ constexpr SunmmioSyncUnits kSunmmioSyncRsram = 1U << 6;
 
 // Produced by InjectSunmmioSync after proving the steady-state loop contract.
 constexpr const char *kSunmmioLoopCarriedSync = "tl.sunmmio_loop_carried_sync";
+// Local units whose entry and backedge waits were moved into the loop body.
+constexpr const char *kSunmmioLoopDeferredSync =
+    "tl.sunmmio_loop_deferred_sync";
 constexpr const char *kSunmmioCloseMcast = "tl.sunmmio_close_mcast";
 
 const char *StringifySunmmioOdmaUnit(SunmmioOdmaUnit unit);

@@ -204,7 +204,7 @@ void SunmmioMlirContext::CloseCompletedMcastEpochs(SyncUnitMask links,
 }
 
 void SunmmioMlirContext::CloseCompletedMcastsBeforeBoundary(
-    mlir::Location loc, bool close_drained_links) {
+    mlir::Location loc, bool close_drained_links, SyncUnitMask deferred_units) {
   SubmitPreparedMcasts(loc);
   SyncUnitMask completed = kNoSyncUnits;
   for (const auto *epoch : {&pending_hlink_epoch, &pending_vlink_epoch}) {
@@ -215,7 +215,7 @@ void SunmmioMlirContext::CloseCompletedMcastsBeforeBoundary(
   if (completed == kNoSyncUnits) {
     return;
   }
-  SyncUnitMask pending = PendingSyncUnits();
+  SyncUnitMask pending = PendingSyncUnits() & ~deferred_units;
   if (pending != kNoSyncUnits) {
     mlir::suvm::SyncOp::create(
         builder, loc,

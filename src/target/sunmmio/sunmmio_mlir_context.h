@@ -90,14 +90,16 @@ struct SunmmioMlirContext {
   void AddPreparedMcast(mlir::Value config, PendingMcastEpoch epoch);
   void SubmitPreparedMcasts(mlir::Location loc);
   void CloseCompletedMcastEpochs(SyncUnitMask links, mlir::Location loc);
-  void CloseCompletedMcastsBeforeBoundary(mlir::Location loc,
-                                          bool close_drained_links = false);
+  void CloseCompletedMcastsBeforeBoundary(
+      mlir::Location loc, bool close_drained_links = false,
+      SyncUnitMask deferred_units = kNoSyncUnits);
   void CompleteConsumedTileLoads(mlir::Operation *consumer);
 
   struct ForFrame {
     mlir::scf::ForOp op;
     ffi::Map<ffi::String, ffi::Any> annotations;
     SyncUnitMask carried_units{kNoSyncUnits};
+    SyncUnitMask deferred_units{kNoSyncUnits};
     std::vector<std::string> live_out_value_names;
     std::vector<mlir::Value> iter_values;
     std::vector<mlir::Value> produced_values;

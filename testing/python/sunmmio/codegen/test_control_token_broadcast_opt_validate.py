@@ -239,8 +239,20 @@ def test_unit_sync_marker_prunes_link_completed_by_odma_reuse(
     assert sync_lines[1] == "suvm.syncodma0,odma1"
 
 
-@pytest.mark.parametrize("overlap", [False, True], ids=["independent", "overwrite-weight"])
-def test_multicast_waits_only_for_dependent_local_work(tmp_path, overlap):
+@pytest.mark.parametrize(
+    "extent, fallback, conflict",
+    [
+        pytest.param(None, False, "none", id="straight-line-independent"),
+        pytest.param(None, False, "both", id="straight-line-overwrite"),
+        pytest.param(0, True, "none", id="zero-iterations"),
+        pytest.param(1, True, "none", id="one-iteration"),
+        pytest.param(3, True, "none", id="ordinary-loop-independent"),
+        pytest.param(3, True, "both", id="ordinary-loop-overwrite"),
+        pytest.param(3, True, "backedge", id="ordinary-loop-backedge-overwrite"),
+        pytest.param(3, False, "none", id="planned-loop-independent"),
+    ],
+)
+def test_multicast_waits_only_for_dependent_local_work(tmp_path, extent, fallback, conflict):
     def make_buffer(name, scope, dtype="bfloat16"):
         data = tvm.tir.Var(f"{name}_data", tvm.ir.PointerType(tvm.ir.PrimType(dtype), scope))
         return tvm.tir.decl_buffer((32, 32), dtype, name=name, data=data, scope=scope)
@@ -260,22 +272,27 @@ def test_multicast_waits_only_for_dependent_local_work(tmp_path, overlap):
 
     activation = make_buffer("Activation", "shared.asram")
     ping = make_buffer("Ping", "shared.wsram")
-    dst = ping if overlap else make_buffer("Pong", "shared.wsram")
+    dst = ping if conflict == "both" else make_buffer("Pong", "shared.wsram")
     accum = make_buffer("Accum", "shared.rsram", "float32")
     weights = make_buffer("Weights", "shared.rsram")
     copy_src = make_buffer("CopySrc", "shared.rsram")
     copy_dst = make_buffer("CopyDst", "shared.rsram")
     buffers = [activation, ping, accum, weights, copy_src, copy_dst]
-    if not overlap:
+    if dst is not ping:
         buffers.append(dst)
-    body = tvm.tir.SeqStmt(
-        [
-            tvm.tir.Evaluate(mma(ping, clear=True)),
-            tvm.tir.Evaluate(_dma(copy_src, copy_dst)),
-            tvm.tir.Evaluate(_broadcast(weights, dst, direction=1)),
-            tvm.tir.Evaluate(mma(dst, clear=False)),
-        ]
-    )
+    prologue = tvm.tir.Evaluate(mma(ping, clear=True))
+    transfers = [tvm.tir.Evaluate(_dma(copy_src, copy_dst)), tvm.tir.Evaluate(_broadcast(weights, dst, direction=1))]
+    if extent is None:
+        body = tvm.tir.SeqStmt([prologue, *transfers, tvm.tir.Evaluate(mma(dst, clear=False))])
+    else:
+        link_wait = tvm.tir.Evaluate(_unit_sync(16))
+        if fallback:
+            # A lexical scope around the link wait selects ordinary loop analysis.
+            link_wait = tvm.tir.LetStmt(tvm.tir.Var("link_wait_scope", "int32"), 0, link_wait)
+        tail = tvm.tir.Evaluate(mma(dst if conflict == "backedge" else ping, clear=False))
+        loop_body = [*transfers, link_wait, tail]
+        loop = tvm.tir.For(tvm.tir.Var("i", "int32"), 0, extent, tvm.tir.ForKind.SERIAL, tvm.tir.SeqStmt(loop_body))
+        body = tvm.tir.SeqStmt([prologue, loop, tvm.tir.Evaluate(mma(ping, clear=False))])
     for buf in reversed(buffers):
         body = tvm.tir.Allocate(buf.data, buf.dtype, buf.shape, True, tvm.tir.DeclBuffer(buf, body))
     stmt = _with_thread_extent(body)
@@ -285,13 +302,13 @@ def test_multicast_waits_only_for_dependent_local_work(tmp_path, overlap):
     target = determine_target("Sunmmio", return_object=True)
     mod = _resolve_transfer_units(tvm.IRModule({"main": func}), target, inject_sync=True)
     src = codegen_sunmmio_suvm_mlir(mod)
-    [broadcast] = [line for line in mod.script().splitlines() if "T.broadcast_(" in line]
-    expected_deferred = 2 if overlap else 6  # ODMA1 can overlap in both cases.
-    assert f"tl.comm_mcast_deferred_sync={expected_deferred}" in broadcast
     validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
 
+    tir = mod.script()
+    [broadcast] = [line for line in tir.splitlines() if "T.broadcast_(" in line]
     ops = src.splitlines()
-    first_mma, second_mma = [i for i, line in enumerate(ops) if "suvm.tc.mma" in line]
+    mma_indices = [i for i, line in enumerate(ops) if "suvm.tc.mma" in line]
+    first_mma, second_mma = mma_indices[:2]
     [copy] = [i for i, line in enumerate(ops) if "suvm.copy_async" in line]
     [submit] = [i for i, line in enumerate(ops) if "suvm.mcast.submit" in line]
     barriers = [i for i, line in enumerate(ops) if "suvm.barrier.arrive_and_wait" in line]
@@ -302,10 +319,29 @@ def test_multicast_waits_only_for_dependent_local_work(tmp_path, overlap):
         return next(i for i in range(start + 1, len(ops)) if "suvm.sync" in ops[i] and unit in ops[i].strip().split()[1].split(","))
 
     tc_wait = wait_after(first_mma, "tc")
-    assert submit < wait_after(copy, "odma1")
+    if extent != 0:
+        assert submit < wait_after(copy, "odma1")
     vlink_wait = wait_after(submit, "vlink")
-    assert submit < vlink_wait < min(max(barriers), second_mma)
-    if overlap:
+    assert submit < vlink_wait < max(barriers)
+    if extent is not None:
+        assert ("tl.sunmmio_loop_deferred_sync" in tir) == (fallback and extent > 1)
+        assert ("tl.sunmmio_loop_carried_sync" in tir) == (not fallback and extent > 1)
+        loop_begin = next(i for i, line in enumerate(ops) if "scf.for" in line)
+        last_mma = mma_indices[-1]
+        assert first_mma < loop_begin < copy < submit < second_mma < last_mma
+        assert second_mma < wait_after(second_mma, "tc") < last_mma
+        if extent > 1:
+            if conflict != "none":
+                assert copy < tc_wait < min(barriers)
+            else:
+                assert submit < tc_wait < second_mma
+                assert "tl.comm_mcast_deferred_sync=6" in broadcast
+        return
+
+    expected_deferred = 2 if conflict == "both" else 6  # ODMA1 can overlap in both cases.
+    assert f"tl.comm_mcast_deferred_sync={expected_deferred}" in broadcast
+    assert vlink_wait < second_mma
+    if conflict == "both":
         assert copy < tc_wait < min(barriers)
     else:
         assert submit < tc_wait < second_mma

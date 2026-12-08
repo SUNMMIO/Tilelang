@@ -24,12 +24,16 @@ SunmmioMlirContext::SyncUnitMask LinkUnits() {
          SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vlink);
 }
 
-void CloseMcastEpochsAtBoundary(SunmmioMlirContext *ctx, mlir::Location loc) {
+void CloseMcastEpochsAtBoundary(
+    SunmmioMlirContext *ctx, mlir::Location loc,
+    SunmmioMlirContext::SyncUnitMask deferred_units =
+        SunmmioMlirContext::kNoSyncUnits) {
   ctx->SubmitPreparedMcasts(loc);
   if (!ctx->pending_hlink_epoch && !ctx->pending_vlink_epoch) {
     return;
   }
-  SunmmioMlirContext::SyncUnitMask pending = ctx->PendingSyncUnits();
+  SunmmioMlirContext::SyncUnitMask pending =
+      ctx->PendingSyncUnits() & ~deferred_units;
   if (pending != SunmmioMlirContext::kNoSyncUnits) {
     mlir::suvm::SyncOp::create(
         ctx->builder, loc,
@@ -66,10 +70,12 @@ void VerifyPreservedEpochs(
     SunmmioMlirContext *ctx,
     const std::optional<SunmmioMlirContext::PendingMcastEpoch> &hlink,
     const std::optional<SunmmioMlirContext::PendingMcastEpoch> &vlink,
-    mlir::Location loc) {
+    mlir::Location loc,
+    SunmmioMlirContext::SyncUnitMask deferred_units =
+        SunmmioMlirContext::kNoSyncUnits) {
   ctx->SubmitPreparedMcasts(loc);
   if (!hlink && !vlink) {
-    CloseMcastEpochsAtBoundary(ctx, loc);
+    CloseMcastEpochsAtBoundary(ctx, loc, deferred_units);
     return;
   }
   ICHECK(SameEpoch(ctx->pending_hlink_epoch, hlink) &&
@@ -158,8 +164,21 @@ void SunmmioMlirFunction::BeginFor(
     const SunMMIOValue &step,
     const ffi::Map<ffi::String, ffi::Any> &annotations,
     const std::vector<SunMMIOValue> &live_out_values) {
+  SunmmioMlirContext::ForFrame frame;
+  if (auto deferred = annotations.Get(tl::kSunmmioLoopDeferredSync)) {
+    const auto *mask = deferred->as<tir::IntImmNode>();
+    constexpr int64_t local_units =
+        tl::kSunmmioSyncOdma0 | tl::kSunmmioSyncOdma1 | tl::kSunmmioSyncTc;
+    ICHECK(mask && mask->value > 0 && (mask->value & ~local_units) == 0)
+        << "invalid SunMMIO loop deferred sync plan";
+    frame.deferred_units = SunmmioMlirContext::MapSyncUnits(mask->value);
+    ICHECK_EQ(ctx_.PendingSyncUnits() & frame.deferred_units,
+              frame.deferred_units)
+        << "SunMMIO loop entry is missing deferred synchronization units";
+  }
   ctx_.CloseCompletedMcastsBeforeBoundary(
-      type_.MakeDebugLoc("multicast_post_barrier"));
+      type_.MakeDebugLoc("multicast_post_barrier"), false,
+      frame.deferred_units);
   mlir::Value lb_v =
       type_.EnsureIndex(type_.ResolveValue(lb, ctx_.builder.getIndexType()));
   mlir::Value ub_v =
@@ -194,7 +213,6 @@ void SunmmioMlirFunction::BeginFor(
     for_op->setDiscardableAttr(mlir::LLVM::getLoopAnnotationAttrName(), loop);
   }
 
-  SunmmioMlirContext::ForFrame frame;
   frame.op = for_op;
   frame.annotations = annotations;
   if (auto carried = annotations.Get(tl::kSunmmioLoopCarriedSync)) {
@@ -262,9 +280,12 @@ void SunmmioMlirFunction::EndFor() {
           frame.entry_vlink_epoch->dynamic_mask;
     }
   } else {
-    VerifyPreservedEpochs(&ctx_, frame.entry_hlink_epoch,
-                          frame.entry_vlink_epoch,
-                          type_.MakeDebugLoc("multicast_post_barrier"));
+    VerifyPreservedEpochs(
+        &ctx_, frame.entry_hlink_epoch, frame.entry_vlink_epoch,
+        type_.MakeDebugLoc("multicast_post_barrier"), frame.deferred_units);
+    ICHECK_EQ(ctx_.PendingSyncUnits() & frame.deferred_units,
+              frame.deferred_units)
+        << "SunMMIO loop backedge is missing deferred synchronization units";
   }
   ctx_.for_stack.pop_back();
   SunmmioMlirContext::PendingSyncState body_pending_sync_state =
