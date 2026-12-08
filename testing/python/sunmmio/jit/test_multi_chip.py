@@ -100,6 +100,7 @@ def test_invalid_multi_chip_arguments_do_not_register_partial_launches(mock_comp
 @pytest.fixture(params=["fresh", "disk-cache"])
 def sunsim_runtime(request, tmp_path, monkeypatch):
     from tilelang.cache import _dispatch_map
+    from tilelang.env import CacheState
 
     sunsim = pytest.importorskip("sunsim")
     if not hasattr(sunsim, "CommGroup"):
@@ -110,6 +111,7 @@ def sunsim_runtime(request, tmp_path, monkeypatch):
 
     monkeypatch.setattr(tilelang.env, "TILELANG_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(tilelang.env, "TILELANG_DISABLE_CACHE", "0")
+    monkeypatch.setattr(CacheState, "_enabled", True)
     monkeypatch.setattr(_dispatch_map["sunmmio_sunsim"], "_memory_cache", {})
     fill_by_rank.compile(world_size=2)
     _dispatch_map["sunmmio_sunsim"]._memory_cache.clear()

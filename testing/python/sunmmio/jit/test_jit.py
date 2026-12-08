@@ -113,16 +113,18 @@ def test_sunmmio_jit_projects_eliminated_public_scalar(tmp_path, monkeypatch):
 
     # Exercise the real JIT, including ABI construction; stop at the
     # independently validated SUVM interface before toolchain/ELF creation.
-    monkeypatch.setattr(SunmmioSuDeckLibraryGenerator, "compile_lib", lambda self: None)
-    monkeypatch.setattr(SunmmioSuDeckLibraryGenerator, "load_lib", lambda self, lib_path=None: None)
-    compiled = unroll_window_kernel.compile(world_size=2, bounded=True)
+    monkeypatch.setattr(SunmmioSunsimLibraryGenerator, "compile_lib", lambda self: None)
+    monkeypatch.setattr(SunmmioSunsimLibraryGenerator, "load_lib", lambda self, lib_path=None: None)
+    func = unroll_window_kernel.get_tir(world_size=2, bounded=True)
+    compiled = tilelang.compile(func, target="sunmmio", execution_backend="sunmmio_sunsim")
     abi = compiled.adapter.abi
     assert abi.public_param_names == ("rank_id", "n") and abi.device_param_names == ("rank_id",)
     assert abi.materialize_runtime_args([1, 7], lambda *_: None) == [1]
+    assert abi.requires_sucomm
     loaded = SunmmioKernelABI.from_json_dict(abi.to_json_dict())
     assert loaded == abi
     source = compiled.get_kernel_source()
-    artifact = tilelang.lower(unroll_window_kernel.get_tir(world_size=2, bounded=True), target="sunmmio")
+    artifact = tilelang.lower(func, target="sunmmio")
     assert source.strip() == artifact.kernel_source.strip()
     validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-device-validate"))
 

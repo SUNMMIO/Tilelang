@@ -65,7 +65,9 @@ def trace_suvm_control_flow(result, source, *, signal_values=None, max_loop_iter
     def execute(block, values):
         for line, body, other in block:
             lhs, op = line.split(" = ", 1) if " = " in line and line.startswith("%") else (None, line)
-            if op.startswith("^bb"):
+            # Trace the kernel protocol after runtime startup. The real
+            # SuComm control blocks and reset effects are tested on gem5.
+            if op.startswith(("^bb", "suvm.dist.signal_reset ", "suvm.dist.init ", "suvm.dist.init_wait")):
                 continue
             refs = re.findall(value_pattern, op)
             args = [] if op.startswith(("scf.for", "scf.while")) else [values[name] for name in refs]

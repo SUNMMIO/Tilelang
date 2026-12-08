@@ -302,8 +302,8 @@ def test_signal_resources_and_widths(tmp_path, kind):
         assert "] =" not in update
     else:
         assert "] =" in update
-        assert (", i64" if kind.value.endswith("memory") else ", i8") in update
-    assert ", i64" in wait if kind.value.endswith("memory") else ", i8" in wait
+        assert ", i64" in update
+    assert ", i64" in wait
 
 
 def test_multiple_peers_share_one_batch(tmp_path):

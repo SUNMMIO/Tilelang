@@ -54,6 +54,7 @@ class SunmmioKernelABI:
     # Legacy caches have no public type metadata and require all public slots.
     public_param_dtypes: tuple[str, ...] = ()
     rank_id_index: int | None = None
+    requires_sucomm: bool = False
 
     def __post_init__(self) -> None:
         if len(self.public_param_names) != self.public_arg_count:
@@ -158,6 +159,7 @@ class SunmmioKernelABI:
             public_param_names=public_signature.param_names,
             public_param_dtypes=tuple(str(param.dtype) for param in prim_func.params[: public_signature.arg_count]),
             rank_id_index=rank_index,
+            requires_sucomm=device_signature.requires_sucomm,
             device_param_names=device_signature.param_names,
             runtime_scalars=tuple(runtime_scalars),
             device_param_dtypes=device_signature.param_dtypes,
@@ -192,6 +194,7 @@ class SunmmioKernelABI:
             public_param_names=tuple(str(name) for name in data["public_param_names"]),
             public_param_dtypes=tuple(str(t) for t in data.get("public_param_dtypes", ())),
             rank_id_index=data.get("rank_id_index"),
+            requires_sucomm=data.get("requires_sucomm", False),
             device_param_names=tuple(str(name) for name in data["device_param_names"]),
             runtime_scalars=runtime_scalars,
             device_param_dtypes=tuple(str(dtype) for dtype in data["device_param_dtypes"]),
@@ -204,6 +207,7 @@ class SunmmioKernelABI:
             "public_param_names": list(self.public_param_names),
             "public_param_dtypes": list(self.public_param_dtypes),
             "rank_id_index": self.rank_id_index,
+            "requires_sucomm": self.requires_sucomm,
             "device_param_names": list(self.device_param_names),
             "device_param_dtypes": list(self.device_param_dtypes),
             "runtime_scalars": [
@@ -292,6 +296,7 @@ class _DeviceSignature:
     param_names: tuple[str, ...]
     param_dtypes: tuple[str, ...]
     rank_id_index: int | None
+    requires_sucomm: bool
 
 
 @dataclass(frozen=True)
@@ -349,7 +354,9 @@ def _read_device_signature(mod: tvm.IRModule | None) -> _DeviceSignature:
             raise ValueError(f"Unsupported Sunmmio device ABI param at index {index}: {param!r}.")
         param_names.append(param.name)
         param_dtypes.append(str(param.dtype))
+    counts = device_func.attrs.get("tl.dist.signal_counts", {}) if device_func.attrs else {}
     return _DeviceSignature(
+        requires_sucomm=any(int(count) > 0 for count in counts.values()),
         kernel_name=kernel_name,
         param_names=tuple(param_names),
         param_dtypes=tuple(param_dtypes),

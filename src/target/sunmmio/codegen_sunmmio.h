@@ -83,6 +83,9 @@ public:
   virtual void EndFunction() = 0;
   virtual void EmitReturn() = 0;
 
+  virtual void DistInit(const SunMMIOValue &heap_ctrl) = 0;
+  virtual void DistSignalReset(const SunMMIOValue &signal,
+                               const SunMMIOValue &index) = 0;
   virtual SunMMIOValue DistSignal(const std::string &name,
                                   const SunMMIOType &type) = 0;
   virtual SunMMIOValue DistBatchBegin(const std::string &name) = 0;

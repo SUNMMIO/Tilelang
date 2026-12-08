@@ -33,6 +33,9 @@ public:
   void EndFunction() final;
   void EmitReturn() final;
 
+  void DistInit(const SunMMIOValue &heap_ctrl) final;
+  void DistSignalReset(const SunMMIOValue &signal,
+                       const SunMMIOValue &index) final;
   SunMMIOValue DistSignal(const std::string &name,
                           const SunMMIOType &type) final;
   SunMMIOValue DistBatchBegin(const std::string &name) final;

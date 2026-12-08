@@ -149,6 +149,8 @@ class SunmmioKernelSuDeckAdapter(SunmmioKernelAdapter):
     """Adapter for the real Sunmmio runtime path backed by SuDeck."""
 
     def _make_lib_generator(self, verbose: bool) -> SunmmioSuDeckLibraryGenerator:
+        if self.abi.requires_sucomm:
+            raise NotImplementedError("Sunmmio inter-rank launches currently require the sunmmio_sunsim backend.")
         lib_generator = SunmmioSuDeckLibraryGenerator(self.target, self.kernel_name, verbose)
         lib_generator.update_launcher_specs(self._build_launcher_specs())
         return lib_generator
@@ -214,7 +216,7 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
     """
 
     def _make_lib_generator(self, verbose: bool) -> SunmmioSunsimLibraryGenerator:
-        return SunmmioSunsimLibraryGenerator(self.target, self.kernel_name, verbose)
+        return SunmmioSunsimLibraryGenerator(self.target, self.kernel_name, verbose, requires_sucomm=self.abi.requires_sucomm)
 
     def _convert_torch_func(self) -> Callable[..., Any]:
         if self.result_idx:
@@ -236,6 +238,8 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
                     raise ValueError("Pass both group and rank_args without positional kernel arguments for a multi-chip launch.")
                 return self._run_group(sunsim, artifact, group, rank_args, **kwargs)
 
+            if self.abi.requires_sucomm:
+                raise ValueError("Pass group and rank_args to launch a Sunmmio inter-rank kernel.")
             runtime_args = self._prepare_sunsim_args(args, sunsim)
             kwargs.setdefault("kernel_name", artifact.runtime_kernel_name)
             return sunsim.run(elf=artifact.elf_path, args=runtime_args, **kwargs)
@@ -288,9 +292,37 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
                     )
             device_args.append(self.abi.materialize_runtime_args(args, self._resolve_sunsim_marker_dim))
 
+        if self.abi.requires_sucomm:
+            # Codegen appends this address after the normal TIR device arguments.
+            for args, address in zip(device_args, self._stage_sucomm_heaps(group, sunsim), strict=True):
+                args.append(address)
         for rank, args in enumerate(device_args):
             group[rank].compute.launch(artifact.elf_path, artifact.runtime_kernel_name, args=args)
         return group.run(timeout=timeout, working_dir=workdir)
+
+    @staticmethod
+    def _stage_sucomm_heaps(group, sunsim) -> list[int]:
+        from ctypes import c_int64
+
+        import numpy as np
+
+        make_blocks = tvm.ffi.get_global_func("tl.MakeSuCommControlBlocks")
+        # The FFI transports signed integers. Preserve the full aperture bit pattern.
+        apertures = [c_int64(subdevice.north_pcie_aperture).value for rank in range(len(group)) for subdevice in group[rank].subdevices]
+        core_count = sunsim.commgroup.MESH_CORES
+
+        def blocks(rank, heaps):
+            packed = make_blocks(rank, heaps, apertures)
+            return np.frombuffer(packed, dtype=np.uint8).reshape(core_count, -1)
+
+        shape = blocks(0, [0] * len(group)).shape
+        heaps = [group[rank].global_tensor(shape, np.uint8, placement=sunsim.S16(0)) for rank in range(len(group))]
+        addresses = [heap.addr for heap in heaps]
+        if len(set(addresses)) != 1:
+            raise ValueError("SuComm heaps must share one device address. Declare tensors in matching order on every chip.")
+        for rank, heap in enumerate(heaps):
+            heap.array = blocks(rank, addresses)
+        return addresses
 
     @staticmethod
     def _import_sunsim():

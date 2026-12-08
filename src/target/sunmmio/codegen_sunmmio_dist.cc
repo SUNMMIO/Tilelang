@@ -729,9 +729,13 @@ void CodeGenTileLangSunMMIO::PrepareDistRebuilds(const StmtNode *stmt) {
         SunMMIOValue dst = view(*capture.dst, capture.dst_indices);
         builder_->DistBatchPut(batch, capture.peer, src, dst);
       }
+      auto generation = capture.generation;
+      if (generation) {
+        generation = EmitCast(generation.value(), DataType::UInt(64));
+      }
       builder_->DistBatchSignal(batch, capture.peer,
                                 dist_signals_.at(kind.name), capture.index,
-                                capture.generation);
+                                generation);
       builder_->EndIf();
     }
     dist_rebuilt_batches_.emplace(submit, batch);
@@ -806,8 +810,14 @@ void CodeGenTileLangSunMMIO::BindDistResources(const PrimFunc &func) {
     type.memory_scope =
         kind.scope == DistSignalScope::kSram ? "shared.rsram" : "global";
     type.signal_count = count.value()->value;
-    dist_signals_.emplace(kind.name,
-                          builder_->DistSignal(NewValueName(), type));
+    SunMMIOValue signal = builder_->DistSignal(NewValueName(), type);
+    dist_signals_.emplace(kind.name, signal);
+    for (int64_t member = 0; member < type.signal_count; ++member) {
+      DataType dtype = DataType::Int(32);
+      auto index =
+          builder_->ConstantInt(NewValueName(), member, MapType(dtype), dtype);
+      builder_->DistSignalReset(signal, EnsureIndex(index));
+    }
   }
 }
 
@@ -1014,7 +1024,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistWaitAny(const CallNode *op) {
       builder_->Binary(NewValueName(), BinaryOp::kAdd, ArithmeticFlavor::kIndex,
                        base, EnsureIndex(cursor), base.type, base.dtype);
   SunMMIOValue observed = builder_->DistSignalFetch(
-      NewValueName(), dist_signals_.at(kind.name), index, kind.state_dtype);
+      NewValueName(), dist_signals_.at(kind.name), index, DataType::UInt(64));
   BufferLoad snapshot_load(
       snapshot->buffer,
       {snapshot_origin + Cast(snapshot_origin.dtype(), member)});
@@ -1059,9 +1069,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
   if (op->op.same_as(tl::dist_wait_signal_())) {
     const auto &kind = RequireDistSignalKindInfo(op->args[0], "signal kind");
     MarkVisitedExprTree(op->args[0]);
-    builder_->DistSignalWait(dist_signals_.at(kind.name),
-                             EnsureIndex(EvalExpr(op->args[1])),
-                             EvalExpr(op->args[2]));
+    builder_->DistSignalWait(
+        dist_signals_.at(kind.name), EnsureIndex(EvalExpr(op->args[1])),
+        EmitCast(EvalExpr(op->args[2]), DataType::UInt(64)));
     return result;
   }
   if (dist_captures_.count(op)) {
@@ -1108,7 +1118,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
   SunMMIOValue index = EnsureIndex(EvalExpr(op->args[kind_pos + 1]));
   std::optional<SunMMIOValue> generation;
   if (kind.update_mode != DistSignalUpdateMode::kIncrement) {
-    generation = EvalExpr(op->args[kind_pos + 2]);
+    generation = EmitCast(EvalExpr(op->args[kind_pos + 2]), DataType::UInt(64));
   } else {
     MarkVisitedExprTree(op->args[kind_pos + 2]);
   }

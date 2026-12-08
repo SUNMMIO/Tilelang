@@ -29,7 +29,7 @@ class SunmmioKernelCache(KernelCache):
         key = super()._generate_key(func, out_idx, execution_backend, *args, **kwargs)
         if execution_backend == "sunmmio_sunsim":
             # Older ELFs do not have the staging symbol and relocations used by CommGroup.
-            return sha256(f"sunsim-elf-v2:{key}".encode()).hexdigest()
+            return sha256(f"sunsim-elf-v3:{key}".encode()).hexdigest()
         return key
 
     def _save_kernel_source_code_to_disk(self, kernel: JITKernel, cache_path: str, verbose: bool = False):

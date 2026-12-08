@@ -50,6 +50,15 @@ void SuvmSunmmioBuilder::BeginFunction(const std::string &name,
 void SuvmSunmmioBuilder::EndFunction() { function_->EndFunction(); }
 void SuvmSunmmioBuilder::EmitReturn() { function_->EmitReturn(); }
 
+void SuvmSunmmioBuilder::DistInit(const SunMMIOValue &heap_ctrl) {
+  dist_->Init(heap_ctrl);
+}
+
+void SuvmSunmmioBuilder::DistSignalReset(const SunMMIOValue &signal,
+                                         const SunMMIOValue &index) {
+  dist_->SignalReset(signal, index);
+}
+
 SunMMIOValue SuvmSunmmioBuilder::DistSignal(const std::string &name,
                                             const SunMMIOType &type) {
   return dist_->Signal(name, type);

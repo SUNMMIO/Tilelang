@@ -11,6 +11,7 @@
 #include "../../support/finite_width_integer.h"
 #include "../../tileview/tileview_planner_common.h"
 #include "../../transform/common/attr.h"
+#include "../../transform/dist_transform_utils.h"
 #include "../sunmmio_utils.h"
 
 #include <tvm/arith/analyzer.h>
@@ -868,8 +869,22 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
     }
   }
 
+  const auto signal_counts = f->GetAttr<ffi::Map<ffi::String, Integer>>(
+      tl::dist_transform::kDistSignalCountsAttr);
+  bool uses_dist =
+      signal_counts &&
+      std::any_of(signal_counts.value().begin(), signal_counts.value().end(),
+                  [](const auto &count) { return count.second->value > 0; });
+  DataType heap_dtype = DataType::UInt(64);
+  SunMMIOValue heap_ctrl{heap_dtype, "%sucomm_heap_ctrl", MapType(heap_dtype)};
+  if (uses_dist) {
+    args.push_back({heap_ctrl.value, heap_ctrl.type});
+  }
   builder_->BeginFunction(gvar->name_hint, args);
   BindDistResources(f);
+  if (uses_dist) {
+    builder_->DistInit(heap_ctrl);
+  }
   BindDistCaptures();
   for (const PendingExternalBuffer &pending : pending_external_buffers) {
     BindExternalBufferLayout(pending);

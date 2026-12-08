@@ -1,6 +1,7 @@
 #include "sunmmio_mlir_dist.h"
 
 #include "mlir/IR/Verifier.h"
+#include "mlir/Pass/AnalysisManager.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
 
 namespace tvm {
@@ -12,20 +13,36 @@ template <typename Op> void VerifyDistOp(Op op) {
       << "Invalid SunMMIO dist operation";
   if (auto arch = mlir::dyn_cast<mlir::suvm::ArchVerifierOpInterface>(
           op.getOperation())) {
+    mlir::ModuleAnalysisManager analyses(
+        op->template getParentWithTrait<mlir::OpTrait::IsIsolatedFromAbove>(),
+        nullptr);
     ICHECK(mlir::succeeded(arch.verifyWithDeviceArch(
-        mlir::suvm::symbolizeDeviceArch("a4e").value())))
+        mlir::suvm::symbolizeDeviceArch("a4e").value(), analyses)))
         << "SunMMIO dist operation violates A4E constraints";
   }
 }
 
 } // namespace
 
+void SunmmioMlirDist::Init(const SunMMIOValue &heap_ctrl) {
+  mlir::suvm::DistInitOp::create(ctx_.builder, type_.Loc(),
+                                 ctx_.LookupValue(heap_ctrl, "SuComm heap"));
+  mlir::suvm::DistInitWaitOp::create(ctx_.builder, type_.Loc());
+}
+
+void SunmmioMlirDist::SignalReset(const SunMMIOValue &signal,
+                                  const SunMMIOValue &index) {
+  mlir::suvm::DistSignalResetOp::create(ctx_.builder, type_.Loc(),
+                                        ctx_.LookupValue(signal, "dist signal"),
+                                        ctx_.LookupValue(index, "dist member"));
+}
+
 SunMMIOValue SunmmioMlirDist::Signal(const std::string &name,
                                      const SunMMIOType &type) {
   auto signal_type =
       mlir::cast<mlir::suvm::DistSignalType>(type_.MapType(type));
-  auto op =
-      mlir::suvm::DistSignalOp::create(ctx_.builder, type_.Loc(), signal_type);
+  auto op = mlir::suvm::DistSignalOp::create(ctx_.builder, type_.Loc(),
+                                             signal_type, mlir::IntegerAttr{});
   VerifyDistOp(op);
   ctx_.BindMLIRValue(name, op.getSignal());
   return {DataType::Handle(), name, type};

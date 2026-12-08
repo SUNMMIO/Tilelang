@@ -237,10 +237,12 @@ def test_first_ready_member_stops_remaining_fetches(tmp_path):
     assert len(fetches) == 1
 
 
-def test_flag_observation_is_zero_extended_before_unsigned_compare(tmp_path):
+def test_flag_observation_uses_i64_before_unsigned_compare(tmp_path):
     source, fetches = trace_leaf(tmp_path, expected=[200], pending=[1], observations={0: [128, 200]}, selected=0)
     assert [event[4] for event in fetches] == [128, 200]
-    assert "i8 to i32" in source and "arith.extui" in source
+    fetch = next(line for line in source.splitlines() if "suvm.dist.signal_fetch" in line)
+    assert fetch.endswith("-> i64")
+    assert "arith.cmpi uge" in source
 
 
 @pytest.mark.parametrize("expected,observed", [(2**31 + 7, 2**32 + 7), (2**32 - 1, 2**32 + 2), (2**32 - 1, 2**63 + 2)])
