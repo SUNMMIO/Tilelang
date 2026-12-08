@@ -1345,8 +1345,8 @@ CostModel::EstimateTensorCoreDelayGem5A4E(const tir::Stmt &stmt,
     } else {
       min_blk = std::max<uint64_t>(min_blk, 4);
     }
-    uint64_t gap = std::max<uint64_t>(
-        CeilDivI64(acc, act_bf16 ? 32 : 64), min_blk);
+    uint64_t gap =
+        std::max<uint64_t>(CeilDivI64(acc, act_bf16 ? 32 : 64), min_blk);
     uint64_t tile_count = 0;
     if (!CheckedMulU64(row_tiles, col_tiles, &tile_count) ||
         !CheckedMulU64(tile_count, gap, &tile_count) ||

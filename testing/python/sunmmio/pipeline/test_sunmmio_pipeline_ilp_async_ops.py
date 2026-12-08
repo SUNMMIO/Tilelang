@@ -25,9 +25,7 @@ def _async_call(op_name, *args):
     ("columns", "reduction", "clear_cycles", "accumulate_cycles"),
     [(640, 512, 357, 357), (64, 128, 45, 49)],
 )
-def test_gem5_mma_cost_with_dynamic_clear_accum(
-    columns, reduction, clear_cycles, accumulate_cycles
-):
+def test_gem5_mma_cost_with_dynamic_clear_accum(columns, reduction, clear_cycles, accumulate_cycles):
     a = tir.decl_buffer((32, reduction), "bfloat16", scope="shared.asram")
     w = tir.decl_buffer((reduction, columns), "bfloat16", scope="shared.wsram")
     c = tir.decl_buffer((32, columns), "float32", scope="shared.rsram")
@@ -39,7 +37,10 @@ def test_gem5_mma_cost_with_dynamic_clear_accum(
             _region(a, [0, 0], 1, [32, reduction]),
             _region(w, [0, 0], 1, [reduction, columns]),
             _region(c, [0, 0], 3, [32, columns]),
-            False, False, clear, 0,
+            False,
+            False,
+            clear,
+            0,
         )
         stmt = tir.BlockRealize([], True, tir.Block([], [], [], "mma", mma))
         return estimate_cost(1, stmt, "gem5_a4e_2026", True)
