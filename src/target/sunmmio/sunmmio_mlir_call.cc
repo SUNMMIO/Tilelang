@@ -477,13 +477,11 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
       SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::hlink) |
       SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vlink);
   auto emit_sync = [&](SunmmioMlirContext::SyncUnitMask requested_units) {
-    const auto pending = ctx_.PendingSyncUnits();
-    if ((pending & requested_units) == 0) {
+    SunmmioMlirContext::SyncUnitMask units_mask =
+        requested_units & ctx_.PendingSyncUnits();
+    if (units_mask == SunmmioMlirContext::kNoSyncUnits) {
       return;
     }
-    // A planned barrier or ODMA config reuse may already have synchronized a
-    // link. NPU-IR rejects synchronizing an idle link, even in a mixed mask.
-    const auto units_mask = requested_units & (pending | ~link_units);
     mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
     mlir::suvm::SyncOp::create(
         ctx_.builder, type.MakeDebugLoc("sunmmio_sync"),

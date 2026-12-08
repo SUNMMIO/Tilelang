@@ -49,6 +49,7 @@
 #include "../op/utils.h"
 #include "../target/sunmmio_utils.h"
 #include "common/mx_view.h"
+#include "common/sunmmio_lowered_alias.h"
 #include "common/sunmmio_physical_region.h"
 
 namespace tvm {
@@ -539,6 +540,7 @@ struct UnitAccess {
   SunmmioSyncUnits units{kSunmmioSyncNone};
   SunmmioSyncUnits resource_units{kSunmmioSyncNone};
   PrimExpr extra_byte_offset;
+  const CallNode *shift_identity{nullptr};
 };
 
 bool SameUnitAccess(const UnitAccess &lhs, const UnitAccess &rhs) {
@@ -551,7 +553,8 @@ bool SameUnitAccess(const UnitAccess &lhs, const UnitAccess &rhs) {
          ((!lhs.extra_byte_offset.defined() &&
            !rhs.extra_byte_offset.defined()) ||
           (lhs.extra_byte_offset.defined() && rhs.extra_byte_offset.defined() &&
-           StructuralEqual()(lhs.extra_byte_offset, rhs.extra_byte_offset)));
+           StructuralEqual()(lhs.extra_byte_offset, rhs.extra_byte_offset))) &&
+         lhs.shift_identity == rhs.shift_identity;
 }
 
 void AppendUniqueAccess(std::vector<UnitAccess> *accesses,
@@ -567,12 +570,18 @@ void AppendUniqueAccess(std::vector<UnitAccess> *accesses,
 bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
                              const MXViewMap &views,
                              arith::Analyzer *analyzer) {
+  if (!MXStorageRoot(lhs.buffer, views)
+           .same_as(MXStorageRoot(rhs.buffer, views))) {
+    return false;
+  }
+  if (SunmmioLoweredShiftIdentitiesDiffer(lhs.shift_identity,
+                                          rhs.shift_identity)) {
+    return true;
+  }
+
   auto left = views.find(lhs.buffer->data.get());
   auto right = views.find(rhs.buffer->data.get());
   if (left != views.end() || right != views.end()) {
-    if (!MXStorageRoot(lhs.buffer, views)
-             .same_as(MXStorageRoot(rhs.buffer, views)))
-      return false;
     if (left == views.end() || right == views.end())
       return true;
     auto normalize_field = [&](const UnitAccess &access,
@@ -926,14 +935,16 @@ private:
   MakeRegionAccess(const BufferRegion &region, bool write,
                    AccessProducerKind kind, SunmmioSyncUnits units,
                    PrimExpr extra_byte_offset = PrimExpr(),
-                   SunmmioSyncUnits resource_units = kSunmmioSyncNone) {
+                   SunmmioSyncUnits resource_units = kSunmmioSyncNone,
+                   const CallNode *shift_identity = nullptr) {
     return {region->buffer,
             region->region,
             write,
             kind,
             units,
             resource_units == kSunmmioSyncNone ? units : resource_units,
-            std::move(extra_byte_offset)};
+            std::move(extra_byte_offset),
+            shift_identity};
   }
 
   static SunmmioSyncUnits OdmaUnits(const CallNode *call) {
@@ -963,9 +974,10 @@ private:
         ICHECK_GE(call->args.size(), 3U);
         source_offset = call->args[2];
       }
-      accesses->push_back(
-          MakeRegionAccess(NormalizeToBufferRegion(call->args[0]), false,
-                           AccessProducerKind::kAsync, units, source_offset));
+      accesses->push_back(MakeRegionAccess(
+          NormalizeToBufferRegion(call->args[0]), false,
+          AccessProducerKind::kAsync, units, source_offset, kSunmmioSyncNone,
+          SunmmioLoweredShiftIdentity(call, source_offset)));
       accesses->push_back(
           MakeRegionAccess(NormalizeToBufferRegion(call->args[1]), true,
                            AccessProducerKind::kAsync, units));
@@ -1016,7 +1028,9 @@ private:
       accesses->push_back(MakeRegionAccess(
           NormalizeToBufferRegion(call->args[kBroadcastArgSrc]), false,
           AccessProducerKind::kAsync, units,
-          call->args[kBroadcastArgSrcOffsetByte], sending_odma));
+          call->args[kBroadcastArgSrcOffsetByte], sending_odma,
+          SunmmioLoweredShiftIdentity(call,
+                                      call->args[kBroadcastArgSrcOffsetByte])));
       accesses->push_back(MakeRegionAccess(
           NormalizeToBufferRegion(call->args[kBroadcastArgDst]), true,
           AccessProducerKind::kAsync, units, PrimExpr(), sending_odma));

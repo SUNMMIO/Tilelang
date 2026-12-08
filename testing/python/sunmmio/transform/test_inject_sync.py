@@ -46,17 +46,34 @@ def _region_at(buffer, access, row, col, rows=32, cols=32):
     )
 
 
-def _broadcast(src, dst, *, direction=0, mask=15, src_core=None):
+def _broadcast(
+    src,
+    dst,
+    *,
+    direction=0,
+    mask=15,
+    src_offset_byte=0,
+    src_core=None,
+):
     return _broadcast_regions(
         _region(src, 1),
         _region(dst, 2),
         direction=direction,
         mask=mask,
+        src_offset_byte=src_offset_byte,
         src_core=src_core,
     )
 
 
-def _broadcast_regions(src_region, dst_region, *, direction=0, mask=15, src_core=None):
+def _broadcast_regions(
+    src_region,
+    dst_region,
+    *,
+    direction=0,
+    mask=15,
+    src_offset_byte=0,
+    src_core=None,
+):
     args = [
         src_region,
         dst_region,
@@ -65,7 +82,7 @@ def _broadcast_regions(src_region, dst_region, *, direction=0, mask=15, src_core
         mask if isinstance(mask, tvm.tir.PrimExpr) else tvm.tir.IntImm("int64", mask),
         tvm.tir.IntImm("int64", -1),
         mask if isinstance(mask, tvm.tir.PrimExpr) else tvm.tir.IntImm("int64", mask),
-        tvm.tir.IntImm("int32", 0),
+        tvm.tir.IntImm("int32", src_offset_byte),
     ]
     if src_core is not None:
         args.append(src_core if isinstance(src_core, tvm.tir.PrimExpr) else tvm.tir.IntImm("int32", src_core))
@@ -228,6 +245,50 @@ def _make_same_buffer_offset_module(src_offset_byte, *, stage_stride=None):
             _dma_regions(
                 region(source, 1, 0),
                 region(backing, 2, 1),
+                unit="odma0",
+            ),
+        ]
+    )
+    for buffer in reversed([source, backing, sink]):
+        body = tvm.tir.DeclBuffer(buffer, body)
+    function = (
+        tvm.tir.PrimFunc([source_data, backing_data, sink_data], body)
+        .with_attr("global_symbol", "main")
+        .with_attr("tir.is_global_func", True)
+    )
+    return tvm.tir.transform.BindTarget(_target())(tvm.IRModule({"main": function}))
+
+
+def _make_shifted_broadcast_version_module():
+    source_data = _pointer_var("source", scope="global")
+    backing_data = _pointer_var("backing")
+    sink_data = _pointer_var("sink", scope="shared.asram")
+    source = tvm.tir.decl_buffer((1, 32, 32), "bfloat16", name="source", data=source_data, scope="global")
+    backing = tvm.tir.decl_buffer((2, 32, 32), "bfloat16", name="backing", data=backing_data, scope="shared.rsram")
+    sink = tvm.tir.decl_buffer((1, 32, 32), "bfloat16", name="sink", data=sink_data, scope="shared.asram")
+
+    def region(buffer, access, stage):
+        return tvm.tir.call_intrin(
+            "handle",
+            tvm.ir.Op.get("tl.tileop.region"),
+            tvm.tir.BufferLoad(buffer, [stage, 0, 0]),
+            tvm.tir.IntImm("int32", access),
+            tvm.tir.IntImm("int32", 1),
+            tvm.tir.IntImm("int32", 32),
+            tvm.tir.IntImm("int32", 32),
+        )
+
+    body = tvm.tir.SeqStmt(
+        [
+            _broadcast_regions(
+                region(backing, 1, 1),
+                region(sink, 2, 0),
+                src_offset_byte=1024,
+                src_core=0,
+            ),
+            _dma_regions(
+                region(source, 1, 0),
+                region(backing, 2, 0),
                 unit="odma0",
             ),
         ]
@@ -406,10 +467,10 @@ def test_physical_view_elem_offset_controls_overlap(second_offset, expected_sync
     "second_offset,expected_syncs",
     [
         (1024, ["T.sunmmio_sync(2)"]),
-        (1536, []),
+        (1536, ["T.sunmmio_sync(2)"]),
     ],
 )
-def test_dma_source_byte_offset_controls_physical_overlap(second_offset, expected_syncs):
+def test_dma_source_shift_identity_follows_npuir_alias_contract(second_offset, expected_syncs):
     result = _apply(
         _make_physical_view_module(
             second_offset,
@@ -429,6 +490,15 @@ def test_dma_source_byte_offset_controls_physical_overlap(second_offset, expecte
 def test_dma_source_byte_offset_shifts_regions_of_same_buffer(src_offset_byte, expected_syncs):
     result = _apply(_make_same_buffer_offset_module(src_offset_byte))
     assert _call_lines(result, "T.sunmmio_sync") == expected_syncs
+
+
+def test_shifted_broadcast_waits_before_disjoint_version_write():
+    result = _apply(_make_shifted_broadcast_version_module())
+    lines = result.script().splitlines()
+    broadcast = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
+    sync = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(8)" in line)
+    dma = next(i for i, line in enumerate(lines) if "T.dma_copy" in line)
+    assert broadcast < sync < dma
 
 
 def test_noninjective_stride_keeps_wait_for_logically_disjoint_regions():
@@ -568,9 +638,13 @@ def test_mx_compound_write_is_synchronized_before_async_consumer():
 
 @pytest.mark.parametrize(
     "scale_offset,source_offset,expected_syncs",
-    [(4096, 64, []), (0, 0, ["T.sunmmio_sync(1)"])],
+    [
+        (4096, 0, []),
+        (4096, 64, ["T.sunmmio_sync(1)"]),
+        (0, 0, ["T.sunmmio_sync(1)"]),
+    ],
 )
-def test_mx_fields_use_layout_offsets_for_alias_analysis(scale_offset, source_offset, expected_syncs):
+def test_mx_fields_follow_shift_and_component_alias_order(scale_offset, source_offset, expected_syncs):
     make_cute = tvm.ffi.get_global_func("tl.make_cute_layout")
 
     def i32(value):
