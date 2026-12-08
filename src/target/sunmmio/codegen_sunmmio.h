@@ -37,6 +37,10 @@ constexpr const char *kTransB = "trans_b";
 constexpr const char *kParticipantMask = "participant_mask";
 constexpr const char *kCandidateMasks = "candidate_masks";
 constexpr const char *kBarrierMaskKey = "barrier_mask_key";
+constexpr const char *kHasLaneMask = "has_lane_mask";
+constexpr const char *kHasDynamicParticipantMask =
+    "has_dynamic_participant_mask";
+constexpr const char *kMcastBatchEnd = "mcast_batch_end";
 constexpr const char *kSyncUnits = "sync_units";
 } // namespace SunMMIOCallAttrKey
 
@@ -426,7 +430,8 @@ private:
                               int64_t byte_offset = 0,
                               bool use_layout_covered_shape = false,
                               bool preserve_region_rank = false,
-                              bool allow_rank3 = true);
+                              bool allow_rank3 = true,
+                              bool exact_device_lib_region = false);
   SunMMIOValue EmitLoad(const tir::Buffer &buffer,
                         const ffi::Array<PrimExpr> &indices);
   void EmitStore(const tir::Buffer &buffer, const ffi::Array<PrimExpr> &indices,
