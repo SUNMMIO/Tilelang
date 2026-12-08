@@ -59,7 +59,7 @@ def test_allgather_destination_may_be_operand_sram(tmp_path, operand, explicit, 
     assert "suvm.tc.mma" in source
 
 
-def infer_gather_scope(src_scope="global", dst_scope="shared", address_scope=None, address_part="min"):
+def infer_gather_scope(src_scope="global", dst_scope="shared", address_scope=None, address_part="min", direction=1):
     """Pass-level input: a write descriptor may itself contain a real read."""
     tir = tvm.tir
     src = tir.decl_buffer((128, 32), "bfloat16", name="src", scope=src_scope)
@@ -76,7 +76,7 @@ def infer_gather_scope(src_scope="global", dst_scope="shared", address_scope=Non
         tvm.ir.Op.get("tl.tileop.comm_allgather"),
         region(src[0, 0], "r", 128, 32),
         region(dst[start, 0], "w", extent, 32),
-        1,
+        direction,
         0,
         0,
         0,
@@ -105,3 +105,53 @@ def test_destination_address_reads_still_checked(address_part):
     # Skipping the descriptor's outer BufferLoad must not skip its index reads.
     with pytest.raises(tvm.error.InternalError, match="Invalid scope shared.asram"):
         infer_gather_scope(dst_scope="shared.wsram", address_scope="shared.asram", address_part=address_part)
+
+
+@pytest.mark.parametrize("scope", ["shared.asram", "shared.wsram"])
+def test_full_mesh_requires_readable_destination(scope):
+    with pytest.raises(tvm.error.InternalError, match="Full-mesh AllGather"):
+        infer_gather_scope(dst_scope=scope, direction=2)
+
+
+@pytest.mark.sunmmio_closed_runtime
+def test_gathered_panel_supplies_both_operand_banks(tmp_path):
+    import numpy as np
+    import sunsim
+
+    mx = "custom[mxfp8]8"
+    full, shard = (32, 512), (32, 128)
+    placement = T.placement.replicated()
+
+    @T.prim_func
+    def main(
+        Old: T.MeshTensor(full, placement, mx, layout=make_mxzz_layout(full, dtype=mx)),
+        New: T.MeshTensor(shard, placement, mx, layout=make_mxzz_layout(shard, dtype=mx)),
+        Out: T.MeshTensor((32, 32), placement, T.float32),
+    ):
+        with T.Kernel(T.mesh_ncores()):
+            panel = T.alloc_shared(full, mx)
+            weights = T.alloc_shared(full, mx)
+            acc = T.alloc_shared((32, 32), T.float32)
+            T.copy(Old, panel)
+            T.copy(Old, weights)
+            T.gemm(panel, weights, acc, transpose_B=True, clear_accum=True)
+            T.comm.all_gather(New, panel, direction="horizontal", axis=1)
+            T.gemm(panel, panel, acc, transpose_B=True, clear_accum=False)
+            T.copy(acc, Out)
+
+    with tvm.target.Target(determine_target("sunmmio", return_object=True)):
+        program = tilelang.compile(main, target="sunmmio", execution_backend="sunmmio_sunsim")
+    replicated = [sunsim.R(), sunsim.R()]
+    args = dict(placement=replicated, layout=sunsim.layout.blockwise(scale_dim=1), quant="mxfp8", scale_axis=1)
+    result = program(
+        sunsim.Input(np.ones(full, dtype=np.float32), **args),
+        sunsim.Input(np.full(shard, 2, dtype=np.float32), **args),
+        sunsim.Output((32, 32), np.float32, placement=replicated, layout=sunsim.layout.blockwise()),
+        working_dir=tmp_path,
+        timeout=180,
+    )
+    assert result.exit_code == 0
+    output = program.adapter.abi.device_param_names.index("Out")
+    for core in range(16):
+        values = np.fromfile(tmp_path / "outputs" / f"arg{output}" / f"core{core}.dat", np.float32).reshape(32, 32)
+        np.testing.assert_array_equal(values, 512 * (1 + 2 * 2))
