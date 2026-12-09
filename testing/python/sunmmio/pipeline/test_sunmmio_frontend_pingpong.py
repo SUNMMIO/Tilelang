@@ -45,18 +45,10 @@ def _mma(source, weight, accumulator, row):
 
 def _make_banked_pipeline(bank):
     source = tir.decl_buffer((8, 16), "bfloat16", name="source")
-    weight = tir.decl_buffer(
-        (16, 1), "bfloat16", name="weight", scope="shared.wsram"
-    )
-    accumulator = tir.decl_buffer(
-        (8, 1), "float32", name="accumulator", scope="shared.rsram"
-    )
-    staging = tir.decl_buffer(
-        (1, 16), "bfloat16", name="staging", scope="shared.rsram"
-    )
-    scratch = tir.decl_buffer(
-        (1, 16), "bfloat16", name="scratch", scope="shared.asram"
-    )
+    weight = tir.decl_buffer((16, 1), "bfloat16", name="weight", scope="shared.wsram")
+    accumulator = tir.decl_buffer((8, 1), "float32", name="accumulator", scope="shared.rsram")
+    staging = tir.decl_buffer((1, 16), "bfloat16", name="staging", scope="shared.rsram")
+    scratch = tir.decl_buffer((1, 16), "bfloat16", name="scratch", scope="shared.asram")
     k = tir.Var("k", "int32")
     body = tir.SeqStmt(
         [
@@ -165,9 +157,7 @@ def test_alloc_shared_rejects_invalid_bank(bank):
         @T.prim_func
         def main():
             with T.Kernel(1):
-                scratch = T.alloc_shared(
-                    (32,), T.bfloat16, scope="shared.asram", bank=bank
-                )
+                scratch = T.alloc_shared((32,), T.bfloat16, scope="shared.asram", bank=bank)
                 scratch[0] = T.bfloat16(1)
 
 
@@ -188,9 +178,7 @@ def test_alloc_shared_rejects_bool_bank():
         @T.prim_func
         def main():
             with T.Kernel(1):
-                scratch = T.alloc_shared(
-                    (32,), "bool", scope="shared.asram", bank="ping"
-                )
+                scratch = T.alloc_shared((32,), "bool", scope="shared.asram", bank="ping")
                 scratch[0] = True
 
 
@@ -214,18 +202,10 @@ def test_frontend_bank_constrains_ilp(bank, phase, tmp_path):
         planned = tl.transform.SunmmioPipelinePlanningILP(debug=False)(mod)
         injected = tl.transform.InjectSunmmioPipelineILP()(planned)
 
-    flows = [
-        flow
-        for flow in json.loads(problem_path.read_text(encoding="utf-8"))["flows"]
-        if flow["buffer_name"] == "scratch"
-    ]
+    flows = [flow for flow in json.loads(problem_path.read_text(encoding="utf-8"))["flows"] if flow["buffer_name"] == "scratch"]
     assert flows
     assert {flow["phase_anchor"] for flow in flows} == {phase}
-    solved = [
-        flow
-        for flow in json.loads(solution_path.read_text(encoding="utf-8"))["flows"]
-        if flow["buffer_name"] == "scratch"
-    ]
+    solved = [flow for flow in json.loads(solution_path.read_text(encoding="utf-8"))["flows"] if flow["buffer_name"] == "scratch"]
     assert solved
     assert {flow["start_bank"] for flow in solved} == {bank}
     assert _physical_banks(injected["main"]) == {
@@ -245,15 +225,11 @@ def test_frontend_bank_constrains_greedy(bank, phase):
     loops = []
     tir.stmt_functor.post_order_visit(
         planned["main"].body,
-        lambda node: loops.append(node)
-        if isinstance(node, tir.For) and node.annotations.get("tl.sunmmio.pipeline.applied")
-        else None,
+        lambda node: loops.append(node) if isinstance(node, tir.For) and node.annotations.get("tl.sunmmio.pipeline.applied") else None,
     )
     assert len(loops) == 1
     writer_phases = loops[0].annotations["runtime_bank_writer_phases"]
-    scratch_phases = next(
-        per_command for buffer, per_command in writer_phases.items() if buffer.name == "scratch"
-    )
+    scratch_phases = next(per_command for buffer, per_command in writer_phases.items() if buffer.name == "scratch")
     assert {int(value) for value in scratch_phases.values()} == {phase}
     assert _physical_banks(injected["main"]) == {
         "scratch_ping": "ping",

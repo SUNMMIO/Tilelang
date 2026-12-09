@@ -78,10 +78,7 @@ def alloc_shared(
             raise ValueError("bank does not support dtype='bool'")
         scope = "shared"
     if bank is not None and scope not in ("shared.asram", "shared.wsram"):
-        raise ValueError(
-            "bank requires scope='shared.asram' or scope='shared.wsram', "
-            f"but got scope={scope!r}"
-        )
+        raise ValueError(f"bank requires scope='shared.asram' or scope='shared.wsram', but got scope={scope!r}")
     buffer = T.alloc_buffer(_resolve_allocation_shape(shape), dtype, scope=scope)
     if bank is not None:
         block_attr({"tl.sunmmio_alloc_ping_pong": {buffer.data: bank}})
