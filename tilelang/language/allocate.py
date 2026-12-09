@@ -50,22 +50,42 @@ def _resolve_allocation_shape(shape: ShapeType | PrimExpr | int) -> ShapeType | 
     return tuple(resolved_shape) if isinstance(shape, tuple) else resolved_shape
 
 
-def alloc_shared(shape: ShapeType, dtype: DType, scope="shared.dyn") -> Buffer:
+def alloc_shared(
+    shape: ShapeType,
+    dtype: DType,
+    scope="shared.dyn",
+    bank: Literal["ping", "pong"] | None = None,
+) -> Buffer:
     """Allocate a shared memory buffer for inter-thread communication.
 
     Args:
         shape (tuple): The shape of the buffer to allocate
         dtype (str): The data type of the buffer (e.g., 'float32', 'int32')
-        scope (str, optional): The memory scope. Defaults to "shared.dyn"
+        scope (str, optional): The memory scope. Defaults to "shared.dyn".
+        bank (str, optional): Select the physical ping or pong bank for an
+            explicit SunMMIO ASRAM/WSRAM allocation. For a pipeline-versioned
+            buffer, this selects the bank used by logical iteration zero.
 
     Returns:
         T.Buffer: A TVM buffer object allocated in shared memory
     """
+    if bank is not None and bank not in ("ping", "pong"):
+        raise ValueError(f"invalid SunMMIO SRAM bank: {bank}")
     if dtype == "bool":
         # lei: This is a hack to handle bool type.
         # Because tilelang's merge smem pass cannot merge bool type currently.
+        if bank is not None:
+            raise ValueError("bank does not support dtype='bool'")
         scope = "shared"
-    return T.alloc_buffer(_resolve_allocation_shape(shape), dtype, scope=scope)
+    if bank is not None and scope not in ("shared.asram", "shared.wsram"):
+        raise ValueError(
+            "bank requires scope='shared.asram' or scope='shared.wsram', "
+            f"but got scope={scope!r}"
+        )
+    buffer = T.alloc_buffer(_resolve_allocation_shape(shape), dtype, scope=scope)
+    if bank is not None:
+        block_attr({"tl.sunmmio_alloc_ping_pong": {buffer.data: bank}})
+    return buffer
 
 
 def alloc_local(shape: ShapeType, dtype: DType, scope="local") -> Buffer:
