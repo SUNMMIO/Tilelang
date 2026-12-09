@@ -280,9 +280,13 @@ ObjectRef SubstituteObject(const ObjectRef &obj,
                            const ffi::Map<Var, PrimExpr> &vmap,
                            arith::Analyzer *analyzer) {
   if (auto iv = obj.as<IterVar>(); iv && iv.value()->dom.defined()) {
-    auto domain = Range::FromMinExtent(
-        SubstituteAndSimplify(iv.value()->dom->min, vmap, analyzer),
-        SubstituteAndSimplify(iv.value()->dom->extent, vmap, analyzer));
+    const Range &original = iv.value()->dom;
+    PrimExpr min = SubstituteAndSimplify(original->min, vmap, analyzer);
+    PrimExpr extent = SubstituteAndSimplify(original->extent, vmap, analyzer);
+    if (min.same_as(original->min) && extent.same_as(original->extent)) {
+      return iv.value();
+    }
+    auto domain = Range::FromMinExtent(min, extent, original->span);
     return IterVar(domain, iv.value()->var, iv.value()->iter_type,
                    iv.value()->thread_tag, iv.value()->span);
   }

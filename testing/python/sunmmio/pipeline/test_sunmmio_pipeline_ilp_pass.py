@@ -156,6 +156,10 @@ def test_sunmmio_pipeline_ilp_planning_matrix(tmp_path, case_name, num_stages, s
     assert int(solution["ii"]) > 0
     assert solution["nodes"]
     assert solution["flows"]
+    assert solution["verify"]["vc_blocking_issue_ok"]
+    has_vector_core = any(phase["resource_name"] == "vector_core" for node in solution["nodes"].values() for phase in node["phases"])
+    assert solution["vc_blocking_issue_modeled"]
+    assert int(solution["vc_blocking_issue_constraints"]) == (int(solution["ii"]) if has_vector_core else 0)
 
 
 def test_sunmmio_pipeline_ilp_inject_ffn_stage2():

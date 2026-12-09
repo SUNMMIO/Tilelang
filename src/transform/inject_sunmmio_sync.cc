@@ -637,7 +637,6 @@ class InjectUnitSyncRewriter : public StmtMutator {
 public:
   explicit InjectUnitSyncRewriter(arith::Analyzer *analyzer)
       : analyzer_(analyzer) {}
-
   Stmt operator()(Stmt body) {
     views_ = CollectMXViews(body);
     Stmt rewritten = VisitStmt(body);
@@ -931,16 +930,43 @@ private:
       return true;
     }
     if (call->op.same_as(mma_sunmmio())) {
-      ICHECK_GE(call->args.size(), 3U);
-      CollectRegionArgumentLoads(call, {0, 1, 2}, argument_loads);
-      for (int index : {0, 1, 2}) {
+      ICHECK(call->args.size() == 7U || call->args.size() == 9U);
+      CollectRegionArgumentLoads(call,
+                                 call->args.size() == 9U
+                                     ? std::initializer_list<size_t>{0, 1, 2, 7}
+                                     : std::initializer_list<size_t>{0, 1, 2},
+                                 argument_loads);
+      for (int index : {0, 1}) {
         accesses->push_back(
             MakeRegionAccess(NormalizeToBufferRegion(call->args[index]), false,
                              AccessProducerKind::kAsync, kSunmmioSyncTc));
       }
-      accesses->push_back(
-          MakeRegionAccess(NormalizeToBufferRegion(call->args[2]), true,
-                           AccessProducerKind::kAsync, kSunmmioSyncTc));
+      BufferRegion c_region = NormalizeToBufferRegion(call->args[2]);
+      accesses->push_back(MakeRegionAccess(
+          c_region, false, AccessProducerKind::kAsync, kSunmmioSyncTc));
+      accesses->push_back(MakeRegionAccess(
+          c_region, true, AccessProducerKind::kAsync, kSunmmioSyncTc));
+      if (call->args.size() == 9U) {
+        accesses->push_back(
+            MakeRegionAccess(NormalizeToBufferRegion(call->args[7]), true,
+                             AccessProducerKind::kAsync, kSunmmioSyncTc));
+      }
+      const auto *acc_offset = call->args[6].as<IntImmNode>();
+      ICHECK(acc_offset)
+          << "tl.mma_sunmmio acc_offset_byte must be a constant IntImm";
+      if (acc_offset->value != 0) {
+        // The TensorCore reads and writes an FP32 accumulator through a hidden
+        // byte-shifted view of C. Its exact physical region is unavailable at
+        // this TIR level, so make the shifted accesses alias all views backed
+        // by the same allocation. This lets the pass emit the ODMA/TC syncs
+        // required by the SUVM verifier.
+        accesses->push_back(MakeRegionAccess(
+            c_region, false, AccessProducerKind::kAsync, kSunmmioSyncTc,
+            /*force_storage_alias=*/true));
+        accesses->push_back(MakeRegionAccess(
+            c_region, true, AccessProducerKind::kAsync, kSunmmioSyncTc,
+            /*force_storage_alias=*/true));
+      }
       return true;
     }
     if (call->op.same_as(broadcast_())) {

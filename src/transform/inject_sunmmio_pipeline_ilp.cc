@@ -5,6 +5,7 @@
 #include "../op/parallel.h"
 #include "../op/region.h"
 #include "../op/utils.h"
+#include "../target/sunmmio_utils.h"
 #include "../target/utils.h"
 #include "../tileview/tileview.h"
 #include "common/ast_traverser.h"
@@ -31,7 +32,11 @@
 #include <tvm/tir/stmt_functor.h>
 #include <tvm/tir/transform.h>
 
+#include <algorithm>
 #include <exception>
+#include <limits>
+#include <tuple>
+#include <vector>
 
 namespace tvm {
 namespace tl {
@@ -454,6 +459,83 @@ private:
           }
         }
         loop.CopyOnWrite()->annotations.Set("used_buffers", new_used_buffers);
+        auto remap_frontier_annotation = [&](const char *name) {
+          auto annotation = op->annotations.Get(name);
+          if (!annotation) {
+            return;
+          }
+          Map<Buffer, Array<Integer>> frontiers =
+              Downcast<Map<Buffer, Array<Integer>>>(annotation.value());
+          Map<Buffer, Array<Integer>> remapped;
+          for (const auto &[buffer, frontier] : frontiers) {
+            auto it = buffer_remap_.find(buffer);
+            if (it == buffer_remap_.end()) {
+              remapped.Set(buffer, frontier);
+              continue;
+            }
+            remapped.Set((*it).second, frontier);
+            // Compact phase frontiers are exported before runtime banking.
+            // Once a logical buffer becomes separate ping/pong allocations,
+            // either physical bank can occur in the materialized phase body.
+            // Preserve the conservative logical frontier for both banks so a
+            // parent planner can account for every rewritten access.
+            auto peer_it = bank_peer_buffers_.find(buffer.get());
+            if (peer_it != bank_peer_buffers_.end()) {
+              remapped.Set(peer_it->second, frontier);
+            }
+          }
+          loop.CopyOnWrite()->annotations.Set(name, remapped);
+        };
+        remap_frontier_annotation(
+            "tl.sunmmio.pipeline.compact_prologue_buffer_frontiers_raw");
+        remap_frontier_annotation(
+            "tl.sunmmio.pipeline.compact_body_buffer_frontiers_raw");
+        remap_frontier_annotation(
+            "tl.sunmmio.pipeline.compact_epilogue_buffer_frontiers_raw");
+        auto remap_access_window_annotation = [&](const char *name) {
+          auto annotation = op->annotations.Get(name);
+          if (!annotation) {
+            return;
+          }
+          Map<Buffer, Array<Array<Integer>>> logical_windows =
+              Downcast<Map<Buffer, Array<Array<Integer>>>>(
+                  annotation.value());
+          Map<Buffer, Array<Array<Integer>>> physical_windows;
+          for (const auto &[buffer, windows] : logical_windows) {
+            auto remap_it = buffer_remap_.find(buffer);
+            Buffer ping = remap_it == buffer_remap_.end() ? buffer
+                                                          : (*remap_it).second;
+            auto peer_it = bank_peer_buffers_.find(buffer.get());
+            for (const Array<Integer> &window : windows) {
+              ICHECK_EQ(window.size(), 4U);
+              const int bank = static_cast<int>(window[0]->value);
+              Buffer target = ping;
+              if (bank == 1) {
+                ICHECK(peer_it != bank_peer_buffers_.end())
+                    << "compact phase window selects pong without a peer for "
+                    << buffer->name;
+                target = peer_it->second;
+              } else {
+                ICHECK(bank == 0 || bank == -1);
+              }
+              Array<Array<Integer>> target_windows;
+              auto existing = physical_windows.Get(target);
+              if (existing) {
+                target_windows = existing.value();
+              }
+              target_windows.push_back(
+                  {window[1], window[2], window[3]});
+              physical_windows.Set(target, target_windows);
+            }
+          }
+          loop.CopyOnWrite()->annotations.Set(name, physical_windows);
+        };
+        remap_access_window_annotation(
+            "tl.sunmmio.pipeline.compact_prologue_buffer_access_windows_raw");
+        remap_access_window_annotation(
+            "tl.sunmmio.pipeline.compact_body_buffer_access_windows_raw");
+        remap_access_window_annotation(
+            "tl.sunmmio.pipeline.compact_epilogue_buffer_access_windows_raw");
       }
     }
     return loop;
@@ -699,7 +781,13 @@ public:
 
   void set_current_stmt_id(int stmt_id) { current_stmt_id_ = stmt_id; }
 
-  void set_loop_var_replacement(PrimExpr p) { replaced_loop_var_ = p; }
+  void set_loop_var_replacement(PrimExpr p) {
+    replaced_loop_var_ = p;
+    loop_var_replacements_.Set(pipeline_loop_->loop_var, std::move(p));
+  }
+  void set_var_replacement(const Var &var, PrimExpr replacement) {
+    loop_var_replacements_.Set(var, std::move(replacement));
+  }
   void set_logical_iter_parity_override(int parity) {
     logical_iter_parity_override_ = parity;
   }
@@ -715,6 +803,12 @@ public:
   void clear_parity_overrides() {
     clear_logical_iter_parity_override();
     clear_pipeline_loop_parity_override();
+  }
+  void set_version_expr_override(const Buffer &buffer, PrimExpr version) {
+    buffer_version_expr_overrides_[buffer.get()] = std::move(version);
+  }
+  void clear_version_expr_overrides() {
+    buffer_version_expr_overrides_.clear();
   }
 
   void clear_current_stmt_id() { current_stmt_id_ = -1; }
@@ -732,6 +826,10 @@ private:
                                 int access_iter_offset = 0) const {
     if (!version_axis_buffers_.count(buffer.get())) {
       return Integer(0);
+    }
+    auto override_it = buffer_version_expr_overrides_.find(buffer.get());
+    if (override_it != buffer_version_expr_overrides_.end()) {
+      return override_it->second;
     }
     PrimExpr logical_iter = LogicalIterExpr() + access_iter_offset;
     if (banked_buffers_.count(buffer.get())) {
@@ -1007,8 +1105,8 @@ private:
 
   PrimExpr VisitExpr_(const VarNode *op) final {
     Var var = Downcast<Var>(StmtExprMutator::VisitExpr_(op));
-    if (var.same_as(pipeline_loop_->loop_var)) {
-      return replaced_loop_var_;
+    if (auto replacement = loop_var_replacements_.Get(var)) {
+      return replacement.value();
     }
     return var;
   }
@@ -1024,10 +1122,13 @@ private:
       buffer_writer_phase_;
   std::unordered_map<const BufferNode *, std::unordered_map<int, int>>
       buffer_reader_phase_;
+  std::unordered_map<const BufferNode *, PrimExpr>
+      buffer_version_expr_overrides_;
   Map<Var, Buffer> buffer_data_to_buffer_;
   For pipeline_loop_;
   int iterations_ = 1;
   PrimExpr replaced_loop_var_;
+  Map<Var, PrimExpr> loop_var_replacements_;
   int logical_iter_parity_override_ = -1;
   int pipeline_loop_parity_override_ = -1;
   int current_stmt_id_ = -1;
@@ -1036,9 +1137,11 @@ private:
 
 class SunmmioILPPipelineInjector : public StmtExprMutator {
 public:
-  static Stmt Inject(const PrimFunc &func) {
+  static Stmt Inject(const PrimFunc &func,
+                     bool export_compact_child_phases = false) {
     auto global_symbol = func->GetAttr<String>(tvm::attr::kGlobalSymbol);
-    SunmmioILPPipelineInjector injector(global_symbol, func);
+    SunmmioILPPipelineInjector injector(global_symbol, func,
+                                        export_compact_child_phases);
     for (const auto &kv : func->buffer_map) {
       const Buffer &buffer = kv.second;
       injector.buffer_data_to_buffer_.Set(buffer->data, buffer);
@@ -1048,15 +1151,14 @@ public:
 
 private:
   explicit SunmmioILPPipelineInjector(Optional<String> global_symbol,
-                                      const PrimFunc &f)
-      : global_symbol_(std::move(global_symbol)), traverser_(f) {
+                                      const PrimFunc &f,
+                                      bool export_compact_child_phases)
+      : global_symbol_(std::move(global_symbol)), traverser_(f),
+        export_compact_child_phases_(export_compact_child_phases) {
     traverser_.clear();
   }
 
   Stmt VisitStmt_(const ForNode *op) final {
-    // Step 1: Recursively rewrite the children first.
-    For for_node = Downcast<For>(StmtExprMutator::VisitStmt_(op));
-
     auto iterations_anno = op->annotations.Get("iterations");
     auto ii_anno = op->annotations.Get("ii");
     auto makespan_anno = op->annotations.Get("makespan");
@@ -1084,8 +1186,28 @@ private:
 
     if (!iterations_anno || !used_buffers_anno || !versioned_buffers_anno ||
         !prologue_orders_anno || !body_orders_anno || !epilogue_orders_anno) {
-      return for_node;
+      return StmtExprMutator::VisitStmt_(op);
     }
+
+    // A nested parent was planned with each child pipeline represented as one
+    // atomic command. Preserve that shape while expanding the parent. After
+    // the parent loop disappears, recursively inject every copied child loop.
+    // Visiting children first would replace the atomic child statement with
+    // its expanded body and invalidate the parent's command IDs.
+    bool defer_child_injection = false;
+    auto nested_depth_anno =
+        op->annotations.Get("tl.sunmmio.pipeline.nested_depth");
+    if (nested_depth_anno) {
+      const auto *nested_depth = nested_depth_anno.value().as<IntImmNode>();
+      defer_child_injection =
+          nested_depth != nullptr && nested_depth->value > 1;
+    }
+    For for_node = defer_child_injection
+                       ? ffi::GetRef<For>(op)
+                       : Downcast<For>(StmtExprMutator::VisitStmt_(op));
+    auto inject_deferred_children = [&](Stmt stmt) -> Stmt {
+      return defer_child_injection ? StmtExprMutator::VisitStmt(stmt) : stmt;
+    };
 
     arith::Analyzer extent_analyzer;
     PrimExpr simplified_extent = extent_analyzer.Simplify(for_node->extent);
@@ -1125,7 +1247,8 @@ private:
       pipeline_body_root = for_node->body;
     }
 
-    const SeqStmtNode *pipeline_body_seq = nullptr;
+    Array<Stmt> pipeline_body_statements;
+    bool pipeline_body_found = false;
     std::vector<std::function<Stmt(Stmt)>> rewrap_fns;
     std::vector<LetWrapper> loop_var_let_wrappers;
     auto append_attr_wrapper = [&rewrap_fns](const AttrStmtNode *attr) {
@@ -1143,7 +1266,8 @@ private:
       Stmt current = pipeline_body_root;
       while (true) {
         if (const auto *seq_stmt = current.as<SeqStmtNode>()) {
-          pipeline_body_seq = seq_stmt;
+          pipeline_body_statements = seq_stmt->seq;
+          pipeline_body_found = true;
           break;
         }
         if (const auto *if_then_else = current.as<IfThenElseNode>()) {
@@ -1187,11 +1311,18 @@ private:
           current = attr->body;
           continue;
         }
+        if (current.as<BlockRealizeNode>() || current.as<EvaluateNode>() ||
+            current.as<ForNode>()) {
+          pipeline_body_statements = Array<Stmt>{current};
+          pipeline_body_found = true;
+          break;
+        }
         LOG(FATAL) << "ValueError: The body of the software pipeline should be "
-                   << "SeqStmt, got " << current->GetTypeKey();
+                   << "a supported statement list, got "
+                   << current->GetTypeKey();
       }
     }
-    ICHECK(pipeline_body_seq != nullptr);
+    ICHECK(pipeline_body_found);
 
     // Step 3: Rewrite the body of loop.
     int iterations = Downcast<IntImm>(iterations_anno.value())->value;
@@ -1215,7 +1346,8 @@ private:
     }
     if (static_extent != nullptr &&
         static_extent->value <= max_logical_iter_offset) {
-      return make_sequential_fallback("short_extent_unsupported");
+      return inject_deferred_children(
+          make_sequential_fallback("short_extent_unsupported"));
     }
     Array<Buffer> versioned_buffers =
         Downcast<Array<Buffer>>(versioned_buffers_anno.value());
@@ -1331,6 +1463,11 @@ private:
     PrimExpr steady_count =
         max(0, for_node->extent - steady_state_max_iter_offset);
     PrimExpr super_count = floordiv(steady_count, Integer(2));
+    const int64_t static_steady_count =
+        static_extent == nullptr
+            ? -1
+            : static_cast<int64_t>(static_extent->value) -
+                  steady_state_max_iter_offset;
 
     auto rewrite_body_at_base = [&](const PrimExpr &base,
                                     int base_parity) -> Array<Stmt> {
@@ -1339,7 +1476,7 @@ private:
         int iter_offset = name2iter(order_str);
         int id = name2id(order_str);
         PrimExpr replaced_loop_var = base + iter_offset + for_node->min;
-        Stmt stmt = pipeline_body_seq->seq[id];
+        Stmt stmt = pipeline_body_statements[id];
         int logical_iter_parity = (base_parity + iter_offset) % 2;
         if (logical_iter_parity < 0) {
           logical_iter_parity += 2;
@@ -1351,7 +1488,77 @@ private:
     };
 
     auto build_pipeline_variant = [&](bool has_steady_tail) -> Stmt {
-      Array<Stmt> variant;
+      Array<Stmt> prologue_phase;
+      Array<Stmt> body_phase;
+      Array<Stmt> epilogue_phase;
+
+      auto wrap_compact_phase = [&](const char *phase_name,
+                                    Array<Stmt> statements) -> Optional<Stmt> {
+        if (statements.empty()) {
+          return {};
+        }
+        if (!export_compact_child_phases_ ||
+            !for_node->annotations.count(
+                "tl.sunmmio.pipeline.compact_phase_model")) {
+          return SeqStmt::Flatten(statements);
+        }
+
+        const std::string prefix =
+            "tl.sunmmio.pipeline.compact_" + std::string(phase_name);
+        Map<String, Any> block_annotations;
+        block_annotations.Set("tl.sunmmio.pipeline.compact_child_phase",
+                              Bool(true));
+        block_annotations.Set("tl.sunmmio.pipeline.compact_phase_kind",
+                              String(phase_name));
+        block_annotations.Set(
+            "tl.sunmmio.pipeline.compact_phase_group",
+            for_node->annotations.at(
+                "tl.sunmmio.pipeline.compact_phase_group"));
+        auto copy_annotation = [&](const std::string &suffix,
+                                   const char *target) {
+          const std::string source = prefix + suffix;
+          auto value = for_node->annotations.Get(source);
+          ICHECK(value) << "missing compact child phase metadata " << source;
+          block_annotations.Set(target, value.value());
+        };
+        copy_annotation("_raw_latency",
+                        "tl.sunmmio.pipeline.compact_phase_raw_latency");
+        copy_annotation("_resources",
+                        "tl.sunmmio.pipeline.compact_phase_resources");
+        copy_annotation(
+            "_resource_windows_raw",
+            "tl.sunmmio.pipeline.compact_phase_resource_windows_raw");
+        copy_annotation(
+            "_buffer_frontiers_raw",
+            "tl.sunmmio.pipeline.compact_phase_buffer_frontiers_raw");
+        copy_annotation(
+            "_buffer_access_windows_raw",
+            "tl.sunmmio.pipeline.compact_phase_buffer_access_windows_raw");
+        copy_annotation("_ordinal",
+                        "tl.sunmmio.pipeline.compact_phase_ordinal");
+        copy_annotation("_event_count",
+                        "tl.sunmmio.pipeline.compact_phase_event_count");
+        Stmt phase_body = SeqStmt::Flatten(statements);
+        Block block({}, {}, {},
+                    String("sunmmio_compact_" + std::string(phase_name)),
+                    phase_body, std::nullopt, {}, {}, block_annotations);
+        return BlockRealize({}, Bool(true), block);
+      };
+
+      auto assemble_variant = [&]() -> Stmt {
+        Array<Stmt> variant;
+        for (const auto &phase :
+             {std::make_pair("prologue", prologue_phase),
+              std::make_pair("body", body_phase),
+              std::make_pair("epilogue", epilogue_phase)}) {
+          Optional<Stmt> wrapped =
+              wrap_compact_phase(phase.first, phase.second);
+          if (wrapped) {
+            variant.push_back(wrapped.value());
+          }
+        }
+        return SeqStmt::Flatten(variant);
+      };
 
       // Prologue logical iterations are constants, so their physical banks are
       // independent of the runtime extent parity.
@@ -1363,8 +1570,8 @@ private:
         }
         int id = name2id(order_str);
         PrimExpr replaced_loop_var = iter + for_node->min;
-        variant.push_back(
-            rewrite_stmt(pipeline_body_seq->seq[id], id, replaced_loop_var));
+        prologue_phase.push_back(
+            rewrite_stmt(pipeline_body_statements[id], id, replaced_loop_var));
       }
 
       if (!requires_parity_specialization) {
@@ -1374,12 +1581,15 @@ private:
           int id = name2id(order_str);
           PrimExpr replaced_loop_var =
               for_node->loop_var + iter_offset + for_node->min;
-          steady_body.push_back(
-              rewrite_stmt(pipeline_body_seq->seq[id], id, replaced_loop_var));
+          steady_body.push_back(rewrite_stmt(pipeline_body_statements[id], id,
+                                             replaced_loop_var));
         }
-        variant.push_back(For(for_node->loop_var, PrimExpr(0), steady_count,
-                              ForKind::kSerial, SeqStmt::Flatten(steady_body),
-                              for_node->thread_binding, {}));
+        if (static_steady_count != 0) {
+          body_phase.push_back(
+              For(for_node->loop_var, PrimExpr(0), steady_count,
+                  ForKind::kSerial, SeqStmt::Flatten(steady_body),
+                  for_node->thread_binding, {}));
+        }
 
         PrimExpr epilogue_base = steady_count - Integer(1);
         for (const auto &order_str : epilogue_orders) {
@@ -1387,10 +1597,10 @@ private:
           int id = name2id(order_str);
           PrimExpr replaced_loop_var =
               epilogue_base + iter_offset + for_node->min;
-          variant.push_back(
-              rewrite_stmt(pipeline_body_seq->seq[id], id, replaced_loop_var));
+          epilogue_phase.push_back(rewrite_stmt(
+              pipeline_body_statements[id], id, replaced_loop_var));
         }
-        return SeqStmt::Flatten(variant);
+        return assemble_variant();
       }
 
       PrimExpr even_base = Integer(2) * for_node->loop_var;
@@ -1399,9 +1609,17 @@ private:
       for (const Stmt &stmt : odd_body) {
         super_body.push_back(stmt);
       }
-      variant.push_back(For(for_node->loop_var, PrimExpr(0), super_count,
-                            ForKind::kSerial, SeqStmt::Flatten(super_body),
-                            for_node->thread_binding, {}));
+      // For a statically known one-iteration steady region, super_count is
+      // zero and the tail below contains the complete body.  Do not retain a
+      // dead loop: the parent access collector intentionally analyzes loop
+      // bodies structurally, so a range(0) loop would manufacture accesses
+      // that have no matching finite-horizon port window.
+      if (static_steady_count < 0 || static_steady_count >= 2) {
+        body_phase.push_back(
+            For(for_node->loop_var, PrimExpr(0), super_count,
+                ForKind::kSerial, SeqStmt::Flatten(super_body),
+                for_node->thread_binding, {}));
+      }
 
       // After all complete pairs, an odd steady_count leaves base
       // 2*super_count.  Its parity is always even.
@@ -1409,7 +1627,7 @@ private:
         Array<Stmt> tail_body =
             rewrite_body_at_base(Integer(2) * super_count, 0);
         for (const Stmt &stmt : tail_body) {
-          variant.push_back(stmt);
+          body_phase.push_back(stmt);
         }
       }
 
@@ -1426,25 +1644,27 @@ private:
         if (logical_iter_parity < 0) {
           logical_iter_parity += 2;
         }
-        variant.push_back(rewrite_stmt_with_logical_iter_parity(
-            pipeline_body_seq->seq[id], id, replaced_loop_var,
+        epilogue_phase.push_back(rewrite_stmt_with_logical_iter_parity(
+            pipeline_body_statements[id], id, replaced_loop_var,
             logical_iter_parity));
       }
-      return SeqStmt::Flatten(variant);
+      return assemble_variant();
     };
 
     if (static_extent != nullptr) {
       int steady_count_value =
           static_extent->value - steady_state_max_iter_offset;
       ICHECK_GT(steady_count_value, 0);
-      return build_pipeline_variant((steady_count_value % 2) != 0);
+      return inject_deferred_children(
+          build_pipeline_variant((steady_count_value % 2) != 0));
     }
 
     if (!requires_parity_specialization) {
       Stmt injected = build_pipeline_variant(false);
       Stmt sequential = make_sequential_fallback("runtime_short_extent", false);
-      return IfThenElse(GT(for_node->extent, Integer(max_logical_iter_offset)),
-                        injected, sequential);
+      return inject_deferred_children(
+          IfThenElse(GT(for_node->extent, Integer(max_logical_iter_offset)),
+                     injected, sequential));
     }
 
     // Specialize the complete pipeline, including its producers, by the
@@ -1457,13 +1677,15 @@ private:
     Stmt injected =
         IfThenElse(has_even_steady_count, even_variant, odd_variant);
     Stmt sequential = make_sequential_fallback("runtime_short_extent", false);
-    return IfThenElse(GT(for_node->extent, Integer(max_logical_iter_offset)),
-                      injected, sequential);
+    return inject_deferred_children(
+        IfThenElse(GT(for_node->extent, Integer(max_logical_iter_offset)),
+                   injected, sequential));
   }
 
   Map<Var, Buffer> buffer_data_to_buffer_;
   Optional<String> global_symbol_;
   ASTTraverser traverser_;
+  bool export_compact_child_phases_{false};
 };
 
 class ResidentPingPongInitializer : public StmtMutator {
@@ -1541,45 +1763,72 @@ private:
   Map<Buffer, Buffer> peer_remap_;
 };
 
-tvm::transform::Pass InjectSunmmioPipelineILP() {
+tvm::transform::Pass CreateInjectSunmmioPipelineILP(
+    bool export_compact_child_phases, const char *pass_name) {
   using namespace tir::transform;
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
     const PrimFunc &original = f;
+    std::string pipeline_mode = "ilp";
+    PostOrderVisit(f->body, [&](const ObjectRef &obj) {
+      if (const auto *loop = obj.as<ForNode>()) {
+        auto mode = loop->annotations.Get(kPipelineMode);
+        if (mode && Downcast<String>(mode.value()) == "multilayer_ilp") {
+          pipeline_mode = "multilayer_ilp";
+          return;
+        }
+      }
+    });
     try {
       PrimFunc candidate = f;
       auto *fptr = candidate.CopyOnWrite();
       fptr->body = SunmmioILPMultiVersionBufferRewriter::Substitute(candidate);
       fptr->body = ResidentPingPongInitializer::Substitute(fptr->body);
-      fptr->body = SunmmioILPPipelineInjector::Inject(candidate);
+      fptr->body = SunmmioILPPipelineInjector::Inject(
+          candidate, export_compact_child_phases);
       fptr->body = ConvertSSA(std::move(fptr->body));
       Optional<String> disallowed =
           PipelineFallbackValidator::FindDisallowed(fptr->body);
       if (disallowed) {
         return MakePipelineFunctionFallback(
-            original, PipelineDiagnostic{false, "ilp", "inject_validation",
-                                         "candidate_fallback",
-                                         std::string(disallowed.value())});
+            original,
+            PipelineDiagnostic{false, pipeline_mode, "inject_validation",
+                               "candidate_fallback",
+                               std::string(disallowed.value())});
       }
       return candidate;
     } catch (const std::exception &error) {
       return MakePipelineFunctionFallback(
           original,
-          PipelineDiagnostic{false, "ilp", "inject_exception",
+          PipelineDiagnostic{false, pipeline_mode, "inject_exception",
                              "candidate_rewrite_failed", error.what()});
     } catch (...) {
       return MakePipelineFunctionFallback(
           original,
-          PipelineDiagnostic{false, "ilp", "inject_exception",
+          PipelineDiagnostic{false, pipeline_mode, "inject_exception",
                              "candidate_rewrite_failed", "unknown exception"});
     }
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.InjectSunmmioPipelineILP", {});
+  return CreatePrimFuncPass(pass_func, 0, pass_name, {});
+}
+
+tvm::transform::Pass InjectSunmmioPipelineILP() {
+  return CreateInjectSunmmioPipelineILP(
+      /*export_compact_child_phases=*/false,
+      "tl.InjectSunmmioPipelineILP");
+}
+
+tvm::transform::Pass InjectSunmmioPipelineCompactPhasesILP() {
+  return CreateInjectSunmmioPipelineILP(
+      /*export_compact_child_phases=*/true,
+      "tl.InjectSunmmioPipelineCompactPhasesILP");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
-  refl::GlobalDef().def("tl.transform.InjectSunmmioPipelineILP",
-                        InjectSunmmioPipelineILP);
+  refl::GlobalDef()
+      .def("tl.transform.InjectSunmmioPipelineILP", InjectSunmmioPipelineILP)
+      .def("tl.transform.InjectSunmmioPipelineCompactPhasesILP",
+           InjectSunmmioPipelineCompactPhasesILP);
 }
 
 } // namespace tl
