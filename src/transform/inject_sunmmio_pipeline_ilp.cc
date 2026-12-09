@@ -781,10 +781,10 @@ public:
 
   void set_loop_var_replacement(PrimExpr p) {
     replaced_loop_var_ = p;
-    loop_var_replacements_.Set(pipeline_loop_->loop_var, std::move(p));
+    loop_var_replacements_.Set(pipeline_loop_->loop_var, p);
   }
   void set_var_replacement(const Var &var, PrimExpr replacement) {
-    loop_var_replacements_.Set(var, std::move(replacement));
+    loop_var_replacements_.Set(var, replacement);
   }
   void set_logical_iter_parity_override(int parity) {
     logical_iter_parity_override_ = parity;
