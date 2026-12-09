@@ -332,8 +332,7 @@ void ScaleAccessFrontiers(std::vector<AccessInfo> *accesses, int64_t scale,
     std::vector<std::pair<int, int>> scaled_windows;
     for (const auto &window : access.port_windows) {
       int64_t start = static_cast<int64_t>(window.first) / scale;
-      int64_t end =
-          (static_cast<int64_t>(window.second) + scale - 1) / scale;
+      int64_t end = (static_cast<int64_t>(window.second) + scale - 1) / scale;
       start = std::min<int64_t>(start, scaled_latency);
       end = std::min<int64_t>(end, scaled_latency);
       if (end <= start) {
@@ -755,8 +754,7 @@ void WriteProblemJson(const Problem &prob, const std::string &path) {
     }
     out << "], \"resource_windows\": ";
     WriteResourceWindowsJson(out, prob.P[i]);
-    out << ", \"prevalidated_compound\": "
-        << prob.P[i].prevalidated_compound;
+    out << ", \"prevalidated_compound\": " << prob.P[i].prevalidated_compound;
     out << ", \"name\": ";
     WriteJsonString(out, prob.P[i].name);
     out << ", \"cost_estimate\": ";
@@ -783,8 +781,7 @@ void WriteProblemJson(const Problem &prob, const std::string &path) {
     }
     out << "], \"resource_windows\": ";
     WriteResourceWindowsJson(out, prob.P[i]);
-    out << ", \"prevalidated_compound\": "
-        << prob.P[i].prevalidated_compound;
+    out << ", \"prevalidated_compound\": " << prob.P[i].prevalidated_compound;
     out << "}";
     out << (i + 1 == prob.N ? "\n" : ",\n");
   }
@@ -1071,9 +1068,8 @@ ConflictType AnalyzeFlowPortConflict(const FlowSpec &write_flow,
   const auto &write_windows = write_flow.write_windows.empty()
                                   ? fallback_write
                                   : write_flow.write_windows;
-  const auto &read_windows = read_flow.read_windows.empty()
-                                 ? fallback_read
-                                 : read_flow.read_windows;
+  const auto &read_windows =
+      read_flow.read_windows.empty() ? fallback_read : read_flow.read_windows;
   ConflictType result = ConflictType::kNone;
   for (const auto &write_window : write_windows) {
     for (const auto &read_window : read_windows) {
@@ -1081,8 +1077,8 @@ ConflictType AnalyzeFlowPortConflict(const FlowSpec &write_flow,
       const int read_absolute = read_start_time + read_window.first;
       ConflictType current = AnalyzeWriteReadConflict(
           PositiveMod(write_absolute, ii),
-          write_window.second - write_window.first,
-          (write_absolute / ii) & 1, PositiveMod(read_absolute, ii),
+          write_window.second - write_window.first, (write_absolute / ii) & 1,
+          PositiveMod(read_absolute, ii),
           read_window.second - read_window.first, (read_absolute / ii) & 1, ii,
           mode.FlipForMem(write_flow.mem));
       result = MergeConflictRequirements(result, current);
@@ -1147,9 +1143,10 @@ int ComputeFoldedResourceOccupancy(const CommandSpec &spec, int resource,
 
 bool HasVectorCoreCommand(const Problem &prob) {
   const int vector_core = static_cast<int>(IlpResourceType::kVectorCore);
-  return std::any_of(prob.P.begin(), prob.P.end(), [&](const CommandSpec &spec) {
-    return CommandUsesResource(spec, vector_core);
-  });
+  return std::any_of(prob.P.begin(), prob.P.end(),
+                     [&](const CommandSpec &spec) {
+                       return CommandUsesResource(spec, vector_core);
+                     });
 }
 
 bool ShouldModelVCBlockingIssue() {
@@ -1185,8 +1182,8 @@ bool CheckVCBlockingIssue(const Problem &prob, const std::vector<int> &starts,
     }
     vc_start[start_slot] = true;
     for (int slot = 0; slot < II; ++slot) {
-      if (ComputeFoldedResourceOccupancy(prob.P[cmd], vector_core,
-                                         starts[cmd], II, slot) > 0) {
+      if (ComputeFoldedResourceOccupancy(prob.P[cmd], vector_core, starts[cmd],
+                                         II, slot) > 0) {
         vc_occupied[slot] = true;
       }
     }
@@ -1556,8 +1553,7 @@ void WriteSolutionJson(
   out << ", \"node_time_ok\": " << verify.node_time_ok;
   out << ", \"dependency_ok\": " << verify.dependency_ok;
   out << ", \"resource_slot_ok\": " << verify.resource_slot_ok;
-  out << ", \"vc_blocking_issue_ok\": "
-      << verify.vc_blocking_issue_ok;
+  out << ", \"vc_blocking_issue_ok\": " << verify.vc_blocking_issue_ok;
   out << ", \"bank_slot_ok\": " << verify.bank_slot_ok;
   out << ", \"latency_gcd_enabled\": " << prob.latency_gcd_enabled;
   out << ", \"latency_gcd\": " << prob.latency_gcd;
@@ -2313,8 +2309,8 @@ bool CommandUsesResource(const CommandSpec &spec, int resource) {
 
 int MaterializedChildBank(const Buffer &buffer);
 
-std::vector<std::pair<int, int>>
-AccessPortWindows(const CommandSpec &spec, const AccessInfo &access) {
+std::vector<std::pair<int, int>> AccessPortWindows(const CommandSpec &spec,
+                                                   const AccessInfo &access) {
   const int mem = GetPingPongMemoryKind(access.buffer());
   if (mem < 0) {
     return {};
@@ -2362,9 +2358,9 @@ void SetFlowAccessWindow(const AccessInfo &access, int command_latency,
 
 FlowSpec MakeInternalFlowSpec(const Problem &problem, int prod, int cons,
                               int delta, int mem,
-                               const std::string &buffer_name,
-                               const AccessInfo &write_access,
-                               const AccessInfo &read_access) {
+                              const std::string &buffer_name,
+                              const AccessInfo &write_access,
+                              const AccessInfo &read_access) {
   FlowSpec flow;
   flow.resident = false;
   flow.prod = prod;
@@ -2394,8 +2390,8 @@ FlowSpec MakeInternalFlowSpec(const Problem &problem, int prod, int cons,
 }
 
 FlowSpec MakeResidentFlowSpec(const Problem &problem, int cons, int mem,
-                               const std::string &buffer_name,
-                               const AccessInfo &read_access) {
+                              const std::string &buffer_name,
+                              const AccessInfo &read_access) {
   FlowSpec flow;
   flow.resident = true;
   flow.prod = -1;
@@ -3158,11 +3154,12 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
     if (it == flow_key_to_index.end()) {
       int flow_index = static_cast<int>(problem->flows.size());
       flow_key_to_index[flow_key] = flow_index;
-      const AccessInfo &write_access = commands[src_id].accesses[src_access_idx];
+      const AccessInfo &write_access =
+          commands[src_id].accesses[src_access_idx];
       const AccessInfo &read_access = commands[dst_id].accesses[dst_access_idx];
-      FlowSpec flow = MakeInternalFlowSpec(
-          *problem, src_id, dst_id, delta, mem, buf->name, write_access,
-          read_access);
+      FlowSpec flow =
+          MakeInternalFlowSpec(*problem, src_id, dst_id, delta, mem, buf->name,
+                               write_access, read_access);
       auto phase = access_phases.find({src_id, src_access_idx});
       if (phase != access_phases.end()) {
         flow.precolor = phase->second;
@@ -3624,8 +3621,8 @@ bool FastResourcesAllowCandidate(const Problem &prob,
 }
 
 bool FastVCBlockingIssueAllowsCandidate(const Problem &prob,
-                                        const std::vector<int> &starts,
-                                        int cmd, int start, int II) {
+                                        const std::vector<int> &starts, int cmd,
+                                        int start, int II) {
   if (!ShouldModelVCBlockingIssue()) {
     return true;
   }
@@ -3721,9 +3718,9 @@ bool FastAssignBankPhases(const Problem &prob, const std::vector<int> &starts,
         continue;
       }
       int read_start_time = starts[read_flow.cons] + read_flow.delta * II;
-      ConflictType conflict = AnalyzeFlowConflict(
-          prob, write_flow, write_start_time, read_flow, read_start_time, II,
-          mode);
+      ConflictType conflict =
+          AnalyzeFlowConflict(prob, write_flow, write_start_time, read_flow,
+                              read_start_time, II, mode);
       if (conflict == ConflictType::kImpossible) {
         return false;
       }
@@ -3921,25 +3918,23 @@ SolveResult TryFastVerifiedSchedule(const Problem &prob,
     SolveResult high;
     while (last_failed < full_upper) {
       int64_t next = static_cast<int64_t>(last_failed) + step;
-      int probe = static_cast<int>(
-          std::min<int64_t>(full_upper, std::max<int64_t>(next, last_failed + 1)));
-      SolveResult candidate =
-          TryFastVerifiedScheduleForMode(prob, probe, mode);
+      int probe = static_cast<int>(std::min<int64_t>(
+          full_upper, std::max<int64_t>(next, last_failed + 1)));
+      SolveResult candidate = TryFastVerifiedScheduleForMode(prob, probe, mode);
       if (candidate.ok) {
         high = std::move(candidate);
         break;
       }
       last_failed = probe;
-      step = static_cast<int>(std::min<int64_t>(
-          full_upper, static_cast<int64_t>(step) * 2));
+      step = static_cast<int>(
+          std::min<int64_t>(full_upper, static_cast<int64_t>(step) * 2));
     }
     if (high.ok) {
       int left = last_failed + 1;
       int right = high.II - 1;
       while (left <= right) {
         int mid = left + (right - left) / 2;
-        SolveResult candidate =
-            TryFastVerifiedScheduleForMode(prob, mid, mode);
+        SolveResult candidate = TryFastVerifiedScheduleForMode(prob, mid, mode);
         if (candidate.ok) {
           high = std::move(candidate);
           right = mid - 1;
@@ -3947,9 +3942,8 @@ SolveResult TryFastVerifiedSchedule(const Problem &prob,
           left = mid + 1;
         }
       }
-      LOG(INFO) << "[ILP] adaptive fast verified scheduler found II="
-                << high.II << " mode=" << mode.Id()
-                << " makespan=" << high.makespan;
+      LOG(INFO) << "[ILP] adaptive fast verified scheduler found II=" << high.II
+                << " mode=" << mode.Id() << " makespan=" << high.makespan;
       return high;
     }
   }
@@ -4874,10 +4868,9 @@ public:
                          bool force_nested_pipeline = false,
                          bool force_nested_summary = false,
                          bool expose_child_phases = false) {
-    SunmmioPipelinePlannerILP planner(f, debug, std::move(pipeline_mode),
-                                      force_nested_pipeline,
-                                      force_nested_summary,
-                                      expose_child_phases);
+    SunmmioPipelinePlannerILP planner(
+        f, debug, std::move(pipeline_mode), force_nested_pipeline,
+        force_nested_summary, expose_child_phases);
     return planner.VisitStmt(f->body);
   }
 
@@ -4885,8 +4878,7 @@ private:
   SunmmioPipelinePlannerILP(const PrimFunc &f, bool debug,
                             std::string pipeline_mode,
                             bool force_nested_pipeline,
-                            bool force_nested_summary,
-                            bool expose_child_phases)
+                            bool force_nested_summary, bool expose_child_phases)
       : func_(f), traverser_(f), debug_(debug),
         pipeline_mode_(std::move(pipeline_mode)),
         force_nested_pipeline_(force_nested_pipeline),
@@ -5025,8 +5017,7 @@ private:
     ++result->expanded_loops;
     for (int64_t i = 0; i < extent_imm->value; ++i) {
       Map<Var, PrimExpr> substitution;
-      substitution.Set(loop->loop_var,
-                       analyzer.Simplify(min + Integer(i)));
+      substitution.Set(loop->loop_var, analyzer.Simplify(min + Integer(i)));
       Stmt iteration = tir::Substitute(loop->body, substitution);
       ExpandMixedControlCommand(iteration, result);
       if (result->commands.size() > 512) {
@@ -5177,17 +5168,17 @@ private:
     return cfg.value()->value;
   }
 
-  ProfitabilityEstimate EstimateMultilayerProfitability(
-      const IlpLoopAnalysis &analysis, const SolveResult &sol,
-      int64_t logical_extent) const {
+  ProfitabilityEstimate
+  EstimateMultilayerProfitability(const IlpLoopAnalysis &analysis,
+                                  const SolveResult &sol,
+                                  int64_t logical_extent) const {
     ProfitabilityEstimate estimate;
     estimate.checked = true;
     ICHECK_GT(logical_extent, 0);
     ICHECK_GT(sol.makespan, 0);
     int64_t latency_gcd = std::max(1, analysis.prob.latency_gcd);
     int64_t solver_scale = std::max(1, analysis.prob.solver_scale_factor);
-    ICHECK_LE(latency_gcd,
-              std::numeric_limits<int64_t>::max() / solver_scale)
+    ICHECK_LE(latency_gcd, std::numeric_limits<int64_t>::max() / solver_scale)
         << "multilayer profitability raw scale overflow";
     estimate.raw_scale = latency_gcd * solver_scale;
 
@@ -5267,14 +5258,14 @@ private:
         }
       }
       if (compact_phase != nullptr) {
-        for (const char *key : {
-                 "tl.sunmmio.pipeline.compact_phase_raw_latency",
-                 "tl.sunmmio.pipeline.compact_phase_resources",
-                 "tl.sunmmio.pipeline.compact_phase_resource_windows_raw",
-                 "tl.sunmmio.pipeline.compact_phase_buffer_frontiers_raw",
-                 "tl.sunmmio.pipeline.compact_phase_buffer_access_windows_raw",
-                 "tl.sunmmio.pipeline.compact_phase_group",
-                 "tl.sunmmio.pipeline.compact_phase_ordinal"}) {
+        for (const char *key :
+             {"tl.sunmmio.pipeline.compact_phase_raw_latency",
+              "tl.sunmmio.pipeline.compact_phase_resources",
+              "tl.sunmmio.pipeline.compact_phase_resource_windows_raw",
+              "tl.sunmmio.pipeline.compact_phase_buffer_frontiers_raw",
+              "tl.sunmmio.pipeline.compact_phase_buffer_access_windows_raw",
+              "tl.sunmmio.pipeline.compact_phase_group",
+              "tl.sunmmio.pipeline.compact_phase_ordinal"}) {
           if (!compact_phase->annotations.count(key)) {
             return String("compact_child_phase_metadata_missing");
           }
@@ -5299,10 +5290,9 @@ private:
               "tl.sunmmio.pipeline.summary_buffer_frontiers_raw")) {
         return String("nested_summary_missing_buffer_frontiers");
       }
-      auto finite_horizon = child->annotations.Get(
-          "tl.sunmmio.pipeline.summary_finite_horizon");
-      if (!finite_horizon ||
-          !Downcast<Bool>(finite_horizon.value())->value) {
+      auto finite_horizon =
+          child->annotations.Get("tl.sunmmio.pipeline.summary_finite_horizon");
+      if (!finite_horizon || !Downcast<Bool>(finite_horizon.value())->value) {
         return String("nested_summary_missing_finite_horizon");
       }
       if (!child->annotations.count(
@@ -5487,17 +5477,17 @@ private:
         // through a parent-owned accumulator.
         if (compact_phase == nullptr) {
           cmd.accesses.erase(
-              std::remove_if(
-                  cmd.accesses.begin(), cmd.accesses.end(),
-                  [&](const AccessInfo &access) {
-                    return parent_owned.count(access.buffer().get()) == 0;
-                  }),
+              std::remove_if(cmd.accesses.begin(), cmd.accesses.end(),
+                             [&](const AccessInfo &access) {
+                               return parent_owned.count(
+                                          access.buffer().get()) == 0;
+                             }),
               cmd.accesses.end());
         } else {
           cmd.compact_child_phase = true;
-          cmd.compact_child_group = std::string(Downcast<String>(
-              compact_phase->annotations
-                  .at("tl.sunmmio.pipeline.compact_phase_group")));
+          cmd.compact_child_group =
+              std::string(Downcast<String>(compact_phase->annotations.at(
+                  "tl.sunmmio.pipeline.compact_phase_group")));
           cmd.compact_child_ordinal = static_cast<int>(
               Downcast<IntImm>(compact_phase->annotations.at(
                                    "tl.sunmmio.pipeline.compact_phase_ordinal"))
@@ -5510,9 +5500,9 @@ private:
             cmd.cost_estimate.latency_cycles;
         cmd.cost_estimate.profile =
             CostModel::ProfileName(cost_context.options.profile);
-        cmd.cost_estimate.model_version =
-            compact_phase == nullptr ? "nested_pipeline_summary"
-                                     : "compact_child_phase";
+        cmd.cost_estimate.model_version = compact_phase == nullptr
+                                              ? "nested_pipeline_summary"
+                                              : "compact_child_phase";
         cmd.cost_estimate.latency_source =
             compact_phase == nullptr
                 ? "nested_pipeline_conservative_makespan"
@@ -5621,7 +5611,8 @@ private:
                                        : "compact_child_phase";
           cmd.cost_estimate.latency_source =
               compact_phase == nullptr
-                  ? "nested_pipeline_finite_horizon_resource_windows_data_frontiers"
+                  ? "nested_pipeline_finite_horizon_resource_windows_data_"
+                    "frontiers"
                   : "compact_child_phase_resource_windows_data_frontiers";
           result.summary_applied = true;
           result.summary_data_frontiers_applied =
@@ -6221,8 +6212,7 @@ private:
     nest.Inspect(loop);
     const bool has_nested_pipeline = nest.max_depth > 1;
     const bool child_phases_exposed =
-        loop->annotations.count(
-            "tl.sunmmio.pipeline.child_phases_pending") > 0;
+        loop->annotations.count("tl.sunmmio.pipeline.child_phases_pending") > 0;
     bool planned_children_first = false;
     if (!nested_enabled && has_nested_pipeline) {
       Stmt body = this->VisitStmt(op->body);
@@ -6273,10 +6263,10 @@ private:
         int source_nested_depth = nest.max_depth;
         if (auto existing_depth = loop->annotations.Get(
                 "tl.sunmmio.pipeline.source_nested_depth")) {
-          source_nested_depth = std::max(
-              source_nested_depth,
-              static_cast<int>(
-                  Downcast<IntImm>(existing_depth.value())->value));
+          source_nested_depth =
+              std::max(source_nested_depth,
+                       static_cast<int>(
+                           Downcast<IntImm>(existing_depth.value())->value));
         }
         loop.CopyOnWrite()->annotations.Set(
             "tl.sunmmio.pipeline.source_nested_depth",
@@ -6316,8 +6306,7 @@ private:
                                "nested_shared_buffer_unsupported",
                                std::string(shared_buffers.value())});
       }
-      Optional<String> expansion_failure =
-          ExpandParentMixedControlLoops(&loop);
+      Optional<String> expansion_failure = ExpandParentMixedControlLoops(&loop);
       if (expansion_failure) {
         For sequential = StripNumStages(loop);
         return MakePipelineFallback(
@@ -6330,8 +6319,7 @@ private:
     }
 
     if (child_phases_exposed && !has_nested_pipeline) {
-      Optional<String> expansion_failure =
-          ExpandParentMixedControlLoops(&loop);
+      Optional<String> expansion_failure = ExpandParentMixedControlLoops(&loop);
       if (expansion_failure) {
         For sequential = StripNumStages(loop);
         return MakePipelineFallback(
@@ -6353,8 +6341,7 @@ private:
       // and can make the intrinsic analyzer fail.  Reuse the bounded parent
       // expansion before leaf classification; unsupported dynamic/control
       // forms continue to fail closed with the original loop body intact.
-      Optional<String> expansion_failure =
-          ExpandParentMixedControlLoops(&loop);
+      Optional<String> expansion_failure = ExpandParentMixedControlLoops(&loop);
       if (expansion_failure) {
         return MakePipelineFallback(
             StripNumStages(loop),
@@ -6417,7 +6404,8 @@ private:
         }
       }
     }
-    Optional<String> invalid_summary = ValidateNestedSummaryInputs(pipeline_body);
+    Optional<String> invalid_summary =
+        ValidateNestedSummaryInputs(pipeline_body);
     if (invalid_summary) {
       For sequential = StripNumStages(loop);
       return MakePipelineFallback(
@@ -6439,8 +6427,7 @@ private:
           FindMinimalIIAcrossFlipModes(loop, pipeline_body, threads);
       analysis = std::move(mode_result.analysis);
       SolveResult min_ii = std::move(mode_result.sol);
-      if (min_ii.ok &&
-          (analysis.summary_applied || child_phases_exposed) &&
+      if (min_ii.ok && (analysis.summary_applied || child_phases_exposed) &&
           extent != nullptr) {
         min_ii = RefineFiniteHorizonSchedule(
             analysis.prob, min_ii, static_cast<int64_t>(extent->value));
@@ -6498,8 +6485,7 @@ private:
           continue;
         }
         const std::string name = buffer->name;
-        materialized_bank_masks[name.substr(0, name.size() - 5)] |=
-            1 << bank;
+        materialized_bank_masks[name.substr(0, name.size() - 5)] |= 1 << bank;
       }
       std::set<std::string> rebanked_child_buffers;
       for (const Buffer &buffer : analysis.runtime_banked_buffers) {
@@ -6545,12 +6531,9 @@ private:
                << " scope=" << profitability.scope
                << " classifier=" << profitability.classifier
                << " raw_scale=" << profitability.raw_scale
-               << " baseline_cycles="
-               << profitability.raw_baseline_cycles
-               << " candidate_cycles="
-               << profitability.raw_candidate_cycles
-               << " gain_cycles="
-               << profitability.raw_estimated_gain_cycles;
+               << " baseline_cycles=" << profitability.raw_baseline_cycles
+               << " candidate_cycles=" << profitability.raw_candidate_cycles
+               << " gain_cycles=" << profitability.raw_estimated_gain_cycles;
         return MakePipelineFallback(
             StripNumStages(loop),
             PipelineDiagnostic{false, pipeline_mode_, "profitability",
@@ -6739,10 +6722,9 @@ private:
     if (nested_enabled) {
       const int64_t latency_gcd =
           static_cast<int64_t>(std::max(1, analysis.prob.latency_gcd));
-      const int64_t solver_scale = static_cast<int64_t>(
-          std::max(1, analysis.prob.solver_scale_factor));
-      ICHECK_LE(latency_gcd,
-                std::numeric_limits<int64_t>::max() / solver_scale)
+      const int64_t solver_scale =
+          static_cast<int64_t>(std::max(1, analysis.prob.solver_scale_factor));
+      ICHECK_LE(latency_gcd, std::numeric_limits<int64_t>::max() / solver_scale)
           << "nested summary raw scale overflow";
       const int64_t raw_scale = latency_gcd * solver_scale;
       const bool finite_horizon = extent != nullptr && extent->value > 0;
@@ -6821,14 +6803,12 @@ private:
                 continue;
               }
               for (const auto &window : windows->second) {
-                const int64_t start =
-                    (static_cast<int64_t>(sol.t[cmd.id]) + window.first +
-                     shift) *
-                    raw_scale;
-                const int64_t end =
-                    (static_cast<int64_t>(sol.t[cmd.id]) + window.second +
-                     shift) *
-                    raw_scale;
+                const int64_t start = (static_cast<int64_t>(sol.t[cmd.id]) +
+                                       window.first + shift) *
+                                      raw_scale;
+                const int64_t end = (static_cast<int64_t>(sol.t[cmd.id]) +
+                                     window.second + shift) *
+                                    raw_scale;
                 resource_windows[resource].push_back({start, end});
               }
             }
@@ -6909,10 +6889,11 @@ private:
                         Bool(analysis.summary_applied));
         annotations.Set("tl.sunmmio.pipeline.summary_data_frontiers_applied",
                         Bool(analysis.summary_data_frontiers_applied));
-        annotations.Set("tl.sunmmio.pipeline.summary_model_version",
-                        String(finite_horizon
-                                   ? "finite_horizon_resource_windows_data_frontiers"
-                                   : "resource_windows_data_frontiers"));
+        annotations.Set(
+            "tl.sunmmio.pipeline.summary_model_version",
+            String(finite_horizon
+                       ? "finite_horizon_resource_windows_data_frontiers"
+                       : "resource_windows_data_frontiers"));
         annotations.Set("tl.sunmmio.pipeline.summary_resource_windows_raw",
                         summary_resource_windows);
         annotations.Set("tl.sunmmio.pipeline.summary_buffer_frontiers_raw",
@@ -6945,8 +6926,11 @@ private:
             prologue_end + steady_count * static_cast<int64_t>(sol.II);
         std::vector<CompactPhaseExport> compact_phases{
             {"prologue", 0, 0, prologue_end, {}},
-            {"body", 1, prologue_end,
-             steady_count * static_cast<int64_t>(sol.II), {}},
+            {"body",
+             1,
+             prologue_end,
+             steady_count * static_cast<int64_t>(sol.II),
+             {}},
             {"epilogue", 2, epilogue_anchor, prologue_end, {}}};
 
         for (const ExpandedOrderEntry &entry : window_orders.prologue) {
@@ -6969,8 +6953,8 @@ private:
                static_cast<int64_t>(sol.t[entry.id]) + iter * sol.II});
         }
 
-        const String compact_group(
-            "compact_child_" + std::to_string(next_compact_group_id_++));
+        const String compact_group("compact_child_" +
+                                   std::to_string(next_compact_group_id_++));
         annotations.Set("tl.sunmmio.pipeline.compact_phase_group",
                         compact_group);
         annotations.Set("tl.sunmmio.pipeline.compact_phase_model",
@@ -6983,15 +6967,14 @@ private:
             return -1;
           }
           bool flip = true;
-          auto flip_it =
-              analysis.runtime_bank_flip_modes.find(buffer->name);
+          auto flip_it = analysis.runtime_bank_flip_modes.find(buffer->name);
           if (flip_it != analysis.runtime_bank_flip_modes.end()) {
             flip = flip_it->second != 0;
           }
           int phase = 0;
-          const auto &per_op_maps =
-              is_write ? analysis.runtime_bank_writer_phases
-                       : analysis.runtime_bank_reader_phases;
+          const auto &per_op_maps = is_write
+                                        ? analysis.runtime_bank_writer_phases
+                                        : analysis.runtime_bank_reader_phases;
           auto buffer_map = per_op_maps.find(buffer->name);
           bool has_per_op_phase = false;
           if (buffer_map != per_op_maps.end()) {
@@ -7008,8 +6991,8 @@ private:
               phase = start_phase->second;
             }
             if (!is_write) {
-              auto read_delta = analysis.runtime_bank_read_delta_parities.find(
-                  buffer->name);
+              auto read_delta =
+                  analysis.runtime_bank_read_delta_parities.find(buffer->name);
               if (read_delta !=
                   analysis.runtime_bank_read_delta_parities.end()) {
                 phase += read_delta->second;
@@ -7068,11 +7051,11 @@ private:
                 frontier.last_write_ready =
                     std::max(frontier.last_write_ready, last);
               } else {
-                frontier.first_read = frontier.first_read < 0
-                                          ? first
-                                          : std::min(frontier.first_read, first);
-                frontier.last_read_end =
-                    std::max(frontier.last_read_end, last);
+                frontier.first_read =
+                    frontier.first_read < 0
+                        ? first
+                        : std::min(frontier.first_read, first);
+                frontier.last_read_end = std::max(frontier.last_read_end, last);
               }
               if (GetPingPongMemoryKind(access.buffer()) >= 0) {
                 BufferAccessWindows &access_export =
@@ -7097,13 +7080,12 @@ private:
           Array<Array<Integer>> phase_windows;
           for (auto &resource_entry : phase_resource_windows) {
             phase_resources.push_back(Integer(resource_entry.first));
-            auto windows = NormalizeResourceWindows(
-                std::move(resource_entry.second));
+            auto windows =
+                NormalizeResourceWindows(std::move(resource_entry.second));
             for (const auto &window : windows) {
-              phase_windows.push_back(
-                  {Integer(resource_entry.first),
-                   Integer(window.first * raw_scale),
-                   Integer(window.second * raw_scale)});
+              phase_windows.push_back({Integer(resource_entry.first),
+                                       Integer(window.first * raw_scale),
+                                       Integer(window.second * raw_scale)});
             }
           }
           Map<Buffer, Array<Integer>> phase_frontiers;
@@ -7123,19 +7105,18 @@ private:
           for (const auto &entry : phase_buffer_access_windows) {
             Array<Array<Integer>> windows;
             for (const std::array<int64_t, 4> &window : entry.second.windows) {
-              windows.push_back(
-                  {Integer(window[0]), Integer(window[1]),
-                   Integer(window[2] * raw_scale),
-                   Integer(window[3] * raw_scale)});
+              windows.push_back({Integer(window[0]), Integer(window[1]),
+                                 Integer(window[2] * raw_scale),
+                                 Integer(window[3] * raw_scale)});
             }
             phase_access_windows.Set(entry.second.buffer, windows);
           }
 
           const std::string prefix =
               "tl.sunmmio.pipeline.compact_" + std::string(phase.name);
-          annotations.Set(prefix + "_raw_latency",
-                          Integer(std::max<int64_t>(1, phase_duration) *
-                                  raw_scale));
+          annotations.Set(
+              prefix + "_raw_latency",
+              Integer(std::max<int64_t>(1, phase_duration) * raw_scale));
           annotations.Set(prefix + "_resources", phase_resources);
           annotations.Set(prefix + "_resource_windows_raw", phase_windows);
           annotations.Set(prefix + "_buffer_frontiers_raw", phase_frontiers);
@@ -7249,10 +7230,9 @@ static tvm::transform::Pass CreateSunmmioPipelinePlanningILP(
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
     CheckMXViewPipeline(f);
     PrimFuncNode *fptr = f.CopyOnWrite();
-    fptr->body = SunmmioPipelinePlannerILP::Substitute(f, debug, pipeline_mode,
-                                                       force_nested_pipeline,
-                                                       force_nested_summary,
-                                                       expose_child_phases);
+    fptr->body = SunmmioPipelinePlannerILP::Substitute(
+        f, debug, pipeline_mode, force_nested_pipeline, force_nested_summary,
+        expose_child_phases);
     return f;
   };
   return CreatePrimFuncPass(pass_func, 0, pass_name, {});
@@ -7269,8 +7249,7 @@ tvm::transform::Pass SunmmioMultilayerPipelinePlanningILP(bool debug = false) {
   return CreateSunmmioPipelinePlanningILP(
       debug, "multilayer_ilp", /*force_nested_pipeline=*/true,
       /*force_nested_summary=*/true,
-      /*expose_child_phases=*/false,
-      "tl.SunmmioMultilayerPipelinePlanningILP");
+      /*expose_child_phases=*/false, "tl.SunmmioMultilayerPipelinePlanningILP");
 }
 
 tvm::transform::Pass

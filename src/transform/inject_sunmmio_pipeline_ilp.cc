@@ -498,13 +498,12 @@ private:
             return;
           }
           Map<Buffer, Array<Array<Integer>>> logical_windows =
-              Downcast<Map<Buffer, Array<Array<Integer>>>>(
-                  annotation.value());
+              Downcast<Map<Buffer, Array<Array<Integer>>>>(annotation.value());
           Map<Buffer, Array<Array<Integer>>> physical_windows;
           for (const auto &[buffer, windows] : logical_windows) {
             auto remap_it = buffer_remap_.find(buffer);
-            Buffer ping = remap_it == buffer_remap_.end() ? buffer
-                                                          : (*remap_it).second;
+            Buffer ping =
+                remap_it == buffer_remap_.end() ? buffer : (*remap_it).second;
             auto peer_it = bank_peer_buffers_.find(buffer.get());
             for (const Array<Integer> &window : windows) {
               ICHECK_EQ(window.size(), 4U);
@@ -523,8 +522,7 @@ private:
               if (existing) {
                 target_windows = existing.value();
               }
-              target_windows.push_back(
-                  {window[1], window[2], window[3]});
+              target_windows.push_back({window[1], window[2], window[3]});
               physical_windows.Set(target, target_windows);
             }
           }
@@ -1464,10 +1462,9 @@ private:
         max(0, for_node->extent - steady_state_max_iter_offset);
     PrimExpr super_count = floordiv(steady_count, Integer(2));
     const int64_t static_steady_count =
-        static_extent == nullptr
-            ? -1
-            : static_cast<int64_t>(static_extent->value) -
-                  steady_state_max_iter_offset;
+        static_extent == nullptr ? -1
+                                 : static_cast<int64_t>(static_extent->value) -
+                                       steady_state_max_iter_offset;
 
     auto rewrite_body_at_base = [&](const PrimExpr &base,
                                     int base_parity) -> Array<Stmt> {
@@ -1510,10 +1507,9 @@ private:
                               Bool(true));
         block_annotations.Set("tl.sunmmio.pipeline.compact_phase_kind",
                               String(phase_name));
-        block_annotations.Set(
-            "tl.sunmmio.pipeline.compact_phase_group",
-            for_node->annotations.at(
-                "tl.sunmmio.pipeline.compact_phase_group"));
+        block_annotations.Set("tl.sunmmio.pipeline.compact_phase_group",
+                              for_node->annotations.at(
+                                  "tl.sunmmio.pipeline.compact_phase_group"));
         auto copy_annotation = [&](const std::string &suffix,
                                    const char *target) {
           const std::string source = prefix + suffix;
@@ -1547,10 +1543,9 @@ private:
 
       auto assemble_variant = [&]() -> Stmt {
         Array<Stmt> variant;
-        for (const auto &phase :
-             {std::make_pair("prologue", prologue_phase),
-              std::make_pair("body", body_phase),
-              std::make_pair("epilogue", epilogue_phase)}) {
+        for (const auto &phase : {std::make_pair("prologue", prologue_phase),
+                                  std::make_pair("body", body_phase),
+                                  std::make_pair("epilogue", epilogue_phase)}) {
           Optional<Stmt> wrapped =
               wrap_compact_phase(phase.first, phase.second);
           if (wrapped) {
@@ -1585,10 +1580,9 @@ private:
                                              replaced_loop_var));
         }
         if (static_steady_count != 0) {
-          body_phase.push_back(
-              For(for_node->loop_var, PrimExpr(0), steady_count,
-                  ForKind::kSerial, SeqStmt::Flatten(steady_body),
-                  for_node->thread_binding, {}));
+          body_phase.push_back(For(
+              for_node->loop_var, PrimExpr(0), steady_count, ForKind::kSerial,
+              SeqStmt::Flatten(steady_body), for_node->thread_binding, {}));
         }
 
         PrimExpr epilogue_base = steady_count - Integer(1);
@@ -1597,8 +1591,8 @@ private:
           int id = name2id(order_str);
           PrimExpr replaced_loop_var =
               epilogue_base + iter_offset + for_node->min;
-          epilogue_phase.push_back(rewrite_stmt(
-              pipeline_body_statements[id], id, replaced_loop_var));
+          epilogue_phase.push_back(rewrite_stmt(pipeline_body_statements[id],
+                                                id, replaced_loop_var));
         }
         return assemble_variant();
       }
@@ -1615,10 +1609,9 @@ private:
       // bodies structurally, so a range(0) loop would manufacture accesses
       // that have no matching finite-horizon port window.
       if (static_steady_count < 0 || static_steady_count >= 2) {
-        body_phase.push_back(
-            For(for_node->loop_var, PrimExpr(0), super_count,
-                ForKind::kSerial, SeqStmt::Flatten(super_body),
-                for_node->thread_binding, {}));
+        body_phase.push_back(For(for_node->loop_var, PrimExpr(0), super_count,
+                                 ForKind::kSerial, SeqStmt::Flatten(super_body),
+                                 for_node->thread_binding, {}));
       }
 
       // After all complete pairs, an odd steady_count leaves base
@@ -1763,8 +1756,9 @@ private:
   Map<Buffer, Buffer> peer_remap_;
 };
 
-tvm::transform::Pass CreateInjectSunmmioPipelineILP(
-    bool export_compact_child_phases, const char *pass_name) {
+tvm::transform::Pass
+CreateInjectSunmmioPipelineILP(bool export_compact_child_phases,
+                               const char *pass_name) {
   using namespace tir::transform;
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
     const PrimFunc &original = f;
@@ -1813,8 +1807,7 @@ tvm::transform::Pass CreateInjectSunmmioPipelineILP(
 
 tvm::transform::Pass InjectSunmmioPipelineILP() {
   return CreateInjectSunmmioPipelineILP(
-      /*export_compact_child_phases=*/false,
-      "tl.InjectSunmmioPipelineILP");
+      /*export_compact_child_phases=*/false, "tl.InjectSunmmioPipelineILP");
 }
 
 tvm::transform::Pass InjectSunmmioPipelineCompactPhasesILP() {

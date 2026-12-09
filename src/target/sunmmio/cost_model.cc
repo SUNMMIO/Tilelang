@@ -1524,12 +1524,14 @@ double CostModel::EstimateDelay(DeviceType device_type, const tir::Stmt &stmt,
                                 const CostModelOptions &options) {
   CostModelContext context;
   context.options = options;
-  return static_cast<double>(Estimate(device_type, stmt, context).latency_cycles);
+  return static_cast<double>(
+      Estimate(device_type, stmt, context).latency_cycles);
 }
 
 double CostModel::EstimateDelay(DeviceType device_type, const tir::Stmt &stmt,
                                 const CostModelContext &context) {
-  return static_cast<double>(Estimate(device_type, stmt, context).latency_cycles);
+  return static_cast<double>(
+      Estimate(device_type, stmt, context).latency_cycles);
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
