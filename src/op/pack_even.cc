@@ -99,7 +99,7 @@ public:
     LayoutMap layouts;
     if (level == InferLevel::kStrict) {
       int align = GetSunmmioTileProcessorConfig(T.target).rsram_align_bytes;
-      for (auto b : {src->buffer, dst->buffer})
+      for (const auto &b : {src->buffer, dst->buffer})
         layouts.Set(b, sunmmio::MakeAlignedRowMajor(b->shape, b->dtype, align));
     }
     return layouts;
@@ -115,7 +115,7 @@ public:
     int rank = src->region.size();
     ICHECK(rank > 0 && dst->region.size() == size_t(rank))
         << "pack requires equal nonzero ranks";
-    for (auto region : {src, dst}) {
+    for (const auto &region : {src, dst}) {
       auto buf = region->buffer;
       ICHECK(is_zero(buf->elem_offset) && buf->strides.empty())
           << "pack requires zero-offset contiguous buffers";
