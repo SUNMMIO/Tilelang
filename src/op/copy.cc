@@ -692,6 +692,38 @@ LayoutMap CopyNode::InferLayout(const LayoutInferArgs &T,
   // (ZZ, ZZZ, or ZZN).  DRAM layouts are user-specified and immutable,
   // so an incompatible layout is a hard error.
   if (copy_inst == CopyInst::kSunmmioDMACopy) {
+    // Preserve the physical carrier of whole rank-1 DRAM copies. Rebuilding
+    // a layout from only logical extents would discard the DRAM padding and
+    // introduce a needless layout transform at the RSRAM boundary. kCommon
+    // proposals cannot override explicit/strict SRAM layout constraints.
+    if (level == InferLevel::kCommon && src->dtype == dst->dtype &&
+        src->shape.size() == 1 && dst->shape.size() == 1 &&
+        !sunmmio::IsMXDType(src->dtype) &&
+        T.analyzer->CanProve(src->shape[0] == dst->shape[0]) &&
+        T.analyzer->CanProve(src_range[0]->min == 0) &&
+        T.analyzer->CanProve(dst_range[0]->min == 0) &&
+        T.analyzer->CanProve(src_range[0]->extent == src->shape[0]) &&
+        T.analyzer->CanProve(dst_range[0]->extent == dst->shape[0])) {
+      Buffer dram, sram;
+      if (src.scope() == "global" && dst.scope() == kSunmmioScopeRSRAM) {
+        dram = src;
+        sram = dst;
+      } else if (dst.scope() == "global" && src.scope() == kSunmmioScopeRSRAM) {
+        dram = dst;
+        sram = src;
+      }
+      if (dram.defined() && T.global_layout_map.count(dram)) {
+        Layout layout = T.global_layout_map[dram];
+        const auto *cute = layout.as<CuteLayoutNode>();
+        if (cute && cute->GetModeShape().size() == 1 &&
+            cute->GetDimLevels().size() == 1 &&
+            cute->GetDimLevels()[0].IntValue() == 1 &&
+            is_one(cute->GetModeStride()[0]) &&
+            T.analyzer->CanProve(cute->GetModeShape()[0] > dram->shape[0])) {
+          return {{sram, layout}};
+        }
+      }
+    }
     auto weight_layouts =
         InferSunmmioMXWeightTransferLayout(T, src, dst, level);
     if (weight_layouts.has_value())
@@ -1324,6 +1356,10 @@ Stmt CopyNode::LowerSunmmioDramRsramCopy(const LowerArgs &T,
       found_non_singleton = true;
       canonical.push_back(extent);
     }
+    // A one-element row still has a physical padded carrier. Do not turn
+    // its logical shape into rank zero while the carrier remains rank one.
+    if (canonical.empty() && !shape.empty())
+      canonical.push_back(shape.back());
     return canonical;
   };
   auto shape_matches = [&](const Array<PrimExpr> &lhs,

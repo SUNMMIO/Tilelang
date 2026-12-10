@@ -1065,6 +1065,14 @@ def all_gather(
     -------
     tir.Call
         The TIR intrinsic call handle for `tl.tileop.comm_allgather`.
+
+    Notes
+    -----
+    On SunMMIO, a horizontal gather can write an ASRAM panel directly and a
+    vertical gather can write a WSRAM panel directly. A full-mesh gather
+    forwards from its destination in the second phase and requires readable
+    storage. Gather into RSRAM before copying to an explicit operand bank.
+
     Examples
     --------
     >>> all_gather(A_local, C_local, direction="horizontal")

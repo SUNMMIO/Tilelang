@@ -265,6 +265,10 @@ from tilelang.layout import (
 
 If `MeshTensor` does not explicitly pass `layout`, the current implementation constructs defaults for the global shape and shard shape according to rank and dtype. A rank-1 tensor with a regular dtype uses a 1024-byte-aligned row-major layout; a rank >= 2 tensor uses a 32x32-blocked ZZ layout on its last two dimensions. A rank >= 2 tensor with an MX dtype uses MXZZ, while rank-1 MX tensors are unsupported. In scenarios such as GEMM, block-level data movement, and inter-core gather, users usually do not need to declare a layout manually.
 
+After resolving the mesh dimensions, a static, contiguous rank-1 DRAM shard with fewer than 1024 bytes of ordinary byte-addressed elements is given at least 1024 bytes of physical coverage. This applies even when the global tensor explicitly declares compact row-major. Its logical shape and valid elements are unchanged. If this padding changes an explicitly supplied shard layout, the compiler emits a warning with the buffer name, logical extent and old/new byte coverage; the host must provide the padded per-core allocation. For example, a BF16 `[1536]` tensor sharded over four mesh columns has 384 logical elements per core but a 512-element (1024-byte) carrier. Larger explicit layouts, strided views and raw non-MeshTensor buffers are not normalized by this rule.
+
+For a same-shape whole-buffer DRAM↔RSRAM copy, layout inference propagates the padded rank-1 row-major carrier to an unconstrained RSRAM buffer. This avoids a padding-only layout transform. Ordinary RSRAM alignment is still 64 bytes; the stronger 1024-byte coverage serves the DRAM transfer. Compatible non-strict 1D row-major requests (for example a reduction output and its writeback) retain the larger carrier. Explicit or strict SRAM layout constraints are not overridden. Padding does not become valid arithmetic or reduction input. A shared RSRAM buffer used for both input and output copies requires compatible physical coverage on both DRAM shards. For example, a 144-element FP32 input with 1024 bytes of coverage and an output with 2048 bytes require a rank-1 layout conversion that the backend cannot lower.
+
 Explicit layout is mainly for advanced scenarios, such as interfacing with an externally fixed data format, reproducing an existing layout, or debugging layout-related issues. In those cases, users can manually construct layouts:
 
 ```python
@@ -990,6 +994,30 @@ These functions are for local bitwise reductions in integer or bit-mask scenario
 - `dim`: reduction dimension. The default is the last dimension.
 - `clear`: whether to clear the output before reduce. The default is `True`.
 - Return value: a statement expressing reduce.
+
+#### One-dimensional FP32 prefix sum: `T.cumsum`
+
+The Sunmmio path supports forward inclusive scans of complete, contiguous,
+rank-one `shared.rsram` FP32 buffers. Use `dim=0` (or equivalent `-1`) with a
+static length in `[128, 4096]` divisible by 128. Omit `dst` for in-place execution,
+or supply a separate destination with matching shape and dtype. Layout is
+inferred; no explicit layout annotation is needed.
+
+```python
+# local is already loaded from DRAM: shape=[512], FP32, contiguous RSRAM.
+# Each core scans its own row; this is not a cross-core scan.
+T.cumsum(local, dim=0)  # local[i] = sum(input_local[0:i+1])
+```
+
+Codegen uses existing SUVM tile slice, insert and add operations for 128-element
+segments, with FP32 carry between segments and no SRAM intermediate per scan
+stage. The sync pass tracks input-transfer and output-store dependencies.
+Tree reassociation is not bitwise-equivalent to sequential FP32 accumulation;
+validate application tolerances, especially for cancellation and large ranges.
+
+Reverse scans, BF16, multidimensional buffers, partial regions, explicit strides,
+nonzero `elem_offset`, distinct alias views and partial segments are currently
+rejected. The 4096 limit bounds static code expansion, not hardware capacity.
 
 ### 3.9 Kernel and Loops
 
