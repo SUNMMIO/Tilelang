@@ -1606,7 +1606,7 @@ void CodeGenTileLangSunMMIO::EmitFor(const tir::ForNode *op) {
       NewValueName(), BinaryOp::kAdd, ArithmeticFlavor::kIndex, min, extent,
       SunMMIOType{SunMMIOType::Kind::kIndex, DataType::Int(32), 1, {}},
       DataType::Int(32));
-  std::string iv = "%" + op->loop_var->name_hint;
+  std::string iv = NewValueName();
   builder_->BeginFor(iv, min, upper, step, op->annotations,
                      local_live_out_values);
   EnterScope();
@@ -2944,6 +2944,28 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitRegionCall(
                               planned_shape);
 }
 
+SunMMIOValue
+CodeGenTileLangSunMMIO::EmitSlideBlock(const SunMMIOValue &current,
+                                       const std::optional<SunMMIOValue> &next,
+                                       int64_t lanes) {
+  auto dtype = current.dtype;
+  auto shifted =
+      builder_->TileSlice(NewValueName(), current, {EmitConstIndex(1)},
+                          MakeTileType(dtype, {lanes - 1}), dtype);
+  auto result = builder_->TileFill(NewValueName(), EvalExpr(make_zero(dtype)),
+                                   current.type, dtype);
+  result = builder_->TileInsertSlice(NewValueName(), result, shifted,
+                                     {EmitConstIndex(0)}, current.type, dtype);
+  if (next) {
+    auto head = builder_->TileSlice(NewValueName(), *next, {EmitConstIndex(0)},
+                                    MakeTileType(dtype, {1}), dtype);
+    result = builder_->TileInsertSlice(NewValueName(), result, head,
+                                       {EmitConstIndex(lanes - 1)},
+                                       current.type, dtype);
+  }
+  return result;
+}
+
 SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
   CallBucket bucket = ClassifyCall(op);
   if (bucket == CallBucket::kUnsupported) {
@@ -2967,6 +2989,95 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     fv = EnsureType(fv, tv.type, tv.dtype);
     DataType dtype = CanonicalizeSuvmDType(op->dtype);
     return builder_->Select(NewValueName(), cond, tv, fv, tv.type, dtype);
+  } else if (callee == "tl.sunmmio_slide_region" ||
+             callee == "tl.sunmmio_pack_even" ||
+             callee == "tl.sunmmio_pack_odd" ||
+             callee == "tl.sunmmio_slide_window") {
+    auto view = [&](const PrimExpr &arg) {
+      auto region = NormalizeRegionTracked(arg);
+      auto &binding = LookupBuffer(region->buffer);
+      auto dtype = region->buffer->dtype;
+      auto dims = region->region.size();
+      auto lanes = Downcast<IntImm>(region->region.back()->extent)->value;
+      std::vector<SunMMIOValue> indices;
+      for (size_t i = 0; i < dims; ++i) {
+        auto range = region->region[i];
+        MarkVisitedExprTree(range->min);
+        MarkVisitedExprTree(range->extent);
+        PrimExpr offset = range->min;
+        if (i + 1 == dims)
+          offset = floordiv(offset, Integer(lanes));
+        indices.push_back(EnsureIndex(EvalExpr(offset)));
+      }
+      return builder_->GetPartitionedTileView(
+          NewValueName(), {dtype, binding.handle, binding.buffer_type}, indices,
+          {int(dims - 1)}, MakeTileViewType(dtype, {lanes}), dtype);
+    };
+    auto dst = view(op->args[0]);
+    auto dtype = dst.dtype;
+    auto lanes = ExtractStaticShape(dst.type).back();
+    if (callee == "tl.sunmmio_slide_window") {
+      ICHECK_EQ((op->args.size() - 1) % 4, 0U);
+      auto type = MakeTileType(dtype, {lanes});
+      auto result = builder_->TileFill(NewValueName(),
+                                       EvalExpr(make_zero(dtype)), type, dtype);
+      for (size_t i = 1; i < op->args.size(); i += 4) {
+        auto src = view(op->args[i]);
+        auto value = builder_->TileLoad(NewValueName(), src, type, std::nullopt,
+                                        std::nullopt, dtype);
+        for (size_t j = i + 1; j < i + 4; ++j)
+          MarkVisitedExprTree(op->args[j]);
+        int64_t begin = Downcast<IntImm>(op->args[i + 1])->value;
+        int64_t dest = Downcast<IntImm>(op->args[i + 2])->value;
+        int64_t count = Downcast<IntImm>(op->args[i + 3])->value;
+        ICHECK(begin >= 0 && dest >= 0 && count > 0 && begin + count <= lanes &&
+               dest + count <= lanes);
+        if (count == lanes) {
+          result = value;
+        } else {
+          auto part = builder_->TileSlice(NewValueName(), value,
+                                          {EmitConstIndex(begin)},
+                                          MakeTileType(dtype, {count}), dtype);
+          result =
+              builder_->TileInsertSlice(NewValueName(), result, part,
+                                        {EmitConstIndex(dest)}, type, dtype);
+        }
+      }
+      builder_->TileStore(result, dst, std::nullopt);
+      return SunMMIOValue{op->dtype, "", MapType(op->dtype)};
+    }
+    if (callee == "tl.sunmmio_pack_even" || callee == "tl.sunmmio_pack_odd") {
+      auto src = view(op->args[1]);
+      auto value = builder_->TileLoad(NewValueName(), src,
+                                      MakeTileType(dtype, {2 * lanes}),
+                                      std::nullopt, std::nullopt, dtype);
+      auto i32 = DataType::Int(32), i16 = DataType::Int(16);
+      auto pairs = builder_->TileBitcast(NewValueName(), value,
+                                         MakeTileType(i32, {lanes}), i32);
+      if (callee == "tl.sunmmio_pack_odd") {
+        pairs = builder_->Binary(
+            NewValueName(), BinaryOp::kShr, ArithmeticFlavor::kUnsignedInt,
+            pairs, EvalExpr(IntImm(i32, 16)), MakeTileType(i32, {lanes}), i32);
+      }
+      auto packed = builder_->Cast(NewValueName(), pairs,
+                                   MakeTileType(i16, {lanes}), i16);
+      auto result = builder_->TileBitcast(NewValueName(), packed,
+                                          MakeTileType(dtype, {lanes}), dtype);
+      builder_->TileStore(result, dst, std::nullopt);
+      return SunMMIOValue{op->dtype, "", MapType(op->dtype)};
+    }
+    auto tile = MakeTileType(dtype, {lanes});
+    auto load = [&](int i) {
+      return builder_->TileLoad(NewValueName(), view(op->args[i]), tile,
+                                std::nullopt, std::nullopt, dtype);
+    };
+    auto current = load(1);
+    std::optional<SunMMIOValue> next;
+    if (op->args.size() == 3)
+      next = load(2);
+    builder_->TileStore(EmitSlideBlock(current, next, lanes), dst,
+                        std::nullopt);
+    return SunMMIOValue{op->dtype, "", MapType(op->dtype)};
   } else if (callee == "tl.tileop.region") {
     return EmitRegionCall(tvm::ffi::GetRef<PrimExpr>(op));
   } else if (callee == "tl.sunmmio_cumsum") {
