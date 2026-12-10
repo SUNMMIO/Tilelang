@@ -615,6 +615,7 @@ struct Action {
   // in Phase 4. Null/empty for other kinds.
   Buffer shadow_buffer;
   Array<Range> shadow_range;
+  Layout shadow_layout;
 };
 
 // Walks the body and records the enclosing IR ancestor path for each
@@ -640,12 +641,23 @@ public:
   using Path = std::vector<Scope>;
 
   explicit ScopePathCollector(
-      const std::unordered_set<const CallNode *> &interesting)
-      : interesting_(interesting) {}
+      const std::unordered_set<const CallNode *> &interesting,
+      const PrimFunc &func = PrimFunc())
+      : interesting_(interesting) {
+    if (!func.defined())
+      return;
+    for (const char *key : {attr::kGlobalLayoutMap, attr::kLayoutMap})
+      if (auto layouts = func->GetAttr<Map<Buffer, Layout>>(key))
+        for (const auto &[buffer, layout] : layouts.value())
+          active_layouts_.Set(buffer, layout);
+  }
 
   void Run(const Stmt &body) { VisitStmt(body); }
 
   std::unordered_map<const CallNode *, Path> paths;
+  // Capture the actual source layout in the writer's lexical scope. Block
+  // annotations can refine function-level layout maps; do not guess a format.
+  std::unordered_map<const CallNode *, Layout> source_layouts;
   std::unordered_set<const CallNode *> conditional_calls;
   std::unordered_map<const VarNode *, std::unordered_set<const ForNode *>>
       binding_loops;
@@ -653,6 +665,7 @@ public:
 private:
   const std::unordered_set<const CallNode *> &interesting_;
   Path current_path_;
+  Map<Buffer, Layout> active_layouts_;
   std::vector<const ForNode *> loop_stack_;
   int conditional_depth_ = 0;
 
@@ -679,11 +692,18 @@ private:
   }
 
   void VisitStmt_(const BlockNode *op) final {
+    auto saved_layouts = active_layouts_;
+    for (const char *key : {attr::kGlobalLayoutMap, attr::kLayoutMap})
+      if (auto layouts = op->annotations.Get(key))
+        for (const auto &[buffer, layout] :
+             Downcast<Map<Buffer, Layout>>(layouts.value()))
+          active_layouts_.Set(buffer, layout);
     for (const Buffer &buffer : op->alloc_buffers)
       RecordBinding(buffer->data);
     for (const IterVar &iter : op->iter_vars)
       RecordBinding(iter->var);
     VisitStmt(op->body);
+    active_layouts_ = std::move(saved_layouts);
   }
   void VisitStmt_(const BlockRealizeNode *op) final { VisitStmt(op->block); }
 
@@ -702,6 +722,9 @@ private:
     const auto *call = op->value.as<CallNode>();
     if (call && interesting_.count(call)) {
       paths[call] = current_path_;
+      Buffer source = NormalizeToBufferRegion(call->args[0])->buffer;
+      if (auto layout = active_layouts_.Get(source))
+        source_layouts.emplace(call, layout.value());
       if (conditional_depth_ != 0)
         conditional_calls.insert(call);
     }
@@ -1503,13 +1526,15 @@ struct ReissueSource {
   bool clean;
   Buffer shadow;
   Array<Range> shadow_range;
+  Layout layout;
 };
 
 // Decide whether the writer's source is clean, and (if not) build the
 // private RSRAM snapshot buffer the Reissue rewrite will read from. The
 // snapshot's shape is the writer's source-region extents.
 ReissueSource AnalyzeReissueSource(const Stmt &body, const CallNode *writer,
-                                   const std::string &a_dist_name) {
+                                   const std::string &a_dist_name,
+                                   const ScopePathCollector &scopes) {
   BufferRegion src = NormalizeToBufferRegion(writer->args[0]);
   ReissueSource r;
   r.clean = SourceBufferCleanliness::Check(body, writer, src->buffer);
@@ -1518,6 +1543,19 @@ ReissueSource AnalyzeReissueSource(const Stmt &body, const CallNode *writer,
         MakeCompactBufferLike(src->buffer, src->region, kSunmmioScopeRSRAM,
                               a_dist_name + "_legalize_stage");
     r.shadow_range = MakeCompactRegion(src->region);
+    auto source_layout = scopes.source_layouts.find(writer);
+    ICHECK(source_layout != scopes.source_layouts.end())
+        << "LegalizeSunmmioGemm: missing source layout for replay snapshot of "
+        << src->buffer->name;
+    // This is a fresh allocation with region-sized logical extents, not an
+    // alias of the parent. Preserve layout structure and dtype-specific
+    // storage semantics while recomputing strides for the compact snapshot.
+    auto layout = DeriveLayoutLikeForDType(source_layout->second,
+                                           r.shadow->shape, r.shadow->dtype);
+    ICHECK(layout.defined())
+        << "LegalizeSunmmioGemm: cannot derive replay snapshot layout for "
+        << src->buffer->name;
+    r.layout = layout.value();
   }
   return r;
 }
@@ -1581,6 +1619,7 @@ Action MakeReissueAction(const GemmReachingDef &g, const CallNode *writer,
   entry.restore_after_loop = restore_after_loop;
   entry.shadow_buffer = src.shadow;
   entry.shadow_range = src.shadow_range;
+  entry.shadow_layout = src.layout;
   return entry;
 }
 
@@ -1796,7 +1835,8 @@ std::vector<Action> BuildPlan(
                                          inline_restore, restore_after_loop));
       } else if (co_scoped || IsPathPrefix(wit->second, git->second)) {
         ValidateCollectiveReissueScope(writer, g.gemm, paths);
-        ReissueSource src = AnalyzeReissueSource(body, writer, g.a_dist->name);
+        ReissueSource src =
+            AnalyzeReissueSource(body, writer, g.a_dist->name, paths);
         plan.push_back(MakeReissueAction(g, writer, src, preserve_writer,
                                          inline_restore, restore_after_loop));
       } else {
@@ -1847,7 +1887,8 @@ std::vector<Action> BuildPlan(
       // Cleanliness is a property of the writer's source — decided once;
       // the snapshot (if any) is shared by all consumer entries so the
       // Block gets exactly one shadow allocation.
-      ReissueSource src = AnalyzeReissueSource(body, writer, g.a_dist->name);
+      ReissueSource src =
+          AnalyzeReissueSource(body, writer, g.a_dist->name, paths);
       for (const CallNode *cgp : consumer_set) {
         ValidateCollectiveReissueScope(writer, cgp, paths);
         auto [inline_restore, restore_after_loop] = restore_placement(cgp);
@@ -1888,6 +1929,7 @@ public:
       if (e.kind == ActionKind::ReissueFromShadow &&
           added_shadows.insert(e.shadow_buffer.get()).second) {
         shadows_by_a_dist_[e.a_dist.get()].push_back(e.shadow_buffer);
+        shadow_layouts_.Set(e.shadow_buffer, e.shadow_layout);
       }
       if (e.restore_after_loop != nullptr) {
         auto &restores = loop_restores_[e.restore_after_loop];
@@ -1912,6 +1954,7 @@ private:
   // A_dist → one snapshot per reaching writer with a contested source.
   // All snapshots belong to the Block that owns the reused A_dist.
   std::unordered_map<const BufferNode *, Array<Buffer>> shadows_by_a_dist_;
+  Map<Buffer, Layout> shadow_layouts_;
   std::unordered_map<const ForNode *, std::vector<const Action *>>
       loop_restores_;
 
@@ -1934,6 +1977,12 @@ private:
     for (const Buffer &b : to_add)
       alloc_buffers.push_back(b);
     block.CopyOnWrite()->alloc_buffers = std::move(alloc_buffers);
+    Map<Buffer, Layout> layouts;
+    if (auto existing = block->annotations.Get(attr::kLayoutMap))
+      layouts = Downcast<Map<Buffer, Layout>>(existing.value());
+    for (const Buffer &shadow : to_add)
+      layouts.Set(shadow, shadow_layouts_[shadow]);
+    block.CopyOnWrite()->annotations.Set(attr::kLayoutMap, layouts);
     return block;
   }
 
@@ -2207,7 +2256,7 @@ PrimFunc Run(PrimFunc f, bool twice) {
   for (const auto &reader : all_gemm_readers) {
     interesting.insert(reader.gemm);
   }
-  ScopePathCollector path_collector(interesting);
+  ScopePathCollector path_collector(interesting, f);
   path_collector.Run(fp->body);
 
   // Phase 3: per-gemm action plan.
