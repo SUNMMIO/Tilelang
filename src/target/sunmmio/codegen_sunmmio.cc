@@ -3270,6 +3270,8 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     }
     attrs[SunMMIOCallAttrKey::kMcastBatchEnd] =
         op->annotations.count(tl::kCommMcastBatchEndAttr) != 0;
+    attrs[SunMMIOCallAttrKey::kPutBroadcast] =
+        op->annotations.count(tl::kCommPutBroadcastAttr) != 0;
     if (auto deferred = op->annotations.Get(tl::kCommMcastDeferredSyncAttr)) {
       attrs[SunMMIOCallAttrKey::kMcastDeferredSync] =
           Downcast<Integer>(*deferred).IntValue();

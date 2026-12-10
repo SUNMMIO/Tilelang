@@ -726,6 +726,9 @@ def test_comm_dynamic_pair_put_lowers_to_one_broadcast():
     assert len(broadcast_calls) == 1
     assert int(broadcast_calls[0].args[2].value) == 0
     assert _eval_per_core_i64(broadcast_calls[0].args[4]) == [2, 1, 8, 4] * 4
+    assert _eval_per_core_i64(broadcast_calls[0].annotations["tl.comm_barrier_mask"]) == [
+        mask for mask in (0x000F, 0x00F0, 0x0F00, 0xF000) for _ in range(4)
+    ]
 
 
 def test_comm_dynamic_column_pair_put_lowers_to_one_broadcast():
@@ -748,6 +751,7 @@ def test_comm_dynamic_column_pair_put_lowers_to_one_broadcast():
     assert len(broadcast_calls) == 1
     assert int(broadcast_calls[0].args[2].value) == 1
     assert _eval_per_core_i64(broadcast_calls[0].args[4]) == [2] * 4 + [1] * 4 + [8] * 4 + [4] * 4
+    assert _eval_per_core_i64(broadcast_calls[0].annotations["tl.comm_barrier_mask"]) == [0x1111, 0x2222, 0x4444, 0x8888] * 4
 
 
 def test_comm_dynamic_put_cannot_skip_route_validation():
@@ -765,7 +769,7 @@ def test_comm_dynamic_put_cannot_skip_route_validation():
             tilelang.transform.LowerTileOp()(mod)
 
 
-def test_comm_dynamic_row_ring_put_lowers_with_cycle_barrier():
+def test_comm_dynamic_row_ring_put_lowers_with_row_barrier():
     @T.prim_func
     def main():
         with T.Kernel(16, threads=128) as cid:
@@ -790,7 +794,7 @@ def test_comm_dynamic_row_ring_put_lowers_with_cycle_barrier():
     assert "tl.comm_barrier_mask" in broadcast_calls[0].annotations
 
 
-def test_comm_dynamic_column_ring_put_lowers_with_cycle_barrier():
+def test_comm_dynamic_column_ring_put_lowers_with_column_barrier():
     @T.prim_func
     def main():
         with T.Kernel(16, threads=128) as cid:
@@ -846,6 +850,37 @@ def test_comm_dynamic_put_rejects_non_line_uniform_if():
         mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
         with pytest.raises(Exception, match="must be uniform across each communication line"):
             tilelang.transform.ValidateDynamicCommPutRoutes()(mod)
+
+
+@pytest.mark.parametrize("scope", ["column", "endpoints", "diagonal", "loop"])
+def test_comm_static_put_requires_line_uniform_control_flow(scope):
+    @T.prim_func
+    def main():
+        with T.Kernel(16, threads=128) as cid:
+            src = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            if scope == "column":
+                if cid % 4 == 0:
+                    T.comm.put(src, dst, 0, 4)
+            elif scope == "endpoints":
+                if cid == 0 or cid == 4:
+                    T.comm.put(src, dst, 0, 4)
+            elif scope == "diagonal":
+                if cid % 4 == 0:
+                    T.comm.put(src, dst, 0, 5)
+            else:
+                for _ in T.serial(1 + cid // 4):
+                    T.comm.put(src, dst, 0, 4)
+
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        validate = tilelang.transform.ValidateDynamicCommPutRoutes()
+        if scope == "column":
+            validate(mod)
+        else:
+            with pytest.raises(Exception, match="must be uniform across each communication line"):
+                validate(mod)
 
 
 def test_comm_dynamic_runtime_peer_is_rejected():
@@ -965,7 +1000,7 @@ def test_comm_put_lower(M, N, block_M, block_N, dtype, accum_dtype):
     assert len(calls) == 2
     assert [int(call.args[2]) for call in calls] == [1, 0]
     assert [int(call.args[5]) for call in calls] == [4, 4]
-    assert [int(call.args[6]) for call in calls] == [4, 8]
+    assert [int(call.args[6]) for call in calls] == [15, 15]
     assert [int(call.args[8]) for call in calls] == [6, 10]
 
 

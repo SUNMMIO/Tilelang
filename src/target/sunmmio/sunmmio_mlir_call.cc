@@ -789,6 +789,56 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
                                      : mlir::suvm::SyncUnits::vlink;
     SunmmioMlirContext::SyncUnitMask link_mask =
         SunmmioMlirContext::ToSyncUnitMask(link);
+    auto direction_attr =
+        mlir::suvm::McastDirectionAttr::get(&ctx_.mlir_ctx, direction);
+    auto unit_attr = mlir::suvm::UnitAttr::get(&ctx_.mlir_ctx, sending_unit);
+    auto create_config = [&](mlir::UnitAttr pinned) {
+      return mlir::suvm::MulticastConfigOp::create(
+          ctx_.builder, type.MakeDebugLoc("broadcast_config"), src, dst,
+          send_mask, recv_mask, lane_mask, direction_attr, unit_attr, pinned);
+    };
+
+    if (get_bool_attr(SunMMIOCallAttrKey::kPutBroadcast).value_or(false)) {
+      ctx_.SubmitPreparedMcasts(type.MakeDebugLoc("broadcast_submit"));
+      drain_pending_before_barrier();
+      mlir::scf::IfOp if_op;
+      if (participant_mask) {
+        auto loc = type.Loc();
+        auto core = mlir::suvm::GetCoreIdOp::create(ctx_.builder, loc,
+                                                    ctx_.builder.getI64Type());
+        auto one = mlir::arith::ConstantIntOp::create(ctx_.builder, loc, 1, 64);
+        auto core_bit =
+            mlir::arith::ShLIOp::create(ctx_.builder, loc, one, core);
+        auto mask = mlir::arith::ConstantIntOp::create(ctx_.builder, loc,
+                                                       *participant_mask, 64);
+        auto member_bit =
+            mlir::arith::AndIOp::create(ctx_.builder, loc, core_bit, mask);
+        auto member = mlir::arith::CmpIOp::create(
+            ctx_.builder, loc, mlir::arith::CmpIPredicate::eq, member_bit,
+            core_bit);
+        if_op = mlir::scf::IfOp::create(ctx_.builder, loc, member,
+                                        /*withElseRegion=*/false);
+        ctx_.builder.setInsertionPointToStart(&if_op.getThenRegion().front());
+      }
+      emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
+                                    dynamic_participant_mask);
+      auto config_op = create_config(ctx_.builder.getUnitAttr());
+      emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
+                                    dynamic_participant_mask);
+      ctx_.AddPreparedMcast(config_op.getConfig(),
+                            {link_mask, sending_odma, false, barrier_key,
+                             participant_mask, candidates,
+                             dynamic_participant_mask});
+      ctx_.SubmitPreparedMcasts(type.MakeDebugLoc("broadcast_submit"));
+      emit_sync(link_mask);
+      ctx_.CloseCompletedMcastEpochs(
+          link_mask, type.MakeDebugLoc("multicast_post_barrier"));
+      if (if_op) {
+        ctx_.builder.setInsertionPointAfter(if_op);
+      }
+      return SunMMIOValue{ret_dtype, result_name, ret_type};
+    }
+
     if ((ctx_.PreparedMcastLinks() & link_mask) != 0 ||
         (ctx_.PreparedMcastOdmas() & sending_odma) != 0) {
       SunmmioMlirContext::SyncUnitMask prepared_links =
@@ -819,13 +869,7 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
       complete_mcast_using_odma(sending_odma);
     }
     emit_sync(sending_odma);
-    auto direction_attr =
-        mlir::suvm::McastDirectionAttr::get(&ctx_.mlir_ctx, direction);
-    auto unit_attr = mlir::suvm::UnitAttr::get(&ctx_.mlir_ctx, sending_unit);
-    auto config_op = mlir::suvm::MulticastConfigOp::create(
-        ctx_.builder, type.MakeDebugLoc("broadcast_config"), src, dst,
-        send_mask, recv_mask, lane_mask, direction_attr, unit_attr,
-        mlir::UnitAttr{});
+    auto config_op = create_config(mlir::UnitAttr{});
     // The previous transfer has released its configuration slot. Its peers
     // will rendezvous at the new pre-barrier after configuring this transfer.
     // Keep only the local work that TIR proved independent of this broadcast.

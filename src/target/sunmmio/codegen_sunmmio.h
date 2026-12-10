@@ -38,6 +38,7 @@ constexpr const char *kParticipantMask = "participant_mask";
 constexpr const char *kCandidateMasks = "candidate_masks";
 constexpr const char *kBarrierMaskKey = "barrier_mask_key";
 constexpr const char *kHasLaneMask = "has_lane_mask";
+constexpr const char *kPutBroadcast = "put_broadcast";
 constexpr const char *kHasDynamicParticipantMask =
     "has_dynamic_participant_mask";
 constexpr const char *kMcastBatchEnd = "mcast_batch_end";

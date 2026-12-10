@@ -1065,6 +1065,7 @@ private:
       accesses->push_back(MakeRegionAccess(
           NormalizeToBufferRegion(call->args[kBroadcastArgDst]), true,
           AccessProducerKind::kAsync, units, PrimExpr(), sending_odma));
+      *completed_inline = call->annotations.count(kCommPutBroadcastAttr) != 0;
       return true;
     }
     return false;
@@ -1668,10 +1669,12 @@ private:
       SunmmioSyncUnits required = SynchronizeBeforeLoads(argument_loads);
       bool broadcast = call->op.same_as(broadcast_());
       SunmmioSyncUnits deferred_units = kSunmmioSyncNone;
-      if (broadcast) {
-        if (active_summary_) {
-          active_summary_->forced_units |= kAllUnits;
-        }
+      if (broadcast && active_summary_) {
+        active_summary_->forced_units |= kAllUnits;
+      }
+      if (broadcast && completed_inline) {
+        required |= DrainPending();
+      } else if (broadcast) {
         const auto *direction =
             call->args[kBroadcastArgDirection].as<IntImmNode>();
         ICHECK(direction);
@@ -2161,6 +2164,8 @@ private:
     const auto *wait = GetEvaluateCall((*sequence)[index - 1]);
     const auto *previous = GetBroadcast((*sequence)[index - 2]);
     if (!next || !previous || !wait || !wait->op.same_as(sunmmio_sync()) ||
+        next->annotations.count(kCommPutBroadcastAttr) ||
+        previous->annotations.count(kCommPutBroadcastAttr) ||
         wait->annotations.count(kSunmmioCloseMcast) ||
         explicit_syncs_.count(ffi::GetRef<Call>(wait)) ||
         next->annotations.count(kSunmmioCloseMcast)) {
@@ -2176,7 +2181,8 @@ private:
     // wait. The other link has already launched when the matching wait runs.
     const auto *other =
         index >= 3 ? GetBroadcast((*sequence)[index - 3]) : nullptr;
-    if (other && index >= 4 && GetBroadcast((*sequence)[index - 4])) {
+    if (other && (other->annotations.count(kCommPutBroadcastAttr) ||
+                  (index >= 4 && GetBroadcast((*sequence)[index - 4])))) {
       return;
     }
     if (other && Link(previous) != link) {
@@ -2226,7 +2232,11 @@ private:
       }
     }
     for (size_t i = 0; i + 1 < sequence.size(); ++i) {
-      if (GetBroadcast(sequence[i]) && GetBroadcast(sequence[i + 1])) {
+      const auto *current = GetBroadcast(sequence[i]);
+      const auto *next = GetBroadcast(sequence[i + 1]);
+      if (current && next &&
+          !current->annotations.count(kCommPutBroadcastAttr) &&
+          !next->annotations.count(kCommPutBroadcastAttr)) {
         sequence.Set(i, SetBatchEnd(sequence[i], false));
       }
     }

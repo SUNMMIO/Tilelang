@@ -1008,8 +1008,10 @@ def put(
     On Sunmmio, dynamic routes require ``src_core == cid`` and a bijective
     destination mapping over the active cores. Every route must be a single
     row or column hop, and all routes in one call must use the same direction.
-    An explicit ``if`` is supported only when its condition depends on ``cid``
-    and compile-time constants and is uniform within each permutation cycle.
+    Each hop synchronizes all cores in its physical row or column. Control
+    flow around a put must be uniform within every line used by the route.
+    For a dynamic route, an explicit ``if`` must also be resolvable from
+    ``cid`` and compile-time constants.
     Dynamic puts inside ``for`` or ``while`` loops are rejected. ``T.where``
     and non-trivial block predicates are unsupported by the Sunmmio frontend.
     """

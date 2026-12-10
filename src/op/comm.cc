@@ -518,10 +518,13 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
                                  direction, mesh_ncol, analyzer);
     }
     Array<PrimExpr> args;
+    PrimExpr barrier_peers = direction == 0 ? MakeHorizontalMask(mesh_ncol)
+                                            : MakeVerticalMask(mesh_nrow);
     AppendBroadcastArgs(&args, src_region, dst_region, direction, masks,
-                        analyzer->Simplify(peer_mask), I32Imm(0),
+                        barrier_peers, I32Imm(0),
                         analyzer->Simplify(bcast_src_core));
     Map<String, ObjectRef> annotations;
+    annotations.Set(kCommPutBroadcastAttr, Integer(1));
     if (validated_barrier_mask.defined()) {
       annotations.Set(kCommBarrierMaskAttr,
                       analyzer->Simplify(validated_barrier_mask));

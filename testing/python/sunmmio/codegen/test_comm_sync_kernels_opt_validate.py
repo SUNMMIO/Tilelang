@@ -41,16 +41,16 @@ def comm_broadcast_kernel(M=128, N=128, block_M=32, block_N=32, dtype="bfloat16"
 
 
 @target("Sunmmio")
-def comm_put_kernel(M=128, N=128, block_M=32, block_N=32, dtype="bfloat16"):
+def comm_put_kernel():
     @T.prim_func
-    def main(A: T.Tensor((M, N), dtype)):
+    def main(A: T.Tensor((256,), T.int32)):
         with T.Kernel():
-            A_shared = T.alloc_shared((block_M, block_N), dtype, scope="shared.rsram")
-            B_shared = T.alloc_shared((block_M, block_N), dtype, scope="shared.rsram")
+            src = T.alloc_shared((256,), T.int32, scope="shared.rsram")
+            dst = T.alloc_shared((256,), T.int32, scope="shared.rsram")
 
-            for bx in T.serial(T.ceildiv(N, block_N)):
-                T.copy(A[0, bx * block_N], A_shared)
-                T.comm.put(A_shared, B_shared, (1, 2), (2, 3))
+            for _ in T.serial(2):
+                T.copy(A, src)
+                T.comm.put(src, dst, (1, 2), (2, 3))
 
     return main
 
@@ -421,11 +421,26 @@ def test_comm_put_kernel_codegen_validates_with_npuir_opt(tmp_path):
         tmp_path,
         mlir_filename="comm_put_kernel_suvm.mlir",
         expected_tokens=("suvm.copy_async", "suvm.mcast.config", "suvm.sync", "suvm.barrier.arrive_and_wait"),
+        opt_args=STRICT_OPT_ARGS,
     )
 
     mcast_lines = find_async_op_lines(src, "suvm.mcast.config")
-    assert len(mcast_lines) >= 2
+    assert len(mcast_lines) == 2
     assert all("send_mask =" in line and "recv_mask =" in line and "lane_mask =" in line for line in mcast_lines)
+    assert "suvm.barrier.init mask = 17476" in src
+    assert "suvm.barrier.init mask = 3840" in src
+
+    lines = src.splitlines()
+    for direction, link in [("col", "vlink"), ("row", "hlink")]:
+        index = next(i for i, line in enumerate(lines) if "suvm.mcast.config" in line and f"direction = {direction}" in line)
+        guard, before_config, config, before_submit, submit, sync, after_sync, end = [line.strip() for line in lines[index - 2 : index + 6]]
+        assert guard.startswith("scf.if ")
+        assert before_config.startswith("suvm.barrier.arrive_and_wait ")
+        assert config.startswith("%") and "pinned" in config
+        assert before_config == before_submit == after_sync
+        assert submit.startswith("suvm.mcast.submit ")
+        assert sync == f"suvm.sync {link}"
+        assert end == "}"
 
 
 def test_comm_dynamic_pair_put_codegen_has_no_sender_guard(tmp_path):
@@ -438,6 +453,9 @@ def test_comm_dynamic_pair_put_codegen_has_no_sender_guard(tmp_path):
     assert src.count("suvm.mcast.config") == 1
     assert src.count("suvm.get_core_id") == 1
     assert "lane_mask =" not in find_async_op_lines(src, "suvm.mcast.config")[0]
+    assert src.count("suvm.barrier.init") == 4
+    for mask in (15, 240, 3840, 61440):
+        assert f"suvm.barrier.init mask = {mask}" in src
 
 
 def test_comm_dynamic_column_pair_put_codegen_has_no_sender_guard(tmp_path):
@@ -452,9 +470,12 @@ def test_comm_dynamic_column_pair_put_codegen_has_no_sender_guard(tmp_path):
     assert "col" in mcast_lines[0]
     assert "lane_mask =" not in mcast_lines[0]
     assert src.count("suvm.get_core_id") == 1
+    assert src.count("suvm.barrier.init") == 4
+    for mask in (4369, 8738, 17476, 34952):
+        assert f"suvm.barrier.init mask = {mask}" in src
 
 
-def test_comm_dynamic_row_ring_put_codegen_uses_cycle_barriers(tmp_path):
+def test_comm_dynamic_row_ring_put_codegen_uses_row_barriers(tmp_path):
     src = _validate_kernel(
         comm_dynamic_row_ring_put_kernel(),
         tmp_path,
