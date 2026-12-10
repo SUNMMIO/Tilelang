@@ -840,9 +840,10 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
 
     return SunMMIOValue{ret_dtype, result_name, ret_type};
   } else if (callee == "tl.mma_sunmmio") {
-    ICHECK_EQ(operands.size(), 4)
-        << "tl.mma_sunmmio expects A/B/C tile views and an accumulate "
-           "condition as operands";
+    ICHECK(operands.size() == 4 || operands.size() == 5)
+        << "tl.mma_sunmmio expects A/B/store tile views, an optional "
+           "separate accumulator tile view, and an accumulate condition as "
+           "operands";
 
     mlir::Value a = ctx_.LookupMLIRValue(operands[0].value);
     ICHECK(a) << "Missing MLIR activation tile view for tl.mma_sunmmio `"
@@ -856,16 +857,26 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     auto w_ty = mlir::dyn_cast<mlir::suvm::TileViewType>(w.getType());
     ICHECK(w_ty) << "tl.mma_sunmmio expects weight to be a suvm.tile_view";
 
-    mlir::Value c = ctx_.LookupMLIRValue(operands[2].value);
-    ICHECK(c) << "Missing MLIR accumulator tile view for tl.mma_sunmmio `"
-              << operands[2].value << "`";
-    auto c_ty = mlir::dyn_cast<mlir::suvm::TileViewType>(c.getType());
-    ICHECK(c_ty) << "tl.mma_sunmmio expects accumulator to be a suvm.tile_view";
+    mlir::Value store = ctx_.LookupMLIRValue(operands[2].value);
+    ICHECK(store) << "Missing MLIR store tile view for tl.mma_sunmmio `"
+                  << operands[2].value << "`";
+    auto store_ty = mlir::dyn_cast<mlir::suvm::TileViewType>(store.getType());
+    ICHECK(store_ty) << "tl.mma_sunmmio expects store to be a suvm.tile_view";
 
-    mlir::Value accumulate = ctx_.LookupMLIRValue(operands[3].value);
+    const size_t load_index = operands.size() == 5 ? 3 : 2;
+    mlir::Value load = ctx_.LookupMLIRValue(operands[load_index].value);
+    ICHECK(load) << "Missing MLIR accumulator tile view for tl.mma_sunmmio `"
+                 << operands[load_index].value << "`";
+    auto load_ty = mlir::dyn_cast<mlir::suvm::TileViewType>(load.getType());
+    ICHECK(load_ty)
+        << "tl.mma_sunmmio expects accumulator to be a suvm.tile_view";
+
+    const size_t accumulate_index = operands.size() == 5 ? 4 : 3;
+    mlir::Value accumulate =
+        ctx_.LookupMLIRValue(operands[accumulate_index].value);
     ICHECK(accumulate)
         << "Missing MLIR accumulate condition for tl.mma_sunmmio `"
-        << operands[3].value << "`";
+        << operands[accumulate_index].value << "`";
     accumulate = type.EnsureI1(accumulate);
 
     bool trans_a =
@@ -877,8 +888,8 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     mlir::UnitAttr trans_attr =
         trans_b ? ctx_.builder.getUnitAttr() : mlir::UnitAttr();
     auto mma_op = mlir::suvm::TcMmaOp::create(
-        ctx_.builder, type.MakeDebugLoc("mma_sunmmio"), c, a, w, c, accumulate,
-        trans_attr);
+        ctx_.builder, type.MakeDebugLoc("mma_sunmmio"), store, a, w, load,
+        accumulate, trans_attr);
     VerifyAsyncOp(mma_op, "tl.mma_sunmmio");
     ctx_.AddPendingSyncOperation(
         mma_op.getOperation(),
