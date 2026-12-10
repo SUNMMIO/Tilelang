@@ -3667,8 +3667,11 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       std::optional<DataType> integer_preferred =
           canonical_integer_preferred_dtype(preferred_dtype);
       DataType expr_result_dtype = CanonicalizeSuvmDType(dtype).with_lanes(1);
+      // Narrowing a uniform numerator or divisor before division can change
+      // the quotient even when the consumer only needs a narrow result.
       bool use_integer_preferred =
-          integer_preferred.has_value() && expr_result_dtype.is_int();
+          integer_preferred.has_value() && expr_result_dtype.is_int() &&
+          op != BinaryOp::kFloorDiv && op != BinaryOp::kFloorMod;
       std::optional<DataType> operand_preferred_dtype =
           (supports_mixed_precision || use_integer_preferred) ? preferred_dtype
                                                               : std::nullopt;
@@ -3758,6 +3761,12 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         [&](CompareOp op, const PrimExpr &lhs_expr, const PrimExpr &rhs_expr,
             const std::optional<std::vector<int64_t>> &forced_shape,
             std::optional<DataType> operand_preferred_dtype) {
+          // A uniform predicate produces a scalar i1. Its operands have
+          // no mask lane width constraint, even for a BF16 select.
+          if (operand_preferred_dtype &&
+              !infer_tile_expr_shape(lhs_expr, state) &&
+              !infer_tile_expr_shape(rhs_expr, state))
+            operand_preferred_dtype.reset();
           SunMMIOValue lhs =
               lower_expr(lhs_expr, state, operand_preferred_dtype);
           SunMMIOValue rhs =
@@ -4217,13 +4226,17 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       return emit_binary(BinaryOp::kDiv, div->a, div->b, div->dtype);
     }
     if (const auto *div = expr.as<FloorDivNode>()) {
-      return emit_binary(BinaryOp::kDiv, div->a, div->b, div->dtype);
+      return emit_binary(div->dtype.is_int() ? BinaryOp::kFloorDiv
+                                             : BinaryOp::kDiv,
+                         div->a, div->b, div->dtype);
     }
     if (const auto *mod = expr.as<ModNode>()) {
       return emit_binary(BinaryOp::kMod, mod->a, mod->b, mod->dtype);
     }
     if (const auto *mod = expr.as<FloorModNode>()) {
-      return emit_binary(BinaryOp::kMod, mod->a, mod->b, mod->dtype);
+      return emit_binary(mod->dtype.is_int() ? BinaryOp::kFloorMod
+                                             : BinaryOp::kMod,
+                         mod->a, mod->b, mod->dtype);
     }
     if (const auto *min = expr.as<MinNode>()) {
       return emit_binary(BinaryOp::kMin, min->a, min->b, min->dtype);
