@@ -813,6 +813,29 @@ def SunmmioPipelinePlanningILP(debug: bool = False):
     return _ffi_api.SunmmioPipelinePlanningILP(debug)  # type: ignore
 
 
+def SunmmioMultilayerPipelinePlanningILP(debug: bool = False):
+    """Legacy summary-based planner for explicitly nested pipelines.
+
+    Each child loop is solved first and exported to its parent as a command
+    with resource-occupancy windows and buffer-access frontiers. The current
+    implementation accepts direct, static nests up to three pipeline levels.
+    """
+    return _ffi_api.SunmmioMultilayerPipelinePlanningILP(debug)  # type: ignore
+
+
+def SunmmioMultilayerPipelinePlanningStepILP(debug: bool = False):
+    """Plan the deepest remaining loops for compact phase exposure.
+
+    Ancestor ``T.Pipelined`` loops remain unplanned. After the returned child
+    schedules are injected into phase blocks, a subsequent step plans the
+    parent from the child's prologue, repeated steady body, and epilogue.
+    """
+    # This step was added after some prebuilt Python FFI namespaces were
+    # generated. Resolve it from the live registry so an updated compiler
+    # library does not require regenerating that namespace module.
+    return tvm.get_global_func("tl.transform.SunmmioMultilayerPipelinePlanningStepILP")(debug)
+
+
 def InjectSunmmioPipelineILP():
     """InjectSunmmioPipeline
 
@@ -822,6 +845,16 @@ def InjectSunmmioPipelineILP():
         The result pass
     """
     return _ffi_api.InjectSunmmioPipelineILP()  # type: ignore
+
+
+def InjectSunmmioPipelineCompactPhasesILP():
+    """Inject solved child pipelines as compact executable phase blocks.
+
+    This intermediate multilayer pass preserves prologue, repeated steady
+    body, and epilogue as at most three parent-visible commands.  The ordinary
+    injector remains responsible for the final parent schedule.
+    """
+    return tvm.get_global_func("tl.transform.InjectSunmmioPipelineCompactPhasesILP")()
 
 
 def MergeSharedMemoryAllocationsSunmmio(

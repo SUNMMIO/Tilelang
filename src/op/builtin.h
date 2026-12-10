@@ -127,11 +127,33 @@ static constexpr const char *kSunmmioPipelineMode = "tl.sunmmio_pipeline_mode";
 
 static constexpr const char *kSunmmioGemmTwoCommunications =
     "tl.sunmmio_gemm_two_communications";
-
 static constexpr const char *kSunmmioFaster = "tl.sunmmio_faster";
+
+static constexpr const char *kSunmmioCostModel = "tl.sunmmio_cost_model";
+
+static constexpr const char *kSunmmioILPEnableLatencyGCD =
+    "tl.sunmmio_ilp_enable_latency_gcd";
+
+static constexpr const char *kSunmmioCostModelFallback =
+    "tl.sunmmio_cost_model_fallback";
+
+static constexpr const char *kSunmmioCostModelPreserveCycles =
+    "tl.sunmmio_cost_model_preserve_cycles";
 
 static constexpr const char *kSunmmioILPStageShrink =
     "tl.sunmmio_ilp_stage_shrink";
+
+static constexpr const char *kSunmmioILPNestedPipeline =
+    "tl.sunmmio_ilp_nested_pipeline";
+
+static constexpr const char *kSunmmioILPNestedSummary =
+    "tl.sunmmio_ilp_nested_summary";
+
+static constexpr const char *kSunmmioMultilayerProfitabilityGuard =
+    "tl.sunmmio_multilayer_profitability_guard";
+
+static constexpr const char *kSunmmioMultilayerPostSyncSelection =
+    "tl.sunmmio_multilayer_post_sync_selection";
 
 static constexpr const char *kSunmmioILPMultiversionLifetimePruning =
     "tl.sunmmio_ilp_multiversion_lifetime_pruning";

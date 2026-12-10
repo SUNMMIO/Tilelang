@@ -25,6 +25,29 @@ TRANSPOSE_CONFIGS = [
 ]
 
 
+@target("Sunmmio")
+def mesh_multilayer_transpose_kernel(size=128, block=32):
+    """Exercise the unit version dimension introduced by nested pipelines."""
+    placement = T.placement.replicated()
+    layout = make_zz_layout((size, size))
+
+    @T.prim_func
+    def main(
+        a: T.MeshTensor((size, size), placement, "bfloat16", layout=layout),
+        b: T.MeshTensor((size, size), placement, "bfloat16", layout=layout),
+    ):
+        with T.Kernel():
+            src = T.alloc_shared((block, block), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((block, block), "bfloat16", scope="shared.rsram")
+            for bm in T.Pipelined(size // block, num_stages=2):
+                for bn in T.Pipelined(size // block, num_stages=2):
+                    T.copy(a[bm * block, bn * block], src)
+                    T.transpose(src, dst)
+                    T.copy(dst, b[bn * block, bm * block])
+
+    return main
+
+
 @pytest.fixture
 def _sunmmio_region_validation_guard():
     old_value = target_utils.ENABLE_SUNMMIO_REGION_VALIDATION
@@ -198,6 +221,23 @@ def test_transpose_loop_codegen(
     transpose_lines = find_async_op_lines(src, "suvm.transpose_async")
     assert len(transpose_lines) == 2
     assert all("<unit = odma1>" in line for line in transpose_lines)
+
+
+def test_multilayer_transpose_codegen_drops_unit_version_axis():
+    with tvm.transform.PassContext(config={"tl.sunmmio_pipeline_mode": "multilayer_ilp"}):
+        artifact = tilelang.lower(
+            mesh_multilayer_transpose_kernel(),
+            target="sunmmio",
+            enable_host_codegen=False,
+            enable_device_compile=False,
+        )
+    src = artifact.kernel_source
+
+    transpose_lines = find_async_op_lines(src, "suvm.transpose_async")
+    assert len(transpose_lines) >= 1
+    assert "suvm.copy_async" in src
+    assert "suvm.sync" in src
+    assert all("!suvm.tile_view<32x32xbf16>" in line for line in transpose_lines)
 
 
 @pytest.mark.parametrize(

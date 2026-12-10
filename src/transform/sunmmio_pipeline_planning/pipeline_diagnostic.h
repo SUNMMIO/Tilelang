@@ -6,6 +6,7 @@
 #include <utility>
 
 #include <tvm/ffi/container/map.h>
+#include <tvm/ffi/optional.h>
 #include <tvm/ffi/string.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/tir/expr.h>
@@ -16,6 +17,10 @@ namespace tvm {
 namespace tl {
 
 using namespace tir;
+using ffi::Any;
+using ffi::Map;
+using ffi::Optional;
+using ffi::String;
 
 constexpr const char *kPipelineRequested = "tl.sunmmio.pipeline.requested";
 constexpr const char *kPipelineApplied = "tl.sunmmio.pipeline.applied";
@@ -85,6 +90,8 @@ inline bool IsPipelineScheduleAnnotation(const String &key) {
       "makespan",
       "stage_count",
       "steady_state_max_iter_offset",
+      "coloring_total_candidates",
+      "coloring_evaluated_candidates",
       "prologue_orders",
       "body_orders",
       "epilogue_orders",
@@ -102,6 +109,43 @@ inline bool IsPipelineScheduleAnnotation(const String &key) {
       "runtime_bank_writer_phases",
       "runtime_bank_reader_phases",
       "runtime_bank_flip_modes",
+      "tl.sunmmio.pipeline.profitability_baseline_cost",
+      "tl.sunmmio.pipeline.profitability_candidate_cost",
+      "tl.sunmmio.pipeline.profitability_estimated_gain",
+      "tl.sunmmio.pipeline.profitability_required_gain",
+      "tl.sunmmio.pipeline.profitability_child_boundary_slack",
+      "tl.sunmmio.pipeline.profitability_model",
+      "tl.sunmmio.pipeline.profitability_scope",
+      "tl.sunmmio.pipeline.profitability_raw_scale",
+      "tl.sunmmio.pipeline.profitability_baseline_cycles",
+      "tl.sunmmio.pipeline.profitability_candidate_cycles",
+      "tl.sunmmio.pipeline.profitability_estimated_gain_cycles",
+      "tl.sunmmio.pipeline.compact_phase_group",
+      "tl.sunmmio.pipeline.compact_phase_model",
+      "tl.sunmmio.pipeline.compact_prologue_raw_latency",
+      "tl.sunmmio.pipeline.compact_prologue_resources",
+      "tl.sunmmio.pipeline.compact_prologue_resource_windows_raw",
+      "tl.sunmmio.pipeline.compact_prologue_buffer_frontiers_raw",
+      "tl.sunmmio.pipeline.compact_prologue_ordinal",
+      "tl.sunmmio.pipeline.compact_prologue_event_count",
+      "tl.sunmmio.pipeline.compact_body_raw_latency",
+      "tl.sunmmio.pipeline.compact_body_resources",
+      "tl.sunmmio.pipeline.compact_body_resource_windows_raw",
+      "tl.sunmmio.pipeline.compact_body_buffer_frontiers_raw",
+      "tl.sunmmio.pipeline.compact_body_ordinal",
+      "tl.sunmmio.pipeline.compact_body_event_count",
+      "tl.sunmmio.pipeline.compact_epilogue_raw_latency",
+      "tl.sunmmio.pipeline.compact_epilogue_resources",
+      "tl.sunmmio.pipeline.compact_epilogue_resource_windows_raw",
+      "tl.sunmmio.pipeline.compact_epilogue_buffer_frontiers_raw",
+      "tl.sunmmio.pipeline.compact_epilogue_ordinal",
+      "tl.sunmmio.pipeline.compact_epilogue_event_count",
+      "tl.sunmmio.pipeline.child_phases_pending",
+      "tl.sunmmio.pipeline.child_phases_exposed",
+      "tl.sunmmio.pipeline.child_phase_representation",
+      "tl.sunmmio.pipeline.compact_child_phase_count",
+      "tl.sunmmio.pipeline.compact_child_group_count",
+      "tl.sunmmio.pipeline.parent_command_count",
   };
   return keys.count(std::string(key)) != 0;
 }
@@ -169,7 +213,10 @@ private:
     auto reason = op->annotations.Get(kPipelineFallbackReason);
     if (reason && !reason_) {
       String value = Downcast<String>(reason.value());
-      if (value != "runtime_short_extent") {
+      // These reasons describe an intentional local decision.  Descendant
+      // pipelines may still be valid and must survive inject validation.
+      if (value != "runtime_short_extent" &&
+          value != "finite_horizon_unprofitable") {
         reason_ = value;
       }
     }

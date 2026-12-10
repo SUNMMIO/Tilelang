@@ -6,6 +6,7 @@
 #include "../op/utils.h"
 #include "../target/sunmmio/cost_model.h"
 #include "../target/sunmmio/hardware_types.h"
+#include "../target/sunmmio/sunmmio_async_op_info.h"
 #include "common/ast_traverser.h"
 #include "common/mx_view.h"
 #include "common/sunmmio_pipeline_utils.h"
@@ -33,7 +34,9 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -65,6 +68,9 @@ struct AccessInfo {
   BufferRegion region;
   bool is_write{false};
   int iter_offset{0};
+  int first_offset{-1};
+  int last_offset{-1};
+  std::vector<std::pair<int, int>> port_windows;
 
   const Buffer &buffer() const { return region->buffer; }
 };
@@ -72,7 +78,9 @@ struct AccessInfo {
 struct CommandSpec {
   int latency{0};
   std::vector<int> resources;
+  std::map<int, std::vector<std::pair<int, int>>> resource_windows;
   std::string name;
+  bool prevalidated_compound{false};
 };
 
 // A FlowSpec is one logical lifetime of data in WSRAM (mem == 0) or ASRAM
@@ -99,14 +107,28 @@ struct FlowSpec {
   int w_dur{0};
   int r_off{0};
   int r_dur{0};
+  std::vector<std::pair<int, int>> write_windows;
+  std::vector<std::pair<int, int>> read_windows;
   int write_resource{-1};
   int read_resource{-1};
 };
 
-using SameWriteFlowKey = std::tuple<int, int>;
+struct DependencySpec {
+  int src{-1};
+  int dst{-1};
+  int delta{0};
+  int lag{0};
+  std::string hazard;
+  std::string buffer_name;
+};
+
+using SameWriteFlowKey = std::tuple<int, int, std::string>;
 
 SameWriteFlowKey MakeSameWriteFlowKey(const FlowSpec &flow) {
-  return std::make_tuple(flow.prod, flow.mem);
+  // One compact phase can contain writes to several already-materialized
+  // ping/pong allocations in the same memory.  Only flows for the same
+  // allocation describe one physical write and must share a bank identity.
+  return std::make_tuple(flow.prod, flow.mem, flow.buffer_name);
 }
 
 // Complete scheduling problem for one template iteration.  P contains the N
@@ -121,8 +143,19 @@ struct Problem {
   std::vector<int> R;
   std::unordered_map<int, int> cap;
   std::vector<CommandSpec> P;
+  std::vector<CostEstimate> cost_estimates;
+  std::string cost_model_profile{"heuristic"};
+  bool preserve_absolute_cycles{false};
+  int solver_scale_factor{1};
+  bool solver_scaled{false};
+  bool latency_gcd_enabled{false};
+  int latency_gcd{1};
+  bool auto_faster_selected{false};
+  bool planner_fallback{false};
+  bool fallback_used{false};
   std::vector<std::pair<int, int>> dep_edges;
   std::unordered_map<long long, int> delta;
+  std::vector<DependencySpec> dependencies;
   std::vector<FlowSpec> flows;
   std::vector<std::string> versioned_buffer_names;
 };
@@ -135,13 +168,15 @@ struct ModelVars {
   std::vector<HighsInt> col_start_parity;
   std::vector<HighsInt> col_m;
   std::vector<std::vector<HighsInt>> col_x;
-  std::vector<std::vector<HighsInt>> col_a;
+  std::map<std::pair<int, int>, std::vector<HighsInt>> col_resource_a;
   std::vector<int> internal_flow_ids;
   std::vector<HighsInt> col_z;
 };
 
 struct SolveResult {
   bool ok{false};
+  bool objective_optimized{false};
+  bool fast_verified_schedule{false};
   int II{0};
   int makespan{0};
   int bank_slot_period{0};
@@ -160,6 +195,7 @@ struct SolutionVerifyResult {
   bool node_time_ok{true};
   bool dependency_ok{true};
   bool resource_slot_ok{true};
+  bool vc_blocking_issue_ok{true};
   bool bank_slot_ok{true};
   bool bank_port_ok{true};
   std::vector<std::string> errors;
@@ -235,13 +271,102 @@ int GcdInt(int a, int b) {
   return a;
 }
 
+std::vector<std::pair<int, int>>
+NormalizeResourceWindows(std::vector<std::pair<int, int>> windows) {
+  std::sort(windows.begin(), windows.end());
+  std::vector<std::pair<int, int>> merged;
+  for (const auto &window : windows) {
+    ICHECK_GE(window.first, 0);
+    ICHECK_GT(window.second, window.first);
+    if (merged.empty() || window.first > merged.back().second) {
+      merged.push_back(window);
+    } else {
+      merged.back().second = std::max(merged.back().second, window.second);
+    }
+  }
+  return merged;
+}
+
+void ScaleResourceWindows(CommandSpec *spec, int64_t scale) {
+  ICHECK_GT(scale, 0);
+  if (spec->resource_windows.empty()) {
+    return;
+  }
+  std::map<int, std::vector<std::pair<int, int>>> scaled;
+  for (const auto &resource_entry : spec->resource_windows) {
+    std::vector<std::pair<int, int>> windows;
+    for (const auto &window : resource_entry.second) {
+      int64_t scaled_start = static_cast<int64_t>(window.first) / scale;
+      int64_t scaled_end =
+          (static_cast<int64_t>(window.second) + scale - 1) / scale;
+      scaled_end = std::min<int64_t>(scaled_end, spec->latency);
+      ICHECK_LT(scaled_start, scaled_end);
+      ICHECK_LE(scaled_end, spec->latency);
+      windows.push_back(
+          {static_cast<int>(scaled_start), static_cast<int>(scaled_end)});
+    }
+    scaled[resource_entry.first] = NormalizeResourceWindows(std::move(windows));
+  }
+  spec->resource_windows = std::move(scaled);
+}
+
+void ScaleAccessFrontiers(std::vector<AccessInfo> *accesses, int64_t scale,
+                          int scaled_latency) {
+  ICHECK_GT(scale, 0);
+  for (AccessInfo &access : *accesses) {
+    ICHECK_GE(access.first_offset, 0);
+    ICHECK_GE(access.last_offset, access.first_offset);
+    int64_t first = access.first_offset;
+    int64_t last = access.last_offset;
+    if (!access.is_write) {
+      first /= scale;
+    } else {
+      first = (first + scale - 1) / scale;
+    }
+    last = (last + scale - 1) / scale;
+    first = std::min<int64_t>(first, scaled_latency);
+    last = std::min<int64_t>(last, scaled_latency);
+    ICHECK_LE(first, last);
+    access.first_offset = static_cast<int>(first);
+    access.last_offset = static_cast<int>(last);
+    std::vector<std::pair<int, int>> scaled_windows;
+    for (const auto &window : access.port_windows) {
+      int64_t start = static_cast<int64_t>(window.first) / scale;
+      int64_t end = (static_cast<int64_t>(window.second) + scale - 1) / scale;
+      start = std::min<int64_t>(start, scaled_latency);
+      end = std::min<int64_t>(end, scaled_latency);
+      if (end <= start) {
+        continue;
+      }
+      scaled_windows.push_back(
+          {static_cast<int>(start), static_cast<int>(end)});
+    }
+    access.port_windows = NormalizeResourceWindows(std::move(scaled_windows));
+  }
+}
+
+int ResourceUsageDuration(const CommandSpec &spec, int resource) {
+  auto it = spec.resource_windows.find(resource);
+  if (it == spec.resource_windows.end()) {
+    return std::max(1, spec.latency);
+  }
+  int duration = 0;
+  for (const auto &window : it->second) {
+    ICHECK_GE(window.first, 0);
+    ICHECK_GT(window.second, window.first);
+    ICHECK_LE(window.second, spec.latency);
+    duration += window.second - window.first;
+  }
+  return duration;
+}
+
 std::map<int, std::vector<std::pair<int, int>>>
 BuildResourceUsage(const std::vector<CommandSpec> &specs) {
   std::map<int, std::vector<std::pair<int, int>>> usage;
   for (int idx = 0; idx < static_cast<int>(specs.size()); ++idx) {
-    int latency = std::max(1, specs[idx].latency);
     for (int resource : specs[idx].resources) {
-      usage[resource].push_back({idx, latency});
+      usage[resource].push_back(
+          {idx, ResourceUsageDuration(specs[idx], resource)});
     }
   }
   return usage;
@@ -310,8 +435,11 @@ int ScaledTotalForResource(const std::vector<CommandSpec> &specs, int resource,
                   resource) == specs[idx].resources.end()) {
       continue;
     }
-    int latency = specs[idx].latency + (bump_indices.count(idx) ? 1 : 0);
-    total += CeilDiv(std::max(1, latency), faster);
+    int duration = ResourceUsageDuration(specs[idx], resource);
+    if (specs[idx].resource_windows.empty() && bump_indices.count(idx)) {
+      duration += 1;
+    }
+    total += CeilDiv(std::max(1, duration), faster);
   }
   return total;
 }
@@ -499,6 +627,78 @@ void WriteJsonString(std::ostream &os, const std::string &value) {
   os << "\"" << JsonEscape(value) << "\"";
 }
 
+void WriteCostEstimateJson(std::ostream &out, const CostEstimate &estimate) {
+  out << "{";
+  out << "\"profile\": ";
+  WriteJsonString(out, std::string(estimate.profile));
+  out << ", \"model_version\": ";
+  WriteJsonString(out, std::string(estimate.model_version));
+  out << ", \"latency_source\": ";
+  WriteJsonString(out, std::string(estimate.latency_source));
+  out << ", \"fallback_reason\": ";
+  WriteJsonString(out, std::string(estimate.fallback_reason));
+  out << ", \"op_kind\": ";
+  WriteJsonString(out, std::string(estimate.op_kind));
+  out << ", \"transfer_path\": ";
+  WriteJsonString(out, std::string(estimate.transfer_path));
+  out << ", \"src_scope\": ";
+  WriteJsonString(out, std::string(estimate.src_scope));
+  out << ", \"dst_scope\": ";
+  WriteJsonString(out, std::string(estimate.dst_scope));
+  out << ", \"input_dtype\": ";
+  WriteJsonString(out, std::string(estimate.input_dtype));
+  out << ", \"output_dtype\": ";
+  WriteJsonString(out, std::string(estimate.output_dtype));
+  out << ", \"latency_cycles\": " << estimate.latency_cycles;
+  out << ", \"issue_start_cycles\": " << estimate.issue_start_cycles;
+  out << ", \"issue_finish_cycles\": " << estimate.issue_finish_cycles;
+  out << ", \"bytes\": " << estimate.bytes;
+  out << ", \"packet_count\": " << estimate.packet_count;
+  out << ", \"path_start_delay\": " << estimate.path_start_delay;
+  out << ", \"row_size\": " << estimate.row_size;
+  out << ", \"col_size\": " << estimate.col_size;
+  out << ", \"reduction_size\": " << estimate.reduction_size;
+  out << ", \"vector_chunks\": " << estimate.vector_chunks;
+  out << ", \"load_ops\": " << estimate.load_ops;
+  out << ", \"store_ops\": " << estimate.store_ops;
+  out << ", \"arithmetic_ops\": " << estimate.arithmetic_ops;
+  out << ", \"compare_convert_ops\": " << estimate.compare_convert_ops;
+  out << ", \"nonlinear_ops\": " << estimate.nonlinear_ops;
+  out << ", \"reduce_ops\": " << estimate.reduce_ops;
+  out << ", \"galu_ops\": " << estimate.galu_ops;
+  out << ", \"exact_static_submodel\": " << estimate.exact_static_submodel;
+  out << ", \"used_fallback\": " << estimate.used_fallback;
+  out << ", \"solver_scale_factor\": " << estimate.solver_scale_factor;
+  out << ", \"solver_latency_cycles\": " << estimate.solver_latency_cycles;
+  out << ", \"solver_scaled\": " << estimate.solver_scaled;
+  out << ", \"endpoint_timing_modeled\": " << estimate.endpoint_timing_modeled;
+  out << ", \"resource_overlap_modeled\": "
+      << estimate.resource_overlap_modeled;
+  out << "}";
+}
+
+void WriteResourceWindowsJson(std::ostream &out, const CommandSpec &spec) {
+  out << "{";
+  bool first_resource = true;
+  for (const auto &resource_entry : spec.resource_windows) {
+    if (!first_resource) {
+      out << ", ";
+    }
+    first_resource = false;
+    WriteJsonString(out, std::to_string(resource_entry.first));
+    out << ": [";
+    for (size_t i = 0; i < resource_entry.second.size(); ++i) {
+      if (i != 0) {
+        out << ", ";
+      }
+      out << "[" << resource_entry.second[i].first << ", "
+          << resource_entry.second[i].second << "]";
+    }
+    out << "]";
+  }
+  out << "}";
+}
+
 void WriteProblemJson(const Problem &prob, const std::string &path) {
   std::ofstream out(path);
   ICHECK(out.is_open()) << "Failed to open ILP problem json path: " << path;
@@ -506,6 +706,18 @@ void WriteProblemJson(const Problem &prob, const std::string &path) {
   out << "{\n";
   out << "  \"N\": " << prob.N << ",\n";
   out << "  \"Tmax\": " << prob.Tmax << ",\n";
+  out << "  \"cost_model\": {";
+  out << "\"profile\": ";
+  WriteJsonString(out, prob.cost_model_profile);
+  out << ", \"preserve_absolute_cycles\": " << prob.preserve_absolute_cycles;
+  out << ", \"solver_scale_factor\": " << prob.solver_scale_factor;
+  out << ", \"solver_scaled\": " << prob.solver_scaled;
+  out << ", \"latency_gcd_enabled\": " << prob.latency_gcd_enabled;
+  out << ", \"latency_gcd\": " << prob.latency_gcd;
+  out << ", \"auto_faster_selected\": " << prob.auto_faster_selected;
+  out << ", \"planner_fallback\": " << prob.planner_fallback;
+  out << ", \"fallback_used\": " << prob.fallback_used;
+  out << "},\n";
 
   out << "  \"R\": [";
   for (size_t i = 0; i < prob.R.size(); ++i) {
@@ -540,8 +752,17 @@ void WriteProblemJson(const Problem &prob, const std::string &path) {
       }
       out << prob.P[i].resources[j];
     }
-    out << "], \"name\": ";
+    out << "], \"resource_windows\": ";
+    WriteResourceWindowsJson(out, prob.P[i]);
+    out << ", \"prevalidated_compound\": " << prob.P[i].prevalidated_compound;
+    out << ", \"name\": ";
     WriteJsonString(out, prob.P[i].name);
+    out << ", \"cost_estimate\": ";
+    if (i < static_cast<int>(prob.cost_estimates.size())) {
+      WriteCostEstimateJson(out, prob.cost_estimates[i]);
+    } else {
+      out << "null";
+    }
     out << "}";
     out << (i + 1 == prob.N ? "\n" : ",\n");
   }
@@ -558,7 +779,10 @@ void WriteProblemJson(const Problem &prob, const std::string &path) {
       }
       out << prob.P[i].resources[j];
     }
-    out << "]}";
+    out << "], \"resource_windows\": ";
+    WriteResourceWindowsJson(out, prob.P[i]);
+    out << ", \"prevalidated_compound\": " << prob.P[i].prevalidated_compound;
+    out << "}";
     out << (i + 1 == prob.N ? "\n" : ",\n");
   }
   out << "  },\n";
@@ -592,6 +816,24 @@ void WriteProblemJson(const Problem &prob, const std::string &path) {
     out << ": " << kv.second;
   }
   out << "},\n";
+  out << "  \"dependency_constraints\": [";
+  for (size_t i = 0; i < prob.dependencies.size(); ++i) {
+    const DependencySpec &dependency = prob.dependencies[i];
+    if (i != 0) {
+      out << ", ";
+    }
+    out << "{";
+    out << "\"src\": " << dependency.src;
+    out << ", \"dst\": " << dependency.dst;
+    out << ", \"delta\": " << dependency.delta;
+    out << ", \"lag\": " << dependency.lag;
+    out << ", \"hazard\": ";
+    WriteJsonString(out, dependency.hazard);
+    out << ", \"buffer_name\": ";
+    WriteJsonString(out, dependency.buffer_name);
+    out << "}";
+  }
+  out << "],\n";
 
   std::vector<FlowSpec> sorted_flows = prob.flows;
   std::sort(
@@ -627,6 +869,22 @@ void WriteProblemJson(const Problem &prob, const std::string &path) {
     out << ", \"w_dur\": " << flow.w_dur;
     out << ", \"r_off\": " << flow.r_off;
     out << ", \"r_dur\": " << flow.r_dur;
+    out << ", \"write_windows\": [";
+    for (size_t j = 0; j < flow.write_windows.size(); ++j) {
+      if (j != 0)
+        out << ", ";
+      out << "[" << flow.write_windows[j].first << ", "
+          << flow.write_windows[j].second << "]";
+    }
+    out << "]";
+    out << ", \"read_windows\": [";
+    for (size_t j = 0; j < flow.read_windows.size(); ++j) {
+      if (j != 0)
+        out << ", ";
+      out << "[" << flow.read_windows[j].first << ", "
+          << flow.read_windows[j].second << "]";
+    }
+    out << "]";
     out << ", \"write_resource\": " << flow.write_resource;
     out << ", \"read_resource\": " << flow.read_resource;
     out << "}";
@@ -776,29 +1034,81 @@ ConflictType MergeConflictRequirements(ConflictType lhs, ConflictType rhs) {
 }
 
 ConflictType AnalyzePrecolorConflict(const FlowSpec &lhs, const FlowSpec &rhs) {
-  if (lhs.precolor < 0 || rhs.precolor < 0 || lhs.mem != rhs.mem ||
-      lhs.buffer_name != rhs.buffer_name) {
+  if (lhs.mem != rhs.mem) {
     return ConflictType::kNone;
   }
-  return lhs.precolor == rhs.precolor ? ConflictType::kNeedSame
-                                      : ConflictType::kNeedDifferent;
+  ConflictType result = ConflictType::kNone;
+  if (lhs.fixed_bank >= 0 && rhs.fixed_bank >= 0) {
+    result = lhs.fixed_bank == rhs.fixed_bank ? ConflictType::kNeedSame
+                                              : ConflictType::kNeedDifferent;
+  }
+  if (lhs.precolor >= 0 && rhs.precolor >= 0 &&
+      lhs.buffer_name == rhs.buffer_name) {
+    ConflictType precolor = lhs.precolor == rhs.precolor
+                                ? ConflictType::kNeedSame
+                                : ConflictType::kNeedDifferent;
+    result = MergeConflictRequirements(result, precolor);
+  }
+  return result;
 }
 
-ConflictType AnalyzeFlowConflict(const FlowSpec &write_flow,
+ConflictType AnalyzeFlowPortConflict(const FlowSpec &write_flow,
+                                     int write_start_time,
+                                     const FlowSpec &read_flow,
+                                     int read_start_time, int ii,
+                                     const BankFlipMode &mode) {
+  if (write_flow.write_resource < 0 || read_flow.read_resource < 0 ||
+      write_flow.mem != read_flow.mem) {
+    return ConflictType::kNone;
+  }
+  const std::vector<std::pair<int, int>> fallback_write{
+      {write_flow.w_off, write_flow.w_off + write_flow.w_dur}};
+  const std::vector<std::pair<int, int>> fallback_read{
+      {read_flow.r_off, read_flow.r_off + read_flow.r_dur}};
+  const auto &write_windows = write_flow.write_windows.empty()
+                                  ? fallback_write
+                                  : write_flow.write_windows;
+  const auto &read_windows =
+      read_flow.read_windows.empty() ? fallback_read : read_flow.read_windows;
+  ConflictType result = ConflictType::kNone;
+  for (const auto &write_window : write_windows) {
+    for (const auto &read_window : read_windows) {
+      const int write_absolute = write_start_time + write_window.first;
+      const int read_absolute = read_start_time + read_window.first;
+      ConflictType current = AnalyzeWriteReadConflict(
+          PositiveMod(write_absolute, ii),
+          write_window.second - write_window.first, (write_absolute / ii) & 1,
+          PositiveMod(read_absolute, ii),
+          read_window.second - read_window.first, (read_absolute / ii) & 1, ii,
+          mode.FlipForMem(write_flow.mem));
+      result = MergeConflictRequirements(result, current);
+      if (result == ConflictType::kImpossible) {
+        return result;
+      }
+    }
+  }
+  return result;
+}
+
+bool IsPrevalidatedInternalConflict(const Problem &prob,
+                                    const FlowSpec &write_flow,
+                                    const FlowSpec &read_flow) {
+  return write_flow.prod >= 0 && write_flow.prod == read_flow.cons &&
+         write_flow.prod < prob.N &&
+         prob.P[write_flow.prod].prevalidated_compound;
+}
+
+ConflictType AnalyzeFlowConflict(const Problem &prob,
+                                 const FlowSpec &write_flow,
                                  int write_start_time,
                                  const FlowSpec &read_flow, int read_start_time,
                                  int ii, const BankFlipMode &mode) {
   ConflictType precolor = AnalyzePrecolorConflict(write_flow, read_flow);
-  if (write_flow.write_resource < 0 || read_flow.read_resource < 0 ||
-      write_flow.mem != read_flow.mem) {
-    return precolor;
-  }
-  ConflictType port = AnalyzeWriteReadConflict(
-      PositiveMod(write_start_time + write_flow.w_off, ii), write_flow.w_dur,
-      ((write_start_time + write_flow.w_off) / ii) & 1,
-      PositiveMod(read_start_time + read_flow.r_off, ii), read_flow.r_dur,
-      ((read_start_time + read_flow.r_off) / ii) & 1, ii,
-      mode.FlipForMem(write_flow.mem));
+  ConflictType port =
+      IsPrevalidatedInternalConflict(prob, write_flow, read_flow)
+          ? ConflictType::kNone
+          : AnalyzeFlowPortConflict(write_flow, write_start_time, read_flow,
+                                    read_start_time, ii, mode);
   return MergeConflictRequirements(port, precolor);
 }
 
@@ -815,6 +1125,78 @@ int ComputeFoldedOccupancy(int start_time, int duration, int II, int slot) {
     return 0;
   }
   return CeilDiv(duration - rel, II);
+}
+
+int ComputeFoldedResourceOccupancy(const CommandSpec &spec, int resource,
+                                   int start_time, int II, int slot) {
+  auto it = spec.resource_windows.find(resource);
+  if (it == spec.resource_windows.end()) {
+    return ComputeFoldedOccupancy(start_time, spec.latency, II, slot);
+  }
+  int occupancy = 0;
+  for (const auto &window : it->second) {
+    occupancy += ComputeFoldedOccupancy(start_time + window.first,
+                                        window.second - window.first, II, slot);
+  }
+  return occupancy;
+}
+
+bool HasVectorCoreCommand(const Problem &prob) {
+  const int vector_core = static_cast<int>(IlpResourceType::kVectorCore);
+  return std::any_of(prob.P.begin(), prob.P.end(),
+                     [&](const CommandSpec &spec) {
+                       return CommandUsesResource(spec, vector_core);
+                     });
+}
+
+bool ShouldModelVCBlockingIssue() {
+  return tvm::transform::PassContext::Current()
+      ->GetConfig<Bool>(tl::kSunmmioILPModelVCBlockingIssue, Bool(true))
+      .value();
+}
+
+// VectorCore occupies both its execution resource and the scalar issue stream.
+// The launch slot itself remains available: same-time asynchronous commands
+// are emitted before the VC launch.  In every later folded slot covered by the
+// VC window, no command may start until another VC launch establishes a new
+// issue boundary.  `starts` may be partial (-1 means unscheduled), allowing the
+// fast scheduler and the final verifier to share exactly the same predicate.
+bool CheckVCBlockingIssue(const Problem &prob, const std::vector<int> &starts,
+                          int II, int *violating_slot = nullptr) {
+  ICHECK_EQ(static_cast<int>(starts.size()), prob.N);
+  if (II <= 0 || !HasVectorCoreCommand(prob)) {
+    return II > 0;
+  }
+  const int vector_core = static_cast<int>(IlpResourceType::kVectorCore);
+  std::vector<bool> any_start(II, false);
+  std::vector<bool> vc_start(II, false);
+  std::vector<bool> vc_occupied(II, false);
+  for (int cmd = 0; cmd < prob.N; ++cmd) {
+    if (starts[cmd] < 0) {
+      continue;
+    }
+    const int start_slot = PositiveMod(starts[cmd], II);
+    any_start[start_slot] = true;
+    if (!CommandUsesResource(prob.P[cmd], vector_core)) {
+      continue;
+    }
+    vc_start[start_slot] = true;
+    for (int slot = 0; slot < II; ++slot) {
+      if (ComputeFoldedResourceOccupancy(prob.P[cmd], vector_core, starts[cmd],
+                                         II, slot) > 0) {
+        vc_occupied[slot] = true;
+      }
+    }
+  }
+  for (int slot = 0; slot < II; ++slot) {
+    if (vc_occupied[slot] && !vc_start[slot] && any_start[slot]) {
+      if (violating_slot != nullptr) {
+        *violating_slot = slot;
+      }
+      return false;
+    }
+  }
+  return true;
 }
 
 SolutionVerifyResult VerifySolution(const Problem &prob,
@@ -882,17 +1264,18 @@ SolutionVerifyResult VerifySolution(const Problem &prob,
     }
   }
 
-  for (const auto &e : prob.dep_edges) {
-    int src = e.first;
-    int dst = e.second;
-    int delta = prob.delta.at(EdgeKey(src, dst));
+  for (const DependencySpec &dependency : prob.dependencies) {
+    int src = dependency.src;
+    int dst = dependency.dst;
     int lhs = sol.t[dst] - sol.t[src];
-    int rhs = prob.P[src].latency - delta * sol.II;
+    int rhs = dependency.lag - dependency.delta * sol.II;
     if (lhs < rhs) {
       fail(&result.dependency_ok,
            "dependency violated " + std::to_string(src) + "->" +
-               std::to_string(dst) + ": lhs=" + std::to_string(lhs) + " rhs=" +
-               std::to_string(rhs) + " delta=" + std::to_string(delta));
+               std::to_string(dst) + ": lhs=" + std::to_string(lhs) +
+               " rhs=" + std::to_string(rhs) +
+               " delta=" + std::to_string(dependency.delta) +
+               " lag=" + std::to_string(dependency.lag));
     }
   }
 
@@ -900,7 +1283,7 @@ SolutionVerifyResult VerifySolution(const Problem &prob,
     for (int r : prob.P[i].resources) {
       for (int s = 0; s < sol.II; ++s) {
         result.resource_slot_load[r][s] +=
-            ComputeFoldedOccupancy(sol.t[i], prob.P[i].latency, sol.II, s);
+            ComputeFoldedResourceOccupancy(prob.P[i], r, sol.t[i], sol.II, s);
       }
     }
   }
@@ -917,6 +1300,15 @@ SolutionVerifyResult VerifySolution(const Problem &prob,
                  " slot=" + std::to_string(s) + " use=" + std::to_string(use) +
                  " cap=" + std::to_string(cap));
       }
+    }
+  }
+
+  if (sol.vc_blocking_issue_modeled) {
+    int violating_slot = -1;
+    if (!CheckVCBlockingIssue(prob, sol.t, sol.II, &violating_slot)) {
+      fail(&result.vc_blocking_issue_ok,
+           "vector blocking issue violation at folded slot " +
+               std::to_string(violating_slot));
     }
   }
 
@@ -940,7 +1332,7 @@ SolutionVerifyResult VerifySolution(const Problem &prob,
       int z_read = sol.z_bank[it_b->second];
       int read_start_time = sol.t[read_flow.cons] + read_flow.delta * sol.II;
       ConflictType conflict =
-          AnalyzeFlowConflict(write_flow, write_start_time, read_flow,
+          AnalyzeFlowConflict(prob, write_flow, write_start_time, read_flow,
                               read_start_time, sol.II, sol.bank_flip_mode);
       if (conflict == ConflictType::kNeedDifferent && z_write == z_read) {
         fail(&result.bank_port_ok,
@@ -980,6 +1372,8 @@ void WriteSolutionJson(
   out << "{\n";
   out << "  \"ii\": " << sol.II << ",\n";
   out << "  \"makespan\": " << sol.makespan << ",\n";
+  out << "  \"fast_verified_schedule\": " << sol.fast_verified_schedule
+      << ",\n";
   out << "  \"wsram_flip\": " << sol.bank_flip_mode.wsram_flip << ",\n";
   out << "  \"asram_flip\": " << sol.bank_flip_mode.asram_flip << ",\n";
   out << "  \"vc_blocking_issue_modeled\": " << sol.vc_blocking_issue_modeled
@@ -994,25 +1388,59 @@ void WriteSolutionJson(
     out << "    ";
     WriteJsonString(out, std::to_string(i));
     out << ": {\"start\": " << sol.t[i] << ", \"slot\": " << sol.m[i]
-        << ", \"iteration\": " << sol.y[i] << ", \"phases\": [";
-    for (size_t p = 0; p < prob.P[i].resources.size(); ++p) {
-      if (p != 0) {
-        out << ", ";
+        << ", \"iteration\": " << sol.y[i];
+    out << ", \"phases\": [";
+    int phase_id = 0;
+    bool first_phase = true;
+    for (int resource : prob.P[i].resources) {
+      std::vector<std::pair<int, int>> windows{{0, prob.P[i].latency}};
+      auto windows_it = prob.P[i].resource_windows.find(resource);
+      if (windows_it != prob.P[i].resource_windows.end()) {
+        windows = windows_it->second;
       }
-      int resource = prob.P[i].resources[p];
-      out << "{";
-      out << "\"phase_id\": " << p;
-      out << ", \"resource_name\": ";
-      WriteJsonString(out, ResourceName(resource));
-      out << ", \"start\": " << sol.t[i];
-      out << ", \"end\": " << (sol.t[i] + prob.P[i].latency);
-      out << ", \"duration\": " << prob.P[i].latency;
-      out << "}";
+      for (const auto &window : windows) {
+        if (!first_phase) {
+          out << ", ";
+        }
+        first_phase = false;
+        out << "{";
+        out << "\"phase_id\": " << phase_id++;
+        out << ", \"resource_name\": ";
+        WriteJsonString(out, ResourceName(resource));
+        out << ", \"start\": " << (sol.t[i] + window.first);
+        out << ", \"end\": " << (sol.t[i] + window.second);
+        out << ", \"duration\": " << (window.second - window.first);
+        out << "}";
+      }
     }
     out << "]}";
     out << (i + 1 == prob.N ? "\n" : ",\n");
   }
   out << "  },\n";
+
+  out << "  \"dependencies\": [";
+  for (size_t i = 0; i < prob.dependencies.size(); ++i) {
+    const DependencySpec &dependency = prob.dependencies[i];
+    if (i != 0) {
+      out << ", ";
+    }
+    int lhs = sol.t[dependency.dst] - sol.t[dependency.src];
+    int rhs = dependency.lag - dependency.delta * sol.II;
+    out << "{";
+    out << "\"src\": " << dependency.src;
+    out << ", \"dst\": " << dependency.dst;
+    out << ", \"delta\": " << dependency.delta;
+    out << ", \"lag\": " << dependency.lag;
+    out << ", \"lhs\": " << lhs;
+    out << ", \"rhs\": " << rhs;
+    out << ", \"slack\": " << (lhs - rhs);
+    out << ", \"hazard\": ";
+    WriteJsonString(out, dependency.hazard);
+    out << ", \"buffer_name\": ";
+    WriteJsonString(out, dependency.buffer_name);
+    out << "}";
+  }
+  out << "],\n";
 
   out << "  \"flows\": [";
   bool first_flow = true;
@@ -1125,7 +1553,11 @@ void WriteSolutionJson(
   out << ", \"node_time_ok\": " << verify.node_time_ok;
   out << ", \"dependency_ok\": " << verify.dependency_ok;
   out << ", \"resource_slot_ok\": " << verify.resource_slot_ok;
+  out << ", \"vc_blocking_issue_ok\": " << verify.vc_blocking_issue_ok;
   out << ", \"bank_slot_ok\": " << verify.bank_slot_ok;
+  out << ", \"latency_gcd_enabled\": " << prob.latency_gcd_enabled;
+  out << ", \"latency_gcd\": " << prob.latency_gcd;
+  out << ", \"solver_scale_factor\": " << prob.solver_scale_factor;
   out << ", \"bank_port_ok\": " << verify.bank_port_ok;
   out << ", \"errors\": [";
   for (size_t i = 0; i < verify.errors.size(); ++i) {
@@ -1200,14 +1632,10 @@ private:
 
   void VisitStmt_(const EvaluateNode *op) final {
     if (const auto *call = op->value.as<CallNode>()) {
-      if (call->op.same_as(dma_copy())) {
-        AddAccess(NormalizeToBufferRegion(call->args[0]), false);
-        AddAccess(NormalizeToBufferRegion(call->args[1]), true);
-        return;
-      }
-      if (call->op.same_as(sunmmio_layout_transform())) {
-        AddAccess(NormalizeToBufferRegion(call->args[0]), false);
-        AddAccess(NormalizeToBufferRegion(call->args[1]), true);
+      SunmmioAsyncOpInfo async_info;
+      if (TryParseSunmmioAsyncODMAOp(call, &async_info)) {
+        AddAccess(async_info.src, false);
+        AddAccess(async_info.dst, true);
         return;
       }
       if (call->op.same_as(device_lib())) {
@@ -1228,11 +1656,9 @@ private:
         BufferRegion c_region = NormalizeToBufferRegion(call->args[2]);
         AddAccess(c_region, false);
         AddAccess(c_region, true);
-        return;
-      }
-      if (call->op.same_as(Op::Get("tl.broadcast_"))) {
-        AddAccess(NormalizeToBufferRegion(call->args[0]), false);
-        AddAccess(NormalizeToBufferRegion(call->args[1]), true);
+        if (call->args.size() == 9U) {
+          AddAccess(NormalizeToBufferRegion(call->args[7]), true);
+        }
         return;
       }
       if (call->op.same_as(Op::Get("tl.vector_core_in_tile_reduce"))) {
@@ -1608,7 +2034,11 @@ public:
   Role role{Role::kUndefined};
   DeviceType type{DeviceType::Unspecified};
   std::vector<AccessInfo> accesses;
+  bool compact_child_phase{false};
+  std::string compact_child_group;
+  int compact_child_ordinal{-1};
   CommandSpec spec;
+  CostEstimate cost_estimate;
 
   TemplateCommand(int id, const Stmt &stmt)
       : id(id), name("cmd_" + std::to_string(id)), stmt(stmt) {}
@@ -1628,21 +2058,22 @@ const CallNode *GetSingleBroadcastCall(const Stmt &stmt) {
 }
 
 bool IsAllGatherBroadcast(const TemplateCommand &cmd) {
+  if (cmd.cost_estimate.op_kind == "nested_pipeline" ||
+      cmd.compact_child_phase) {
+    return false;
+  }
   const CallNode *call = GetSingleBroadcastCall(cmd.stmt);
   if (!call) {
     return false;
   }
-  size_t semantic_args = call->args.size();
-  ICHECK(semantic_args > 0 &&
-         ParseSunmmioOdmaUnitExpr(call->args[semantic_args - 1]))
-      << "tl.broadcast_ requires a resolved ODMA unit before pipeline planning";
-  --semantic_args;
-  ICHECK(semantic_args == static_cast<size_t>(kBroadcastArgCount) ||
-         semantic_args == static_cast<size_t>(kBroadcastArgCount + 1))
-      << "tl.broadcast_ expects its fixed arguments and optional src_core";
-  // Before unit-sync injection, a broadcast with only the fixed arguments is
-  // issued by every core and therefore implements an all-gather collective.
-  return semantic_args == static_cast<size_t>(kBroadcastArgCount);
+  SunmmioAsyncOpInfo info;
+  ICHECK(TryParseSunmmioAsyncODMAOp(call, &info))
+      << "tl.broadcast_ expects its fixed arguments, optional src_core, "
+         "and optional ODMA metadata";
+  // ODMA metadata is not a source-core argument. Use the shared semantic
+  // parser so resolved and unresolved broadcasts have identical ordering
+  // constraints. A rooted broadcast must still remain non-collective.
+  return !info.src_core.defined();
 }
 
 bool IsCopyStage(const TemplateCommand &cmd) {
@@ -1876,9 +2307,60 @@ bool CommandUsesResource(const CommandSpec &spec, int resource) {
          spec.resources.end();
 }
 
+int MaterializedChildBank(const Buffer &buffer);
+
+std::vector<std::pair<int, int>> AccessPortWindows(const CommandSpec &spec,
+                                                   const AccessInfo &access) {
+  const int mem = GetPingPongMemoryKind(access.buffer());
+  if (mem < 0) {
+    return {};
+  }
+  const int resource = access.is_write ? GetMemoryWriteResource(mem)
+                                       : GetMemoryReadResource(mem);
+  if (!CommandUsesResource(spec, resource)) {
+    return {};
+  }
+  auto windows = spec.resource_windows.find(resource);
+  if (windows != spec.resource_windows.end()) {
+    return windows->second;
+  }
+  return {{0, std::max(1, spec.latency)}};
+}
+
+void SetFlowAccessWindow(const AccessInfo &access, int command_latency,
+                         int *offset, int *duration,
+                         std::vector<std::pair<int, int>> *windows) {
+  ICHECK(offset != nullptr && duration != nullptr && windows != nullptr);
+  if (!access.port_windows.empty()) {
+    *windows = access.port_windows;
+    *offset = windows->front().first;
+    int end = windows->front().second;
+    for (const auto &window : *windows) {
+      *offset = std::min(*offset, window.first);
+      end = std::max(end, window.second);
+    }
+    *duration = std::max(1, end - *offset);
+    return;
+  }
+  // Finite-horizon compact phases carry the exact first/last access frontier.
+  // Ordinary commands can expose a point frontier at command completion; keep
+  // the conservative full-command window for those zero-width cases.
+  if (access.first_offset >= 0 && access.last_offset > access.first_offset) {
+    *offset = access.first_offset;
+    *duration = access.last_offset - access.first_offset;
+    *windows = {{*offset, *offset + *duration}};
+    return;
+  }
+  *offset = 0;
+  *duration = std::max(1, command_latency);
+  *windows = {{*offset, *offset + *duration}};
+}
+
 FlowSpec MakeInternalFlowSpec(const Problem &problem, int prod, int cons,
                               int delta, int mem,
-                              const std::string &buffer_name) {
+                              const std::string &buffer_name,
+                              const AccessInfo &write_access,
+                              const AccessInfo &read_access) {
   FlowSpec flow;
   flow.resident = false;
   flow.prod = prod;
@@ -1886,22 +2368,30 @@ FlowSpec MakeInternalFlowSpec(const Problem &problem, int prod, int cons,
   flow.delta = delta;
   flow.mem = mem;
   flow.buffer_name = buffer_name;
-  flow.fixed_bank = -1;
+  flow.fixed_bank = MaterializedChildBank(write_access.buffer());
+  int read_fixed_bank = MaterializedChildBank(read_access.buffer());
+  ICHECK(flow.fixed_bank < 0 || read_fixed_bank < 0 ||
+         flow.fixed_bank == read_fixed_bank)
+      << "one SRAM flow cannot cross fixed physical banks";
+  if (flow.fixed_bank < 0) {
+    flow.fixed_bank = read_fixed_bank;
+  }
   // Keep the initial ILP input coarse-grained: each SRAM flow currently counts
   // as one bank-capacity unit until a more precise footprint model is wired in.
   flow.fp = 1;
   flow.initial_time = 0;
-  flow.w_off = 0;
-  flow.w_dur = problem.P[prod].latency;
-  flow.r_off = 0;
-  flow.r_dur = problem.P[cons].latency;
+  SetFlowAccessWindow(write_access, problem.P[prod].latency, &flow.w_off,
+                      &flow.w_dur, &flow.write_windows);
+  SetFlowAccessWindow(read_access, problem.P[cons].latency, &flow.r_off,
+                      &flow.r_dur, &flow.read_windows);
   flow.write_resource = GetMemoryWriteResource(mem);
   flow.read_resource = GetMemoryReadResource(mem);
   return flow;
 }
 
 FlowSpec MakeResidentFlowSpec(const Problem &problem, int cons, int mem,
-                              const std::string &buffer_name) {
+                              const std::string &buffer_name,
+                              const AccessInfo &read_access) {
   FlowSpec flow;
   flow.resident = true;
   flow.prod = -1;
@@ -1909,13 +2399,13 @@ FlowSpec MakeResidentFlowSpec(const Problem &problem, int cons, int mem,
   flow.delta = 0;
   flow.mem = mem;
   flow.buffer_name = buffer_name;
-  flow.fixed_bank = -1;
+  flow.fixed_bank = MaterializedChildBank(read_access.buffer());
   flow.fp = 1;
   flow.initial_time = 0;
   flow.w_off = 0;
   flow.w_dur = 0;
-  flow.r_off = 0;
-  flow.r_dur = problem.P[cons].latency;
+  SetFlowAccessWindow(read_access, problem.P[cons].latency, &flow.r_off,
+                      &flow.r_dur, &flow.read_windows);
   flow.write_resource = -1;
   flow.read_resource = GetMemoryReadResource(mem);
   return flow;
@@ -1942,6 +2432,32 @@ int PositiveMod(int value, int mod) {
     result += mod;
   }
   return result;
+}
+
+int MaterializedChildBank(const Buffer &buffer) {
+  const std::string name = buffer->name;
+  for (const auto &[suffix, bank] :
+       {std::pair<const char *, int>{"_ping", 0},
+        std::pair<const char *, int>{"_pong", 1}}) {
+    const size_t suffix_size = std::char_traits<char>::length(suffix);
+    if (name.size() >= suffix_size &&
+        name.compare(name.size() - suffix_size, suffix_size, suffix) == 0) {
+      return bank;
+    }
+  }
+  return -1;
+}
+
+bool BankFlipModeSupportsFixedBanks(const Problem &problem,
+                                    const BankFlipMode &mode) {
+  for (const FlowSpec &flow : problem.flows) {
+    if (flow.fixed_bank >= 0 && mode.FlipForMem(flow.mem)) {
+      // A _ping/_pong allocation has a fixed physical identity across parent
+      // iterations.  It must not inherit the logical-buffer parity rotation.
+      return false;
+    }
+  }
+  return true;
 }
 
 int RuntimeVersionCount(const Buffer &buffer, int iterations) {
@@ -2238,7 +2754,10 @@ BuildTimeWindowOrders(const std::vector<TemplateCommand> &commands,
   const int body_begin = prologue_end;
   const int body_end = prologue_end + sol.II;
   const int epilogue_begin = body_end;
-  const int epilogue_end = prologue_end + sol.makespan;
+  // Fill and drain each occupy S - 1 complete initiation intervals.  The
+  // solved template may end part-way through its last interval; keep that
+  // idle tail in the drain window instead of shortening the epilogue.
+  const int epilogue_end = epilogue_begin + prologue_end;
 
   int max_iter = stage_count;
   std::vector<ExpandedOrderEntry> expanded;
@@ -2452,6 +2971,7 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
   problem->flows.clear();
   problem->dep_edges.clear();
   problem->delta.clear();
+  problem->dependencies.clear();
 
   struct ExpandedCommand {
     int template_id{-1};
@@ -2467,6 +2987,8 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
   };
 
   std::map<std::pair<int, int>, int> best_delta;
+  std::map<std::tuple<int, int, int, std::string, std::string>, DependencySpec>
+      dependency_constraints;
   std::map<std::tuple<int, int, const BufferNode *, int, int>, int>
       flow_key_to_index;
   using ConsumerAccessKey = std::tuple<int, int, const BufferNode *, int>;
@@ -2593,9 +3115,19 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
     return iter_mod;
   };
 
-  auto maybe_record_edge = [&](int src_id, int dst_id, int delta) {
+  auto maybe_record_edge = [&](int src_id, int dst_id, int delta, int lag,
+                               const std::string &hazard,
+                               const std::string &buffer_name) {
     if (delta < 0) {
       return;
+    }
+    auto dependency_key =
+        std::make_tuple(src_id, dst_id, delta, hazard, buffer_name);
+    auto dependency_it = dependency_constraints.find(dependency_key);
+    if (dependency_it == dependency_constraints.end() ||
+        lag > dependency_it->second.lag) {
+      dependency_constraints[dependency_key] =
+          DependencySpec{src_id, dst_id, delta, lag, hazard, buffer_name};
     }
     std::pair<int, int> key{src_id, dst_id};
     auto it = best_delta.find(key);
@@ -2622,8 +3154,12 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
     if (it == flow_key_to_index.end()) {
       int flow_index = static_cast<int>(problem->flows.size());
       flow_key_to_index[flow_key] = flow_index;
+      const AccessInfo &write_access =
+          commands[src_id].accesses[src_access_idx];
+      const AccessInfo &read_access = commands[dst_id].accesses[dst_access_idx];
       FlowSpec flow =
-          MakeInternalFlowSpec(*problem, src_id, dst_id, delta, mem, buf->name);
+          MakeInternalFlowSpec(*problem, src_id, dst_id, delta, mem, buf->name,
+                               write_access, read_access);
       auto phase = access_phases.find({src_id, src_access_idx});
       if (phase != access_phases.end()) {
         flow.precolor = phase->second;
@@ -2745,7 +3281,9 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
           continue;
         }
         maybe_record_edge(src_cmd.template_id, curr_cmd.template_id,
-                          curr_cmd.iter - src_cmd.iter);
+                          curr_cmd.iter - src_cmd.iter,
+                          src_access.last_offset - dst_access.first_offset,
+                          "RAW", dst_access.buffer()->name);
         int mem = GetPingPongMemoryKind(dst_access.buffer());
         bool has_concrete_flow =
             maybe_record_flow(src_cmd.template_id, curr_cmd.template_id,
@@ -2785,7 +3323,9 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
           continue;
         }
         maybe_record_edge(src_cmd.template_id, curr_cmd.template_id,
-                          curr_cmd.iter - src_cmd.iter);
+                          curr_cmd.iter - src_cmd.iter, src_access.last_offset,
+                          it->type == AccessType::kWrite ? "WAW" : "WAR",
+                          dst_access.buffer()->name);
         if (it->type == AccessType::kWrite) {
           break;
         }
@@ -2815,10 +3355,18 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
     }
   }
   for (size_t i = 1; i < all_gather_ids.size(); ++i) {
-    maybe_record_edge(all_gather_ids[i - 1], all_gather_ids[i], 0);
+    int src = all_gather_ids[i - 1];
+    maybe_record_edge(src, all_gather_ids[i], 0, problem->P[src].latency,
+                      "collective_order", "");
   }
   if (all_gather_ids.size() > 1) {
-    maybe_record_edge(all_gather_ids.back(), all_gather_ids.front(), 1);
+    int src = all_gather_ids.back();
+    maybe_record_edge(src, all_gather_ids.front(), 1, problem->P[src].latency,
+                      "collective_order", "");
+  }
+
+  for (const auto &kv : dependency_constraints) {
+    problem->dependencies.push_back(kv.second);
   }
 
   for (const auto &kv : best_delta) {
@@ -2855,7 +3403,37 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
       continue;
     }
     problem->flows.push_back(MakeResidentFlowSpec(
-        *problem, candidate.cmd_id, candidate.mem, candidate.buffer_name));
+        *problem, candidate.cmd_id, candidate.mem, candidate.buffer_name,
+        commands[candidate.cmd_id].accesses[candidate.access_idx]));
+  }
+}
+
+void AddCompactChildPhaseOrderDependencies(
+    const std::vector<TemplateCommand> &commands, Problem *problem) {
+  std::map<std::string, std::vector<std::pair<int, int>>> groups;
+  for (const TemplateCommand &cmd : commands) {
+    if (!cmd.compact_child_phase) {
+      continue;
+    }
+    groups[cmd.compact_child_group].push_back(
+        {cmd.compact_child_ordinal, cmd.id});
+  }
+
+  for (auto &entry : groups) {
+    auto &phases = entry.second;
+    std::sort(phases.begin(), phases.end());
+    for (size_t index = 1; index < phases.size(); ++index) {
+      int src = phases[index - 1].second;
+      int dst = phases[index].second;
+      problem->dependencies.push_back(
+          DependencySpec{src, dst, 0, 0, "compact_phase_order", entry.first});
+      const auto edge = std::make_pair(src, dst);
+      if (std::find(problem->dep_edges.begin(), problem->dep_edges.end(),
+                    edge) == problem->dep_edges.end()) {
+        problem->dep_edges.push_back(edge);
+        problem->delta[EdgeKey(src, dst)] = 0;
+      }
+    }
   }
 }
 
@@ -2870,7 +3448,9 @@ bool ValidateProblemGraph(const std::vector<TemplateCommand> &commands,
       return false;
     }
     for (const AccessInfo &access : commands[id].accesses) {
-      if (!access.region.defined() || !access.buffer().defined()) {
+      if (!access.region.defined() || !access.buffer().defined() ||
+          access.first_offset < 0 || access.last_offset < access.first_offset ||
+          access.last_offset > problem.P[id].latency) {
         return false;
       }
     }
@@ -2882,6 +3462,13 @@ bool ValidateProblemGraph(const std::vector<TemplateCommand> &commands,
     }
     auto delta_it = problem.delta.find(EdgeKey(edge.first, edge.second));
     if (delta_it == problem.delta.end() || delta_it->second < 0) {
+      return false;
+    }
+  }
+  for (const DependencySpec &dependency : problem.dependencies) {
+    if (dependency.src < 0 || dependency.src >= problem.N ||
+        dependency.dst < 0 || dependency.dst >= problem.N ||
+        dependency.delta < 0 || dependency.hazard.empty()) {
       return false;
     }
   }
@@ -2910,12 +3497,550 @@ int ResourceLowerBound(const Problem &prob) {
     for (int i = 0; i < prob.N; ++i) {
       if (std::find(prob.P[i].resources.begin(), prob.P[i].resources.end(),
                     r) != prob.P[i].resources.end()) {
-        total += prob.P[i].latency;
+        total += ResourceUsageDuration(prob.P[i], r);
       }
     }
     lb = std::max(lb, std::max(1, int((total + cap - 1) / cap)));
   }
   return lb;
+}
+
+struct FastParityDsu {
+  std::vector<int> parent;
+  std::vector<int> parity_to_parent;
+
+  explicit FastParityDsu(int n) : parent(n), parity_to_parent(n, 0) {
+    for (int i = 0; i < n; ++i) {
+      parent[i] = i;
+    }
+  }
+
+  std::pair<int, int> Find(int value) {
+    if (parent[value] == value) {
+      return {value, 0};
+    }
+    auto root = Find(parent[value]);
+    parity_to_parent[value] ^= root.second;
+    parent[value] = root.first;
+    return {parent[value], parity_to_parent[value]};
+  }
+
+  bool Unite(int lhs, int rhs, int parity) {
+    auto l = Find(lhs);
+    auto r = Find(rhs);
+    if (l.first == r.first) {
+      return (l.second ^ r.second) == parity;
+    }
+    parent[l.first] = r.first;
+    parity_to_parent[l.first] = l.second ^ r.second ^ parity;
+    return true;
+  }
+
+  std::vector<int> Values() {
+    std::vector<int> result(parent.size(), 0);
+    for (int i = 0; i < static_cast<int>(parent.size()); ++i) {
+      result[i] = Find(i).second & 1;
+    }
+    return result;
+  }
+};
+
+int FastScheduleTimeUpperBound(const Problem &prob, int II) {
+  int max_delta = 0;
+  int max_latency = 0;
+  for (const DependencySpec &dependency : prob.dependencies) {
+    max_delta = std::max(max_delta, dependency.delta);
+  }
+  for (const CommandSpec &spec : prob.P) {
+    max_latency = std::max(max_latency, spec.latency);
+  }
+  return prob.Tmax + max_delta * II + max_latency;
+}
+
+bool FastCommandUsesResource(const CommandSpec &spec, int resource) {
+  return std::find(spec.resources.begin(), spec.resources.end(), resource) !=
+         spec.resources.end();
+}
+
+bool FastDependenciesAllowCandidate(const Problem &prob,
+                                    const std::vector<int> &starts, int cmd,
+                                    int start, int II) {
+  for (const DependencySpec &dependency : prob.dependencies) {
+    int src = dependency.src;
+    int dst = dependency.dst;
+    if (src == cmd && dst == cmd) {
+      if (dependency.lag > dependency.delta * II) {
+        return false;
+      }
+      continue;
+    }
+    if (src == cmd && starts[dst] >= 0) {
+      if (start + dependency.lag > starts[dst] + dependency.delta * II) {
+        return false;
+      }
+    } else if (dst == cmd && starts[src] >= 0) {
+      if (starts[src] + dependency.lag > start + dependency.delta * II) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool FastResourcesAllowCandidate(const Problem &prob,
+                                 const std::vector<int> &starts, int cmd,
+                                 int start, int II) {
+  for (int resource : prob.P[cmd].resources) {
+    int cap = 1;
+    auto cap_it = prob.cap.find(resource);
+    if (cap_it != prob.cap.end()) {
+      cap = cap_it->second;
+    }
+    for (int slot = 0; slot < II; ++slot) {
+      int use = ComputeFoldedResourceOccupancy(prob.P[cmd], resource, start, II,
+                                               slot);
+      if (use == 0) {
+        continue;
+      }
+      for (int other = 0; other < prob.N; ++other) {
+        if (starts[other] < 0) {
+          continue;
+        }
+        if (!FastCommandUsesResource(prob.P[other], resource)) {
+          continue;
+        }
+        use += ComputeFoldedResourceOccupancy(prob.P[other], resource,
+                                              starts[other], II, slot);
+      }
+      if (use > cap) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool FastVCBlockingIssueAllowsCandidate(const Problem &prob,
+                                        const std::vector<int> &starts, int cmd,
+                                        int start, int II) {
+  if (!ShouldModelVCBlockingIssue()) {
+    return true;
+  }
+  std::vector<int> candidate_starts = starts;
+  candidate_starts[cmd] = start;
+  return CheckVCBlockingIssue(prob, candidate_starts, II);
+}
+
+bool FastZeroDeltaPredecessorsAssigned(const Problem &prob,
+                                       const std::vector<int> &starts,
+                                       int cmd) {
+  for (const DependencySpec &dependency : prob.dependencies) {
+    int src = dependency.src;
+    int dst = dependency.dst;
+    if (src == dst || dst != cmd) {
+      continue;
+    }
+    if (dependency.delta == 0 && starts[src] < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool FastEarliestStart(const Problem &prob, const std::vector<int> &starts,
+                       int cmd, int II, int time_ub, int *out_start) {
+  int lower = 0;
+  int upper = time_ub;
+  for (const DependencySpec &dependency : prob.dependencies) {
+    int src = dependency.src;
+    int dst = dependency.dst;
+    if (dst == cmd && starts[src] >= 0) {
+      lower =
+          std::max(lower, starts[src] + dependency.lag - dependency.delta * II);
+    } else if (src == cmd && starts[dst] >= 0) {
+      upper =
+          std::min(upper, starts[dst] + dependency.delta * II - dependency.lag);
+    }
+  }
+  if (upper < lower) {
+    return false;
+  }
+  for (int start = std::max(0, lower); start <= upper; ++start) {
+    if (!FastDependenciesAllowCandidate(prob, starts, cmd, start, II)) {
+      continue;
+    }
+    if (!FastResourcesAllowCandidate(prob, starts, cmd, start, II)) {
+      continue;
+    }
+    if (!FastVCBlockingIssueAllowsCandidate(prob, starts, cmd, start, II)) {
+      continue;
+    }
+    *out_start = start;
+    return true;
+  }
+  return false;
+}
+
+bool FastAssignBankPhases(const Problem &prob, const std::vector<int> &starts,
+                          int II, const BankFlipMode &mode,
+                          std::vector<int> *z_bank) {
+  const int fixed_zero = static_cast<int>(prob.flows.size());
+  FastParityDsu dsu(fixed_zero + 1);
+  std::map<SameWriteFlowKey, std::vector<int>> same_write_groups;
+  for (int idx = 0; idx < static_cast<int>(prob.flows.size()); ++idx) {
+    const FlowSpec &flow = prob.flows[idx];
+    if (flow.write_resource < 0 || flow.prod < 0) {
+      continue;
+    }
+    same_write_groups[MakeSameWriteFlowKey(flow)].push_back(idx);
+  }
+  for (const auto &kv : same_write_groups) {
+    const std::vector<int> &flows = kv.second;
+    for (size_t i = 1; i < flows.size(); ++i) {
+      if (!dsu.Unite(flows[0], flows[i], 0)) {
+        return false;
+      }
+    }
+  }
+
+  for (int a = 0; a < static_cast<int>(prob.flows.size()); ++a) {
+    const FlowSpec &write_flow = prob.flows[a];
+    if (write_flow.write_resource < 0 || write_flow.prod < 0) {
+      continue;
+    }
+    int write_start_time = starts[write_flow.prod];
+    for (int b = 0; b < static_cast<int>(prob.flows.size()); ++b) {
+      if (a == b) {
+        continue;
+      }
+      const FlowSpec &read_flow = prob.flows[b];
+      if (read_flow.cons < 0) {
+        continue;
+      }
+      int read_start_time = starts[read_flow.cons] + read_flow.delta * II;
+      ConflictType conflict =
+          AnalyzeFlowConflict(prob, write_flow, write_start_time, read_flow,
+                              read_start_time, II, mode);
+      if (conflict == ConflictType::kImpossible) {
+        return false;
+      }
+      if (conflict == ConflictType::kNeedDifferent) {
+        if (!dsu.Unite(a, b, 1)) {
+          return false;
+        }
+      } else if (conflict == ConflictType::kNeedSame) {
+        if (!dsu.Unite(a, b, 0)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Anchor every materialized child allocation to its real physical bank.
+  // Applying this after pairwise relations keeps fixed_zero as the component
+  // root, so Values() is expressed relative to physical ping == 0.
+  for (int flow_id = 0; flow_id < static_cast<int>(prob.flows.size());
+       ++flow_id) {
+    const int fixed_bank = prob.flows[flow_id].fixed_bank;
+    if (fixed_bank >= 0 && !dsu.Unite(flow_id, fixed_zero, fixed_bank)) {
+      return false;
+    }
+  }
+
+  *z_bank = dsu.Values();
+  z_bank->resize(prob.flows.size());
+  return true;
+}
+
+SolveResult TryFastVerifiedScheduleForMode(const Problem &prob, int II,
+                                           const BankFlipMode &mode) {
+  SolveResult result;
+  if (prob.N <= 0 || II <= 0) {
+    return result;
+  }
+  int time_ub = FastScheduleTimeUpperBound(prob, II);
+  std::vector<int> starts(prob.N, -1);
+  std::vector<bool> scheduled(prob.N, false);
+
+  for (int placed = 0; placed < prob.N; ++placed) {
+    int best_cmd = -1;
+    int best_start = 0;
+    bool found_ready = false;
+    for (int cmd = 0; cmd < prob.N; ++cmd) {
+      if (scheduled[cmd]) {
+        continue;
+      }
+      bool ready = FastZeroDeltaPredecessorsAssigned(prob, starts, cmd);
+      if (found_ready && !ready) {
+        continue;
+      }
+      int candidate_start = 0;
+      if (!FastEarliestStart(prob, starts, cmd, II, time_ub,
+                             &candidate_start)) {
+        continue;
+      }
+      if (!found_ready && ready) {
+        found_ready = true;
+        best_cmd = -1;
+      }
+      if (ready == found_ready &&
+          (best_cmd < 0 || candidate_start < best_start ||
+           (candidate_start == best_start && cmd < best_cmd))) {
+        best_cmd = cmd;
+        best_start = candidate_start;
+      }
+    }
+    if (best_cmd < 0) {
+      return {};
+    }
+    starts[best_cmd] = best_start;
+    scheduled[best_cmd] = true;
+  }
+
+  std::vector<int> z_bank;
+  if (!FastAssignBankPhases(prob, starts, II, mode, &z_bank)) {
+    return {};
+  }
+
+  result.ok = true;
+  result.objective_optimized = false;
+  result.fast_verified_schedule = true;
+  result.II = II;
+  result.bank_slot_period = 2 * II;
+  result.bank_flip_mode = mode;
+  result.vc_blocking_issue_modeled = ShouldModelVCBlockingIssue();
+  result.vc_blocking_issue_constraints =
+      result.vc_blocking_issue_modeled && HasVectorCoreCommand(prob) ? II : 0;
+  result.t = starts;
+  result.m.resize(prob.N, 0);
+  result.y.resize(prob.N, 0);
+  result.makespan = 0;
+  for (int i = 0; i < prob.N; ++i) {
+    result.m[i] = PositiveMod(result.t[i], II);
+    result.y[i] = result.t[i] / II;
+    result.makespan =
+        std::max(result.makespan, result.t[i] + prob.P[i].latency);
+  }
+  result.internal_flow_ids.resize(prob.flows.size());
+  for (int i = 0; i < static_cast<int>(prob.flows.size()); ++i) {
+    result.internal_flow_ids[i] = i;
+  }
+  result.z_bank = std::move(z_bank);
+
+  SolutionVerifyResult verify = VerifySolution(prob, result);
+  if (!verify.ok) {
+    return {};
+  }
+  return result;
+}
+
+int64_t FiniteHorizonScheduleCost(const SolveResult &sol,
+                                  int64_t logical_extent) {
+  ICHECK(sol.ok);
+  ICHECK_GT(logical_extent, 0);
+  return static_cast<int64_t>(sol.makespan) +
+         (logical_extent - 1) * static_cast<int64_t>(sol.II);
+}
+
+SolveResult RefineFiniteHorizonSchedule(const Problem &prob,
+                                        const SolveResult &seed,
+                                        int64_t logical_extent) {
+  if (!seed.ok || logical_extent <= 1 ||
+      !GetEnvBool("TL_SUNMMIO_ILP_FAST_VERIFIED_SCHEDULER", true)) {
+    return seed;
+  }
+  if (CeilDiv(seed.makespan, std::max(1, seed.II)) <= 2) {
+    return seed;
+  }
+  int slack = GetEnvInt("TL_SUNMMIO_ILP_FINITE_HORIZON_SLACK", 4);
+  if (slack <= 0) {
+    return seed;
+  }
+
+  SolveResult best = seed;
+  int64_t best_cost = FiniteHorizonScheduleCost(best, logical_extent);
+  for (int II = seed.II + 1; II <= seed.II + slack; ++II) {
+    SolveResult candidate =
+        TryFastVerifiedScheduleForMode(prob, II, seed.bank_flip_mode);
+    if (!candidate.ok) {
+      continue;
+    }
+    int64_t candidate_cost =
+        FiniteHorizonScheduleCost(candidate, logical_extent);
+    if (candidate_cost < best_cost ||
+        (candidate_cost == best_cost && candidate.II < best.II)) {
+      best = std::move(candidate);
+      best_cost = candidate_cost;
+    }
+  }
+  if (best.II != seed.II || best.makespan != seed.makespan) {
+    LOG(INFO) << "[ILP] finite-horizon refinement extent=" << logical_extent
+              << " seed_ii=" << seed.II << " seed_makespan=" << seed.makespan
+              << " selected_ii=" << best.II
+              << " selected_makespan=" << best.makespan
+              << " selected_cost=" << best_cost;
+  }
+  return best;
+}
+
+SolveResult TryFastVerifiedSchedule(const Problem &prob,
+                                    const BankFlipMode &mode, int max_ii = -1) {
+  if (!GetEnvBool("TL_SUNMMIO_ILP_FAST_VERIFIED_SCHEDULER", true)) {
+    return {};
+  }
+  int lb = std::max(1, ResourceLowerBound(prob));
+  int full_upper = std::max(lb, prob.Tmax);
+  if (max_ii > 0) {
+    full_upper = std::min(full_upper, max_ii);
+  }
+  int upper = full_upper;
+  int extra = GetEnvInt("TL_SUNMMIO_ILP_FAST_MAX_EXTRA_II", 80);
+  if (extra >= 0) {
+    upper = std::min(upper, lb + extra);
+  }
+  for (int II = lb; II <= upper; ++II) {
+    SolveResult fast = TryFastVerifiedScheduleForMode(prob, II, mode);
+    if (fast.ok) {
+      LOG(INFO) << "[ILP] fast verified scheduler found II=" << II
+                << " mode=" << mode.Id() << " makespan=" << fast.makespan;
+      return fast;
+    }
+  }
+  // Large expanded parent graphs can make the exact modulo model expensive:
+  // it creates O(N * II) one-hot variables, while the resource lower bound
+  // can still be far below the first schedule found by the deterministic
+  // list scheduler. Probe the remaining range exponentially and then shrink
+  // the first verified interval. Every returned candidate still passes the
+  // complete VerifySolution check in TryFastVerifiedScheduleForMode.
+  if (upper < full_upper) {
+    int last_failed = upper;
+    int step = std::max(1, upper - lb + 1);
+    SolveResult high;
+    while (last_failed < full_upper) {
+      int64_t next = static_cast<int64_t>(last_failed) + step;
+      int probe = static_cast<int>(std::min<int64_t>(
+          full_upper, std::max<int64_t>(next, last_failed + 1)));
+      SolveResult candidate = TryFastVerifiedScheduleForMode(prob, probe, mode);
+      if (candidate.ok) {
+        high = std::move(candidate);
+        break;
+      }
+      last_failed = probe;
+      step = static_cast<int>(
+          std::min<int64_t>(full_upper, static_cast<int64_t>(step) * 2));
+    }
+    if (high.ok) {
+      int left = last_failed + 1;
+      int right = high.II - 1;
+      while (left <= right) {
+        int mid = left + (right - left) / 2;
+        SolveResult candidate = TryFastVerifiedScheduleForMode(prob, mid, mode);
+        if (candidate.ok) {
+          high = std::move(candidate);
+          right = mid - 1;
+        } else {
+          left = mid + 1;
+        }
+      }
+      LOG(INFO) << "[ILP] adaptive fast verified scheduler found II=" << high.II
+                << " mode=" << mode.Id() << " makespan=" << high.makespan;
+      return high;
+    }
+  }
+  if (upper < full_upper) {
+    LOG(INFO) << "[ILP] adaptive fast verified scheduler found no candidate "
+                 "while probing ["
+              << lb << ", " << full_upper << "] for mode=" << mode.Id();
+  } else {
+    LOG(INFO) << "[ILP] fast verified scheduler found no solution in [" << lb
+              << ", " << upper << "] for mode=" << mode.Id();
+  }
+  return {};
+}
+
+std::string MakeSolveCacheKey(const Problem &prob, int II, bool optimize_t,
+                              const BankFlipMode &mode,
+                              bool model_vc_blocking_issue) {
+  // Include every field that can affect BuildModel or the VC issue
+  // constraints.  The cache is only an exact memoization of an identical
+  // mathematical model; solver settings that merely select a search strategy
+  // (for example, thread count) intentionally do not enter the key.
+  std::ostringstream os;
+  os << "N=" << prob.N << ";Tmax=" << prob.Tmax << ";II=" << II
+     << ";opt=" << optimize_t << ";mode=" << mode.Id()
+     << ";vc=" << model_vc_blocking_issue;
+  os << ";R=";
+  for (int resource : prob.R) {
+    auto cap_it = prob.cap.find(resource);
+    int capacity = cap_it == prob.cap.end() ? 1 : cap_it->second;
+    os << resource << ":" << capacity << ",";
+  }
+  os << ";P=";
+  for (const CommandSpec &spec : prob.P) {
+    os << spec.latency << ":" << spec.prevalidated_compound << "[";
+    for (int resource : spec.resources) {
+      os << resource << ",";
+    }
+    os << "]{";
+    for (const auto &resource_entry : spec.resource_windows) {
+      os << resource_entry.first << ":";
+      for (const auto &window : resource_entry.second) {
+        os << window.first << "-" << window.second << ",";
+      }
+      os << ";";
+    }
+    os << "};";
+  }
+  os << ";E=";
+  for (const DependencySpec &dependency : prob.dependencies) {
+    os << dependency.src << ">" << dependency.dst << ":" << dependency.delta
+       << ":" << dependency.lag << ":" << dependency.hazard.size() << ":"
+       << dependency.hazard << ":" << dependency.buffer_name.size() << ":"
+       << dependency.buffer_name << ",";
+  }
+  os << ";F=";
+  for (const FlowSpec &flow : prob.flows) {
+    os << flow.resident << "," << flow.prod << "," << flow.cons << ","
+       << flow.delta << "," << flow.mem << "," << flow.buffer_name.size() << ":"
+       << flow.buffer_name << "," << flow.fixed_bank << "," << flow.precolor
+       << "," << flow.fp << "," << flow.initial_time << "," << flow.w_off << ","
+       << flow.w_dur << "," << flow.r_off << "," << flow.r_dur << ","
+       << flow.write_resource << "," << flow.read_resource << ";";
+    for (const auto &window : flow.write_windows) {
+      os << "W" << window.first << "," << window.second << ";";
+    }
+    for (const auto &window : flow.read_windows) {
+      os << "R" << window.first << "," << window.second << ";";
+    }
+  }
+  return os.str();
+}
+
+struct ExactSolveCache {
+  std::mutex mutex;
+  std::map<std::string, SolveResult> entries;
+};
+
+ExactSolveCache &GetExactSolveCache() {
+  static ExactSolveCache cache;
+  return cache;
+}
+
+bool LookupExactSolveCache(const std::string &key, SolveResult *result) {
+  ExactSolveCache &cache = GetExactSolveCache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto it = cache.entries.find(key);
+  if (it == cache.entries.end()) {
+    return false;
+  }
+  *result = it->second;
+  return true;
+}
+
+void StoreExactSolveCache(const std::string &key, const SolveResult &result) {
+  ExactSolveCache &cache = GetExactSolveCache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  cache.entries[key] = result;
 }
 
 HighsInt AddCol(Highs &highs, double lower, double upper, double cost,
@@ -3050,8 +4175,8 @@ ModelVars BuildModel(Highs &highs, const Problem &prob, int II, bool optimize_t,
 
   int max_delta = 0;
   int max_latency = 0;
-  for (const auto &kv : prob.delta) {
-    max_delta = std::max(max_delta, kv.second);
+  for (const DependencySpec &dependency : prob.dependencies) {
+    max_delta = std::max(max_delta, dependency.delta);
   }
   for (const auto &spec : prob.P) {
     max_latency = std::max(max_latency, spec.latency);
@@ -3065,18 +4190,20 @@ ModelVars BuildModel(Highs &highs, const Problem &prob, int II, bool optimize_t,
   vars.col_start_parity.resize(prob.N);
   vars.col_m.resize(prob.N);
   vars.col_x.assign(prob.N, std::vector<HighsInt>(II, -1));
-  vars.col_a.assign(prob.N, std::vector<HighsInt>(II, -1));
 
   for (int v = 0; v < static_cast<int>(prob.flows.size()); ++v) {
     vars.internal_flow_ids.push_back(v);
   }
 
+  // t, y, m are exact affine images of the integer y_half/parity/x
+  // decisions below.  Keeping these derived columns continuous preserves the
+  // same integer schedules while removing redundant branch-and-bound columns.
   for (int i = 0; i < prob.N; ++i) {
-    vars.col_t[i] = AddCol(highs, 0, time_ub, 0, true);
-    vars.col_y[i] = AddCol(highs, 0, time_ub, 0, true);
+    vars.col_t[i] = AddCol(highs, 0, time_ub, 0, false);
+    vars.col_y[i] = AddCol(highs, 0, time_ub, 0, false);
     vars.col_y_half[i] = AddCol(highs, 0, CeilDiv(time_ub, 2), 0, true);
     vars.col_start_parity[i] = AddCol(highs, 0, 1, 0, true);
-    vars.col_m[i] = AddCol(highs, 0, II - 1, 0, true);
+    vars.col_m[i] = AddCol(highs, 0, II - 1, 0, false);
   }
   for (int i = 0; i < prob.N; ++i) {
     for (int s = 0; s < II; ++s) {
@@ -3084,12 +4211,24 @@ ModelVars BuildModel(Highs &highs, const Problem &prob, int II, bool optimize_t,
     }
   }
   for (int i = 0; i < prob.N; ++i) {
-    int ub = CeilDiv(prob.P[i].latency, II);
-    for (int s = 0; s < II; ++s) {
-      vars.col_a[i][s] = AddCol(highs, 0, ub, 0, true);
+    for (int resource : prob.P[i].resources) {
+      int ub = 0;
+      for (int s = 0; s < II; ++s) {
+        ub = std::max(
+            ub, ComputeFoldedResourceOccupancy(prob.P[i], resource, 0, II, s));
+      }
+      auto &columns = vars.col_resource_a[{i, resource}];
+      columns.resize(II, -1);
+      for (int s = 0; s < II; ++s) {
+        // Resource occupancy is fixed by an equality to an
+        // integer-weighted sum of the binary x[i,*] columns.
+        columns[s] = AddCol(highs, 0, ub, 0, false);
+      }
     }
   }
-  vars.col_T = AddCol(highs, 0, time_ub, optimize_t ? 1.0 : 0.0, true);
+  // T is bounded below by integer completion times.  A continuous T has the
+  // same exact optimum and avoids another redundant integer column.
+  vars.col_T = AddCol(highs, 0, time_ub, optimize_t ? 1.0 : 0.0, false);
 
   // Choose exactly one modulo start slot and link all representations of the
   // same start time.  t = II*y + m linearizes modulo arithmetic; splitting y
@@ -3122,52 +4261,43 @@ ModelVars BuildModel(Highs &highs, const Problem &prob, int II, bool optimize_t,
           {1.0, -2.0, -1.0}, 0.0);
   }
 
-  // Fold a command's [start, start + latency) interval onto the cyclic II-slot
-  // calendar.  a[i][s] can exceed one when latency > II, representing several
-  // overlapped iterations of the same command in physical slot s.
-  //   a[i,s] = sum_st x[i,st] * max(0, ceil((d_i-rel(s,st))/II))
-  // where rel(s,st) = (s-st) mod II.
+  // Fold every command/resource occupancy window onto the cyclic II-slot
+  // calendar.  Normal commands use [0, latency); a nested summary can provide
+  // several narrower windows for each physical resource.
   for (int i = 0; i < prob.N; ++i) {
-    int dur = prob.P[i].latency;
-    for (int s = 0; s < II; ++s) {
-      std::vector<HighsInt> idx{vars.col_a[i][s]};
-      std::vector<double> val{1.0};
-      for (int st = 0; st < II; ++st) {
-        int rel = (s - st) % II;
-        if (rel < 0) {
-          rel += II;
+    for (int resource : prob.P[i].resources) {
+      const auto &columns = vars.col_resource_a.at({i, resource});
+      for (int s = 0; s < II; ++s) {
+        std::vector<HighsInt> idx{columns[s]};
+        std::vector<double> val{1.0};
+        for (int st = 0; st < II; ++st) {
+          int count =
+              ComputeFoldedResourceOccupancy(prob.P[i], resource, st, II, s);
+          if (count != 0) {
+            idx.push_back(vars.col_x[i][st]);
+            val.push_back(-double(count));
+          }
         }
-        int cnt = 0;
-        if (rel < dur) {
-          cnt = CeilDiv(dur - rel, II);
-        }
-        if (cnt != 0) {
-          idx.push_back(vars.col_x[i][st]);
-          val.push_back(-double(cnt));
-        }
+        AddEq(highs, idx, val, 0.0);
       }
-      AddEq(highs, idx, val, 0.0);
     }
   }
 
   // For dependency i -> j at iteration distance delta, require
-  // t[i] + latency[i] <= t[j] + delta*II.  A self-edge cannot be shifted by
-  // start times, so it is immediately infeasible when its latency exceeds the
-  // available delta initiation intervals.
-  //   t[i] + d_i <= t[j] + delta(i,j)*II
-  for (const auto &e : prob.dep_edges) {
-    int i = e.first;
-    int j = e.second;
-    int d = prob.P[i].latency;
-    int delta = prob.delta.at(EdgeKey(i, j));
+  // t[i] + lag <= t[j] + delta*II.  Ordinary commands use lag=latency[i];
+  // nested summaries can use producer-ready and consumer-need offsets.
+  for (const DependencySpec &dependency : prob.dependencies) {
+    int i = dependency.src;
+    int j = dependency.dst;
+    int lag = dependency.lag;
     if (i == j) {
-      if (d > delta * II) {
+      if (lag > dependency.delta * II) {
         AddRow(highs, 1.0, 0.0, {}, {});
       }
       continue;
     }
     AddLeq(highs, {vars.col_t[i], vars.col_t[j]}, {1.0, -1.0},
-           double(delta * II - d));
+           double(dependency.delta * II - lag));
   }
 
   // T bounds every command completion, making minimization of T equivalent to
@@ -3190,7 +4320,7 @@ ModelVars BuildModel(Highs &highs, const Problem &prob, int II, bool optimize_t,
       for (int i = 0; i < prob.N; ++i) {
         if (std::find(prob.P[i].resources.begin(), prob.P[i].resources.end(),
                       r) != prob.P[i].resources.end()) {
-          idx.push_back(vars.col_a[i][s]);
+          idx.push_back(vars.col_resource_a.at({i, r})[s]);
           val.push_back(1.0);
         }
       }
@@ -3202,8 +4332,22 @@ ModelVars BuildModel(Highs &highs, const Problem &prob, int II, bool optimize_t,
   std::cerr << "[ILP] bank_var_count new=" << internal_count * 2 << "\n";
 
   vars.col_z.resize(internal_count);
+  bool has_fixed_bank = false;
   for (int vv = 0; vv < internal_count; ++vv) {
     vars.col_z[vv] = AddCol(highs, 0, 1, 0, true);
+    const int fixed_bank = prob.flows[vars.internal_flow_ids[vv]].fixed_bank;
+    if (fixed_bank >= 0) {
+      ICHECK(fixed_bank == 0 || fixed_bank == 1);
+      AddEq(highs, {vars.col_z[vv]}, {1.0}, fixed_bank);
+      has_fixed_bank = true;
+    }
+  }
+  if (internal_count > 0 && !has_fixed_bank) {
+    // Every bank constraint depends only on equality/XOR relations between
+    // flow phases.  Complementing every z therefore produces the same
+    // physical schedule with ping/pong labels exchanged.  Select one
+    // representative of this exact two-way symmetry.
+    AddEq(highs, {vars.col_z[0]}, {1.0}, 0.0);
   }
 
   {
@@ -3270,6 +4414,13 @@ ModelVars BuildModel(Highs &highs, const Problem &prob, int II, bool optimize_t,
         continue;
       if (write_flow.mem != read_flow.mem)
         continue;
+      // A compact phase is an atomic, already-verified child schedule.  Its
+      // own bank accesses may become conservatively adjacent after parent
+      // time quantization, but the parent can only move the whole phase.  It
+      // therefore models conflicts across phase boundaries, not inside the
+      // phase a second time.
+      if (IsPrevalidatedInternalConflict(prob, write_flow, read_flow))
+        continue;
       bool flip = mode.FlipForMem(write_flow.mem);
 
       for (int prod_slot = 0; prod_slot < II; ++prod_slot) {
@@ -3277,14 +4428,9 @@ ModelVars BuildModel(Highs &highs, const Problem &prob, int II, bool optimize_t,
         std::vector<int> same_cons_slots;
         std::vector<int> impossible_cons_slots;
         for (int cons_slot = 0; cons_slot < II; ++cons_slot) {
-          ConflictType conflict = AnalyzeWriteReadConflict(
-              PositiveMod(prod_slot + write_flow.w_off, II), write_flow.w_dur,
-              (prod_slot + write_flow.w_off) / II & 1,
-              PositiveMod(cons_slot + read_flow.delta * II + read_flow.r_off,
-                          II),
-              read_flow.r_dur,
-              (cons_slot + read_flow.delta * II + read_flow.r_off) / II & 1, II,
-              flip);
+          ConflictType conflict = AnalyzeFlowPortConflict(
+              write_flow, prod_slot, read_flow,
+              cons_slot + read_flow.delta * II, II, mode);
           if (conflict == ConflictType::kNone)
             continue;
           if (conflict == ConflictType::kNeedDifferent) {
@@ -3362,18 +4508,87 @@ ModelVars BuildModel(Highs &highs, const Problem &prob, int II, bool optimize_t,
   return vars;
 }
 
+void ApplyMipStart(Highs &highs, const Problem &prob, int II,
+                   const BankFlipMode &mode, const ModelVars &vars,
+                   const SolveResult *mip_start) {
+  if (mip_start == nullptr || !mip_start->ok || mip_start->II != II ||
+      mip_start->bank_flip_mode.Id() != mode.Id() ||
+      static_cast<int>(mip_start->t.size()) != prob.N ||
+      static_cast<int>(mip_start->z_bank.size()) !=
+          static_cast<int>(vars.internal_flow_ids.size())) {
+    return;
+  }
+
+  std::vector<HighsInt> index;
+  std::vector<double> value;
+  auto add = [&](HighsInt col, double val) {
+    if (col >= 0) {
+      index.push_back(col);
+      value.push_back(val);
+    }
+  };
+
+  int makespan = 0;
+  for (int i = 0; i < prob.N; ++i) {
+    int start = mip_start->t[i];
+    if (start < 0) {
+      return;
+    }
+    int slot = PositiveMod(start, II);
+    int iteration = start / II;
+    add(vars.col_t[i], start);
+    add(vars.col_y[i], iteration);
+    add(vars.col_y_half[i], iteration / 2);
+    add(vars.col_start_parity[i], iteration & 1);
+    add(vars.col_m[i], slot);
+    for (int s = 0; s < II; ++s) {
+      add(vars.col_x[i][s], s == slot ? 1.0 : 0.0);
+      for (int resource : prob.P[i].resources) {
+        add(vars.col_resource_a.at({i, resource})[s],
+            ComputeFoldedResourceOccupancy(prob.P[i], resource, start, II, s));
+      }
+    }
+    makespan = std::max(makespan, start + prob.P[i].latency);
+  }
+  add(vars.col_T, makespan);
+  int bank_complement =
+      mip_start->z_bank.empty() ? 0 : (mip_start->z_bank[0] & 1);
+  for (int vv = 0; vv < static_cast<int>(vars.col_z.size()); ++vv) {
+    add(vars.col_z[vv], (mip_start->z_bank[vv] & 1) ^ bank_complement);
+  }
+
+  HighsStatus status =
+      highs.setSolution(HighsInt(index.size()), index.data(), value.data());
+  if (status == HighsStatus::kOk) {
+    LOG(INFO) << "[ILP] applied exact feasible MIP start for II=" << II
+              << " entries=" << index.size();
+  } else {
+    // A rejected start only disables the performance hint; the exact model
+    // and its optimality proof are unchanged.
+    LOG(WARNING) << "[ILP] HiGHS rejected MIP start for II=" << II;
+  }
+}
+
 SolveResult SolveFixedII(const Problem &prob, int II, bool optimize_t,
-                         int threads, const BankFlipMode &mode) {
+                         int threads, const BankFlipMode &mode,
+                         const SolveResult *mip_start = nullptr) {
+  bool model_vc_blocking_issue = ShouldModelVCBlockingIssue();
+  std::string cache_key =
+      MakeSolveCacheKey(prob, II, optimize_t, mode, model_vc_blocking_issue);
+  SolveResult cached;
+  if (LookupExactSolveCache(cache_key, &cached)) {
+    LOG(INFO) << "[ILP] exact cache hit II=" << II
+              << " optimize_t=" << optimize_t << " mode=" << mode.Id()
+              << " feasible=" << cached.ok;
+    return cached;
+  }
+
   auto solve_begin = std::chrono::steady_clock::now();
   LOG(INFO) << "[ILP] start solve II=" << II << " optimize_t=" << optimize_t
-            << " N=" << prob.N << " edges=" << prob.dep_edges.size()
+            << " N=" << prob.N << " edges=" << prob.dependencies.size()
             << " flows=" << prob.flows.size();
   Highs highs;
   ModelVars vars = BuildModel(highs, prob, II, optimize_t, threads, mode);
-  bool model_vc_blocking_issue =
-      tvm::transform::PassContext::Current()
-          ->GetConfig<Bool>(tl::kSunmmioILPModelVCBlockingIssue, Bool(true))
-          .value();
   int vc_issue_constraint_count = 0;
   if (model_vc_blocking_issue) {
     std::vector<int> vc_commands;
@@ -3394,7 +4609,8 @@ SolveResult SolveFixedII(const Problem &prob, int II, bool optimize_t,
           val.push_back(vc_set.count(cmd) ? 1.0 - double(prob.N) : 1.0);
         }
         for (int vc : vc_commands) {
-          idx.push_back(vars.col_a[vc][slot]);
+          idx.push_back(vars.col_resource_a.at(
+              {vc, static_cast<int>(IlpResourceType::kVectorCore)})[slot]);
           val.push_back(double(prob.N));
         }
         AddLeq(highs, idx, val, double(prob.N));
@@ -3404,6 +4620,7 @@ SolveResult SolveFixedII(const Problem &prob, int II, bool optimize_t,
   }
   LOG(INFO) << "[II=" << II
             << "] VC blocking-issue constraints=" << vc_issue_constraint_count;
+  ApplyMipStart(highs, prob, II, mode, vars, mip_start);
   highs.run();
   if (highs.getModelStatus() != HighsModelStatus::kOptimal) {
     auto solve_end = std::chrono::steady_clock::now();
@@ -3411,42 +4628,46 @@ SolveResult SolveFixedII(const Problem &prob, int II, bool optimize_t,
         std::chrono::duration<double>(solve_end - solve_begin).count();
     LOG(INFO) << "[II=" << II << "] infeasible/failed, elapsed=" << elapsed
               << "s, status=" << int(highs.getModelStatus());
+    if (highs.getModelStatus() == HighsModelStatus::kInfeasible) {
+      StoreExactSolveCache(cache_key, {});
+    }
     return {};
   }
 
   const HighsSolution &sol = highs.getSolution();
   SolveResult res;
   res.ok = true;
+  res.objective_optimized = optimize_t;
   res.II = II;
   res.bank_slot_period = 2 * II;
   res.bank_flip_mode = mode;
   res.vc_blocking_issue_modeled = model_vc_blocking_issue;
   res.vc_blocking_issue_constraints = vc_issue_constraint_count;
-  if (!optimize_t) {
-    auto solve_end = std::chrono::steady_clock::now();
-    double elapsed =
-        std::chrono::duration<double>(solve_end - solve_begin).count();
-    LOG(INFO) << "[II=" << II << "] feasible_only_elapsed=" << elapsed << "s";
-    return res;
-  }
   res.t.resize(prob.N);
   res.m.resize(prob.N);
   res.y.resize(prob.N);
+  int computed_makespan = 0;
   for (int i = 0; i < prob.N; ++i) {
     res.t[i] = int(std::llround(sol.col_value[vars.col_t[i]]));
     res.m[i] = int(std::llround(sol.col_value[vars.col_m[i]]));
     res.y[i] = int(std::llround(sol.col_value[vars.col_y[i]]));
+    computed_makespan =
+        std::max(computed_makespan, res.t[i] + prob.P[i].latency);
   }
-  res.makespan = int(std::llround(sol.col_value[vars.col_T]));
+  res.makespan = optimize_t ? int(std::llround(sol.col_value[vars.col_T]))
+                            : computed_makespan;
   res.internal_flow_ids = vars.internal_flow_ids;
   res.z_bank.resize(vars.internal_flow_ids.size(), 0);
   for (int vv = 0; vv < static_cast<int>(vars.internal_flow_ids.size()); ++vv) {
     res.z_bank[vv] = int(std::llround(sol.col_value[vars.col_z[vv]]));
   }
+  StoreExactSolveCache(cache_key, res);
   auto solve_end = std::chrono::steady_clock::now();
   double elapsed =
       std::chrono::duration<double>(solve_end - solve_begin).count();
-  LOG(INFO) << "[II=" << II << "] solve_elapsed=" << elapsed << "s";
+  LOG(INFO) << "[II=" << II << "] "
+            << (optimize_t ? "solve_elapsed=" : "feasible_only_elapsed=")
+            << elapsed << "s";
   return res;
 }
 
@@ -3461,8 +4682,27 @@ SolveResult FindMinimalIIForMode(const Problem &prob, int threads,
   if (search_end < search_begin) {
     return {};
   }
+  if (GetEnvBool("TL_SUNMMIO_ILP_TRY_RESOURCE_LB_FIRST", false)) {
+    LOG(INFO) << "[ILP] try exact optimized resource lower bound II="
+              << search_begin;
+    SolveResult lower_bound =
+        SolveFixedII(prob, search_begin, true, threads, mode);
+    if (lower_bound.ok) {
+      LOG(INFO) << "[ILP] resource lower bound is feasible and globally "
+                   "minimal II="
+                << search_begin;
+      return lower_bound;
+    }
+    // This exact solve proved the lower bound infeasible.  Do not ask a
+    // feasibility-only model to prove the same fact again.
+    ++search_begin;
+    if (search_begin > search_end) {
+      return {};
+    }
+  }
   constexpr int kInitialWindowSpan = 10;
   int best_ii = -1;
+  SolveResult best_feasible;
   LOG(INFO) << "[ILP] search start=" << search_begin << " end=" << search_end
             << " lb=" << lb << " initial_window_span=" << kInitialWindowSpan;
 
@@ -3479,6 +4719,7 @@ SolveResult FindMinimalIIForMode(const Problem &prob, int threads,
       SolveResult feas = SolveFixedII(prob, mid, false, threads, mode);
       if (feas.ok) {
         window_best = mid;
+        best_feasible = std::move(feas);
         LOG(INFO) << "[ILP] feasible II=" << mid;
         r = mid - 1;
       } else {
@@ -3496,7 +4737,8 @@ SolveResult FindMinimalIIForMode(const Problem &prob, int threads,
     return {};
   }
   LOG(INFO) << "[ILP] best feasible II=" << best_ii << " mode=" << mode.Id();
-  return SolveFixedII(prob, best_ii, false, threads, mode);
+  ICHECK(best_feasible.ok && best_feasible.II == best_ii);
+  return best_feasible;
 }
 
 BankFlipMode GuessBankFlipMode(const Problem &prob) {
@@ -3510,11 +4752,11 @@ BankFlipMode GuessBankFlipMode(const Problem &prob) {
     for (const CommandSpec &spec : prob.P) {
       if (CommandUsesResource(spec, write_resource)) {
         ++write_count;
-        write_time += spec.latency;
+        write_time += ResourceUsageDuration(spec, write_resource);
       }
       if (CommandUsesResource(spec, read_resource)) {
         ++read_count;
-        read_time += spec.latency;
+        read_time += ResourceUsageDuration(spec, read_resource);
       }
     }
     // Bank rotation normally follows the input-side command parity.  Only let
@@ -3527,6 +4769,93 @@ BankFlipMode GuessBankFlipMode(const Problem &prob) {
   return {guess_for_mem(/*mem=*/0), guess_for_mem(/*mem=*/1)};
 }
 
+// The analysis set is an identity-membership set, not a stable serialization
+// order: ObjectRef::operator< compares heap addresses.  Export only the
+// required identities in deterministic function/AST order, without changing
+// that set or the solver.  In particular, do not merge different views sharing
+// one data Var.
+class StableUsedBufferExporter : public StmtExprVisitor {
+public:
+  static Optional<Array<Buffer>> Export(const PrimFunc &func,
+                                        const std::set<Buffer> &required) {
+    StableUsedBufferExporter exporter(required);
+    // buffer_map is a Map; its iteration order is not part of this proof.
+    for (const Var &param : func->params) {
+      auto it = func->buffer_map.find(param);
+      if (it != func->buffer_map.end()) {
+        exporter.Record((*it).second);
+      }
+    }
+    exporter.VisitStmt(func->body);
+    if (exporter.seen_.size() != required.size()) {
+      return {}; // Never recover unknown provenance using heap order.
+    }
+    return exporter.ordered_;
+  }
+
+private:
+  explicit StableUsedBufferExporter(const std::set<Buffer> &required)
+      : required_(required) {}
+
+  void Record(const Buffer &buffer) {
+    if (required_.count(buffer) && seen_.insert(buffer.get()).second) {
+      ordered_.push_back(buffer);
+    }
+  }
+
+  void VisitStmt_(const BlockNode *op) final {
+    // These are ordered semantic fields, not the unordered annotations Map.
+    for (const Buffer &buffer : op->alloc_buffers) {
+      Record(buffer);
+    }
+    for (const MatchBufferRegion &match : op->match_buffers) {
+      Record(match->buffer);
+      Record(match->source->buffer);
+    }
+    for (const BufferRegion &region : op->reads) {
+      Record(region->buffer);
+    }
+    for (const BufferRegion &region : op->writes) {
+      Record(region->buffer);
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const DeclBufferNode *op) final {
+    Record(op->buffer);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const BufferRealizeNode *op) final {
+    Record(op->buffer);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    Record(op->buffer);
+    StmtExprVisitor::VisitStmt_(op);
+    // This branch's default visitor does not traverse access predicates.
+    if (op->predicate.defined()) {
+      VisitExpr(op->predicate.value());
+    }
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    Record(op->buffer);
+    StmtExprVisitor::VisitExpr_(op);
+    if (op->predicate.defined()) {
+      VisitExpr(op->predicate.value());
+    }
+  }
+
+  // The ordinary visitor traverses Call args and statement/loop expressions in
+  // program order, but not Call/For/Block annotations or AttrStmt.node.  A
+  // Buffer reachable only through such metadata intentionally remains unproven.
+  const std::set<Buffer> &required_;
+  std::unordered_set<const BufferNode *> seen_;
+  Array<Buffer> ordered_;
+};
+
 // Converts each annotated SunMMIO pipeline loop in a PrimFunc into a periodic
 // scheduling Problem, solves it with HiGHS, and returns the same TIR loop with
 // prologue/body/epilogue order plus multiversion and bank-phase annotations for
@@ -3534,14 +4863,27 @@ BankFlipMode GuessBankFlipMode(const Problem &prob) {
 // with an explicit pipeline-fallback diagnostic instead of a partial schedule.
 class SunmmioPipelinePlannerILP : public StmtExprMutator {
 public:
-  static Stmt Substitute(const PrimFunc &f, bool debug) {
-    SunmmioPipelinePlannerILP planner(f, debug);
+  static Stmt Substitute(const PrimFunc &f, bool debug,
+                         std::string pipeline_mode = "ilp",
+                         bool force_nested_pipeline = false,
+                         bool force_nested_summary = false,
+                         bool expose_child_phases = false) {
+    SunmmioPipelinePlannerILP planner(
+        f, debug, std::move(pipeline_mode), force_nested_pipeline,
+        force_nested_summary, expose_child_phases);
     return planner.VisitStmt(f->body);
   }
 
 private:
-  SunmmioPipelinePlannerILP(const PrimFunc &f, bool debug)
-      : func_(f), traverser_(f), debug_(debug) {}
+  SunmmioPipelinePlannerILP(const PrimFunc &f, bool debug,
+                            std::string pipeline_mode,
+                            bool force_nested_pipeline,
+                            bool force_nested_summary, bool expose_child_phases)
+      : func_(f), traverser_(f), debug_(debug),
+        pipeline_mode_(std::move(pipeline_mode)),
+        force_nested_pipeline_(force_nested_pipeline),
+        force_nested_summary_(force_nested_summary),
+        expose_child_phases_(expose_child_phases) {}
 
   Optional<For> FindPipelineLoop(const Stmt &stmt) {
     Optional<For> result;
@@ -3558,17 +4900,24 @@ private:
     return result;
   }
 
-  const SeqStmtNode *GetPipelineBodySeq(const For &loop) {
+  bool GetPipelineBodyStatements(const For &loop, Array<Stmt> *statements,
+                                 Stmt *body_root = nullptr) const {
     Stmt current = loop->body;
     if (const auto *realize = current.as<BlockRealizeNode>()) {
       current = realize->block->body;
     }
     while (true) {
       if (const auto *seq = current.as<SeqStmtNode>()) {
-        return seq;
+        *statements = seq->seq;
+        if (body_root != nullptr) {
+          *body_root = current;
+        }
+        return true;
       }
       if (const auto *if_node = current.as<IfThenElseNode>()) {
-        ICHECK(!if_node->else_case.defined());
+        if (if_node->else_case.defined()) {
+          return false;
+        }
         current = if_node->then_case;
         continue;
       }
@@ -3576,9 +4925,187 @@ private:
         current = let_node->body;
         continue;
       }
-      return nullptr;
+      *statements = Array<Stmt>{current};
+      if (body_root != nullptr) {
+        *body_root = current;
+      }
+      return true;
     }
   }
+
+  class ExactStmtReplacer : public StmtMutator {
+  public:
+    ExactStmtReplacer(Stmt target, Stmt replacement)
+        : target_(std::move(target)), replacement_(std::move(replacement)) {}
+
+    Stmt VisitStmt(const Stmt &stmt) final {
+      if (stmt.same_as(target_)) {
+        return replacement_;
+      }
+      return StmtMutator::VisitStmt(stmt);
+    }
+
+  private:
+    Stmt target_;
+    Stmt replacement_;
+  };
+
+  static bool IsTileLoop(const ForNode *loop) {
+    for (const auto &annotation : loop->annotations) {
+      const std::string key = annotation.first;
+      if (key.rfind("tile.", 0) == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool ContainsNonVectorHardware(const Stmt &stmt) {
+    bool found = false;
+    PostOrderVisit(stmt, [&](const ObjectRef &node) {
+      if (found) {
+        return;
+      }
+      const auto *call = node.as<CallNode>();
+      if (call == nullptr) {
+        return;
+      }
+      found = IsSunmmioAsyncODMAOp(call) ||
+              call->op.same_as(Op::Get("tl.mma_sunmmio"));
+    });
+    return found;
+  }
+
+  struct MixedControlExpansion {
+    Array<Stmt> commands;
+    Optional<String> failure;
+    int expanded_loops{0};
+  };
+
+  static void ExpandMixedControlCommand(const Stmt &stmt,
+                                        MixedControlExpansion *result) {
+    if (result->failure) {
+      return;
+    }
+    if (const auto *seq = stmt.as<SeqStmtNode>()) {
+      for (const Stmt &child : seq->seq) {
+        ExpandMixedControlCommand(child, result);
+      }
+      return;
+    }
+    const auto *loop = stmt.as<ForNode>();
+    if (loop == nullptr || loop->annotations.count("num_stages") ||
+        loop->annotations.count("tl.sunmmio.pipeline.summary_raw_makespan") ||
+        IsTileLoop(loop) || !ContainsNonVectorHardware(stmt)) {
+      result->commands.push_back(stmt);
+      return;
+    }
+    if (loop->kind != ForKind::kSerial && loop->kind != ForKind::kUnrolled) {
+      result->failure = String("mixed_hardware_loop_kind_unsupported");
+      return;
+    }
+    arith::Analyzer analyzer;
+    PrimExpr min = analyzer.Simplify(loop->min);
+    PrimExpr extent = analyzer.Simplify(loop->extent);
+    const auto *extent_imm = extent.as<IntImmNode>();
+    constexpr int64_t kMaxExpandedExtent = 64;
+    if (extent_imm == nullptr || extent_imm->value < 0 ||
+        extent_imm->value > kMaxExpandedExtent) {
+      result->failure = String("mixed_hardware_loop_extent_unsupported");
+      return;
+    }
+    ++result->expanded_loops;
+    for (int64_t i = 0; i < extent_imm->value; ++i) {
+      Map<Var, PrimExpr> substitution;
+      substitution.Set(loop->loop_var, analyzer.Simplify(min + Integer(i)));
+      Stmt iteration = tir::Substitute(loop->body, substitution);
+      ExpandMixedControlCommand(iteration, result);
+      if (result->commands.size() > 512) {
+        result->failure = String("mixed_hardware_command_count_unsupported");
+        return;
+      }
+    }
+  }
+
+  Optional<String> ExpandParentMixedControlLoops(For *loop) const {
+    Array<Stmt> body;
+    Stmt body_root{nullptr};
+    if (!GetPipelineBodyStatements(*loop, &body, &body_root)) {
+      return String("mixed_hardware_body_unsupported");
+    }
+    MixedControlExpansion expansion;
+    for (const Stmt &stmt : body) {
+      ExpandMixedControlCommand(stmt, &expansion);
+    }
+    if (expansion.failure) {
+      return expansion.failure;
+    }
+    if (expansion.expanded_loops == 0) {
+      return {};
+    }
+    Stmt replacement = SeqStmt::Flatten(expansion.commands);
+    loop->CopyOnWrite()->body =
+        ExactStmtReplacer(body_root, replacement)((*loop)->body);
+    loop->CopyOnWrite()->annotations.Set(
+        "tl.sunmmio.pipeline.expanded_mixed_control_loops",
+        Integer(expansion.expanded_loops));
+    return {};
+  }
+
+  class PipelineNestInspector : public StmtVisitor {
+  public:
+    void Inspect(const Stmt &stmt) { VisitStmt(stmt); }
+
+    int max_depth{0};
+    bool dynamic_extent{false};
+    bool unsupported_kind{false};
+    bool indirect_nesting{false};
+
+  private:
+    void VisitStmt_(const ForNode *op) final {
+      const bool pipeline = op->annotations.count("num_stages");
+      if (pipeline) {
+        if (pipeline_depth_ > 0 && barrier_depth_ > 0) {
+          indirect_nesting = true;
+        }
+        ++pipeline_depth_;
+        max_depth = std::max(max_depth, pipeline_depth_);
+        arith::Analyzer analyzer;
+        PrimExpr extent = analyzer.Simplify(op->extent);
+        if (!extent.as<IntImmNode>()) {
+          dynamic_extent = true;
+        }
+        if (op->kind != ForKind::kSerial && op->kind != ForKind::kUnrolled) {
+          unsupported_kind = true;
+        }
+        StmtVisitor::VisitStmt_(op);
+        --pipeline_depth_;
+        return;
+      }
+      const bool separates_pipeline_loops = pipeline_depth_ > 0;
+      if (separates_pipeline_loops) {
+        ++barrier_depth_;
+      }
+      StmtVisitor::VisitStmt_(op);
+      if (separates_pipeline_loops) {
+        --barrier_depth_;
+      }
+    }
+
+    void VisitStmt_(const IfThenElseNode *op) final {
+      const bool separates_pipeline_loops = pipeline_depth_ > 0;
+      if (separates_pipeline_loops) {
+        ++barrier_depth_;
+      }
+      StmtVisitor::VisitStmt_(op);
+      if (separates_pipeline_loops) {
+        --barrier_depth_;
+      }
+    }
+
+    int pipeline_depth_{0};
+    int barrier_depth_{0};
+  };
 
   struct IlpLoopAnalysis {
     Problem prob;
@@ -3595,10 +5122,271 @@ private:
     std::map<std::string, int> runtime_bank_flip_modes;
     int iterations{0};
     bool graph_valid{false};
+    bool summary_applied{false};
+    bool summary_data_frontiers_applied{false};
   };
 
-  IlpLoopAnalysis AnalyzeLoop(const For &loop,
-                              const SeqStmtNode *pipeline_body_seq,
+  struct ProfitabilityEstimate {
+    bool checked{false};
+    bool profitable{true};
+    int64_t raw_scale{1};
+    int64_t raw_baseline_cycles{0};
+    int64_t raw_candidate_cycles{0};
+    int64_t raw_estimated_gain_cycles{0};
+    std::string model{"finite_horizon_pre_sync"};
+    std::string scope{"pre_sync_ideal"};
+    std::string classifier;
+  };
+
+  bool ShouldEnableNestedPipeline() const {
+    if (force_nested_pipeline_) {
+      return true;
+    }
+    auto pass_ctx = tvm::transform::PassContext::Current();
+    auto cfg =
+        pass_ctx->GetConfig<Bool>(tl::kSunmmioILPNestedPipeline, Bool(false));
+    return cfg.value()->value;
+  }
+
+  bool ShouldEnableNestedSummary() const {
+    if (force_nested_summary_) {
+      return true;
+    }
+    auto pass_ctx = tvm::transform::PassContext::Current();
+    auto cfg =
+        pass_ctx->GetConfig<Bool>(tl::kSunmmioILPNestedSummary, Bool(false));
+    return cfg.value()->value;
+  }
+
+  bool ShouldEnableMultilayerProfitabilityGuard() const {
+    if (pipeline_mode_ != "multilayer_ilp") {
+      return false;
+    }
+    auto pass_ctx = tvm::transform::PassContext::Current();
+    auto cfg = pass_ctx->GetConfig<Bool>(
+        tl::kSunmmioMultilayerProfitabilityGuard, Bool(true));
+    return cfg.value()->value;
+  }
+
+  ProfitabilityEstimate
+  EstimateMultilayerProfitability(const IlpLoopAnalysis &analysis,
+                                  const SolveResult &sol,
+                                  int64_t logical_extent) const {
+    ProfitabilityEstimate estimate;
+    estimate.checked = true;
+    ICHECK_GT(logical_extent, 0);
+    ICHECK_GT(sol.makespan, 0);
+    int64_t latency_gcd = std::max(1, analysis.prob.latency_gcd);
+    int64_t solver_scale = std::max(1, analysis.prob.solver_scale_factor);
+    ICHECK_LE(latency_gcd, std::numeric_limits<int64_t>::max() / solver_scale)
+        << "multilayer profitability raw scale overflow";
+    estimate.raw_scale = latency_gcd * solver_scale;
+
+    ICHECK_LE(logical_extent,
+              std::numeric_limits<int64_t>::max() / sol.makespan)
+        << "multilayer profitability baseline overflow";
+    int64_t normalized_baseline = logical_extent * sol.makespan;
+    int64_t normalized_candidate =
+        FiniteHorizonScheduleCost(sol, logical_extent);
+    ICHECK_LE(normalized_baseline,
+              std::numeric_limits<int64_t>::max() / estimate.raw_scale)
+        << "multilayer profitability raw baseline overflow";
+    ICHECK_LE(normalized_candidate,
+              std::numeric_limits<int64_t>::max() / estimate.raw_scale)
+        << "multilayer profitability raw candidate overflow";
+    estimate.raw_baseline_cycles = normalized_baseline * estimate.raw_scale;
+    estimate.raw_candidate_cycles = normalized_candidate * estimate.raw_scale;
+    estimate.raw_estimated_gain_cycles =
+        estimate.raw_baseline_cycles - estimate.raw_candidate_cycles;
+
+    // This first-stage model deliberately makes no claim about barriers,
+    // waits, materialized fills, or scalar issue after injection. Those costs
+    // belong to the post-sync candidate selector. Until then, reject only when
+    // the solved finite-horizon schedule has no strict modeled improvement.
+    estimate.profitable =
+        estimate.raw_candidate_cycles < estimate.raw_baseline_cycles;
+    estimate.classifier = estimate.profitable
+                              ? "strict_raw_finite_horizon_improvement"
+                              : "no_raw_finite_horizon_improvement";
+    return estimate;
+  }
+
+  For StripNumStages(const For &loop) const {
+    Map<String, Any> annotations = loop->annotations;
+    annotations.erase("num_stages");
+    For result = loop;
+    result.CopyOnWrite()->annotations = annotations;
+    return result;
+  }
+
+  Optional<String> FindNestedChildFailure(const Stmt &body) const {
+    Optional<String> failure;
+    PostOrderVisit(body, [&](const ObjectRef &obj) {
+      if (failure) {
+        return;
+      }
+      const auto *child = obj.as<ForNode>();
+      if (child == nullptr || !child->annotations.count(kPipelineRequested)) {
+        return;
+      }
+      auto applied = child->annotations.Get(kPipelineApplied);
+      if (!applied || !Downcast<Bool>(applied.value())->value) {
+        auto reason = child->annotations.Get(kPipelineFallbackReason);
+        failure = reason ? Downcast<String>(reason.value())
+                         : String("child_not_applied");
+        return;
+      }
+      if (!child->annotations.count(
+              "tl.sunmmio.pipeline.summary_raw_makespan")) {
+        failure = String("missing_child_summary");
+      }
+    });
+    return failure;
+  }
+
+  Optional<String>
+  ValidateNestedSummaryInputs(const Array<Stmt> &pipeline_body) const {
+    if (!ShouldEnableNestedSummary()) {
+      return {};
+    }
+    for (const Stmt &stmt : pipeline_body) {
+      const BlockNode *compact_phase = nullptr;
+      if (const auto *realize = stmt.as<BlockRealizeNode>()) {
+        if (realize->block->annotations.count(
+                "tl.sunmmio.pipeline.compact_child_phase")) {
+          compact_phase = realize->block.get();
+        }
+      }
+      if (compact_phase != nullptr) {
+        for (const char *key :
+             {"tl.sunmmio.pipeline.compact_phase_raw_latency",
+              "tl.sunmmio.pipeline.compact_phase_resources",
+              "tl.sunmmio.pipeline.compact_phase_resource_windows_raw",
+              "tl.sunmmio.pipeline.compact_phase_buffer_frontiers_raw",
+              "tl.sunmmio.pipeline.compact_phase_buffer_access_windows_raw",
+              "tl.sunmmio.pipeline.compact_phase_group",
+              "tl.sunmmio.pipeline.compact_phase_ordinal"}) {
+          if (!compact_phase->annotations.count(key)) {
+            return String("compact_child_phase_metadata_missing");
+          }
+        }
+        continue;
+      }
+      const auto *child = stmt.as<ForNode>();
+      if (child == nullptr || !child->annotations.count(
+                                  "tl.sunmmio.pipeline.summary_raw_makespan")) {
+        continue;
+      }
+      auto observed =
+          child->annotations.Get("tl.sunmmio.pipeline.summary_observed");
+      if (!observed || !Downcast<Bool>(observed.value())->value) {
+        return String("nested_summary_not_observed");
+      }
+      if (!child->annotations.count(
+              "tl.sunmmio.pipeline.summary_resource_windows_raw")) {
+        return String("nested_summary_missing_resource_windows");
+      }
+      if (!child->annotations.count(
+              "tl.sunmmio.pipeline.summary_buffer_frontiers_raw")) {
+        return String("nested_summary_missing_buffer_frontiers");
+      }
+      auto finite_horizon =
+          child->annotations.Get("tl.sunmmio.pipeline.summary_finite_horizon");
+      if (!finite_horizon || !Downcast<Bool>(finite_horizon.value())->value) {
+        return String("nested_summary_missing_finite_horizon");
+      }
+      if (!child->annotations.count(
+              "tl.sunmmio.pipeline.summary_raw_template_makespan") ||
+          !child->annotations.count(
+              "tl.sunmmio.pipeline.summary_logical_extent")) {
+        return String("nested_summary_missing_horizon_metadata");
+      }
+    }
+    return {};
+  }
+
+  Optional<String>
+  FindNestedSharedBuffers(const For &loop,
+                          std::vector<Buffer> *parent_owned_buffers) const {
+    Array<Stmt> body;
+    if (!GetPipelineBodyStatements(loop, &body)) {
+      return {};
+    }
+
+    std::set<Buffer> child_buffers;
+    std::set<Buffer> child_owned_buffers;
+    std::set<Buffer> outside_buffers;
+    std::set<Buffer> shared_buffers;
+    SunmmioStmtAccessAnalyzer access_analyzer(func_);
+    for (const Stmt &stmt : body) {
+      const auto *child = stmt.as<ForNode>();
+      const bool is_nested_child =
+          child != nullptr &&
+          child->annotations.count("tl.sunmmio.pipeline.summary_raw_makespan");
+      if (is_nested_child) {
+        auto used_buffers = child->annotations.Get("used_buffers");
+        if (!used_buffers) {
+          continue;
+        }
+        for (const Buffer &buffer :
+             Downcast<Array<Buffer>>(used_buffers.value())) {
+          if (child_buffers.count(buffer)) {
+            shared_buffers.insert(buffer);
+          }
+          child_buffers.insert(buffer);
+        }
+        for (const char *key :
+             {"versioned_buffers", "runtime_multiversion_buffers",
+              "runtime_banked_buffers"}) {
+          auto owned_buffers = child->annotations.Get(key);
+          if (!owned_buffers) {
+            continue;
+          }
+          for (const Buffer &buffer :
+               Downcast<Array<Buffer>>(owned_buffers.value())) {
+            child_owned_buffers.insert(buffer);
+          }
+        }
+        continue;
+      }
+
+      for (const AccessInfo &access :
+           access_analyzer.Collect(stmt, loop->loop_var)) {
+        Buffer buffer = access.buffer();
+        if (!IsGlobalBuffer(buffer)) {
+          outside_buffers.insert(buffer);
+        }
+      }
+    }
+
+    for (const Buffer &buffer : child_buffers) {
+      if (outside_buffers.count(buffer) &&
+          child_owned_buffers.count(buffer) == 0) {
+        if (std::find(parent_owned_buffers->begin(),
+                      parent_owned_buffers->end(),
+                      buffer) == parent_owned_buffers->end()) {
+          parent_owned_buffers->push_back(buffer);
+        }
+      } else if (outside_buffers.count(buffer)) {
+        shared_buffers.insert(buffer);
+      }
+    }
+    if (shared_buffers.empty()) {
+      return {};
+    }
+
+    std::set<std::string> names;
+    for (const Buffer &buffer : shared_buffers) {
+      names.insert(buffer->name);
+    }
+    std::string detail;
+    for (const std::string &name : names) {
+      detail += detail.empty() ? name : "," + name;
+    }
+    return String(detail);
+  }
+
+  IlpLoopAnalysis AnalyzeLoop(const For &loop, const Array<Stmt> &pipeline_body,
                               int forced_iterations = -1,
                               const BankFlipMode &mode = BankFlipMode{}) {
     IlpLoopAnalysis result;
@@ -3619,40 +5407,253 @@ private:
     ASTTraverser traverser(func_);
     SunmmioRoleMarker role_marker(traverser, func_);
     SunmmioStmtAccessAnalyzer access_analyzer(func_);
-    result.commands.reserve(pipeline_body_seq->seq.size());
+    CostModelContext cost_context = CostModel::BuildContext(func_);
+    const bool gem5_profile =
+        cost_context.options.profile == CostModelProfile::kGem5A4E2026;
+    result.commands.reserve(pipeline_body.size());
 
-    // Leave room for latency bumps, the loop total and the solver horizon.
+    Array<Buffer> parent_owned_buffers;
+    std::unordered_set<const BufferNode *> parent_owned;
+    auto parent_owned_buffers_anno =
+        loop->annotations.Get("tl.sunmmio.pipeline.parent_owned_buffers");
+    if (parent_owned_buffers_anno) {
+      parent_owned_buffers =
+          Downcast<Array<Buffer>>(parent_owned_buffers_anno.value());
+      for (const Buffer &buffer : parent_owned_buffers) {
+        parent_owned.insert(buffer.get());
+      }
+    }
+
+    // Leave room for latency bumps, the loop total, and the solver horizon.
     const int max_command_latency = std::max<int64_t>(
         1, (std::numeric_limits<int>::max() - 10) /
                    (static_cast<int64_t>(num_stages) + 3) /
-                   static_cast<int64_t>(pipeline_body_seq->seq.size()) -
+                   static_cast<int64_t>(pipeline_body.size()) -
                1);
     std::set<int> resource_set;
-    for (int i = 0; i < static_cast<int>(pipeline_body_seq->seq.size()); ++i) {
-      const Stmt &stmt = pipeline_body_seq->seq[i];
+    for (int i = 0; i < static_cast<int>(pipeline_body.size()); ++i) {
+      Stmt stmt = pipeline_body[i];
+      Optional<Any> nested_raw_makespan;
+      Optional<Any> nested_resources;
+      Optional<Any> nested_resource_windows;
+      Optional<Any> nested_buffer_frontiers;
+      Optional<Any> nested_buffer_access_windows;
+      const BlockNode *compact_phase = nullptr;
+      if (const auto *nested_loop = stmt.as<ForNode>()) {
+        nested_raw_makespan = nested_loop->annotations.Get(
+            "tl.sunmmio.pipeline.summary_raw_makespan");
+        nested_resources = nested_loop->annotations.Get(
+            "tl.sunmmio.pipeline.summary_resources");
+        nested_resource_windows = nested_loop->annotations.Get(
+            "tl.sunmmio.pipeline.summary_resource_windows_raw");
+        nested_buffer_frontiers = nested_loop->annotations.Get(
+            "tl.sunmmio.pipeline.summary_buffer_frontiers_raw");
+      } else if (const auto *realize = stmt.as<BlockRealizeNode>()) {
+        if (realize->block->annotations.count(
+                "tl.sunmmio.pipeline.compact_child_phase")) {
+          compact_phase = realize->block.get();
+          nested_raw_makespan = compact_phase->annotations.Get(
+              "tl.sunmmio.pipeline.compact_phase_raw_latency");
+          nested_resources = compact_phase->annotations.Get(
+              "tl.sunmmio.pipeline.compact_phase_resources");
+          nested_resource_windows = compact_phase->annotations.Get(
+              "tl.sunmmio.pipeline.compact_phase_resource_windows_raw");
+          nested_buffer_frontiers = compact_phase->annotations.Get(
+              "tl.sunmmio.pipeline.compact_phase_buffer_frontiers_raw");
+          nested_buffer_access_windows = compact_phase->annotations.Get(
+              "tl.sunmmio.pipeline.compact_phase_buffer_access_windows_raw");
+        }
+      }
       TemplateCommand cmd(i, stmt);
       role_marker(stmt);
       cmd.role = role_marker.GetRole(stmt);
       traverser.traverse_stmt(stmt);
-      cmd.type = HardwareMapper::Map(stmt);
       cmd.accesses = access_analyzer.Collect(stmt, loop->loop_var);
-      const double latency =
-          std::ceil(CostModel::EstimateDelay(cmd.type, stmt));
-      cmd.spec.latency = static_cast<int>(
-          std::clamp(latency, 1.0, static_cast<double>(max_command_latency)));
-      cmd.spec.resources = BuildIlpResources(stmt, cmd.type, cmd.accesses);
+      const bool is_nested_command = nested_raw_makespan && nested_resources;
+      if (is_nested_command) {
+        // The child remains responsible for buffers used only inside its
+        // pipeline. The parent keeps only accesses that connect the atomic
+        // child command to sibling statements, such as clear/compute/writeback
+        // through a parent-owned accumulator.
+        if (compact_phase == nullptr) {
+          cmd.accesses.erase(
+              std::remove_if(cmd.accesses.begin(), cmd.accesses.end(),
+                             [&](const AccessInfo &access) {
+                               return parent_owned.count(
+                                          access.buffer().get()) == 0;
+                             }),
+              cmd.accesses.end());
+        } else {
+          cmd.compact_child_phase = true;
+          cmd.compact_child_group =
+              std::string(Downcast<String>(compact_phase->annotations.at(
+                  "tl.sunmmio.pipeline.compact_phase_group")));
+          cmd.compact_child_ordinal = static_cast<int>(
+              Downcast<IntImm>(compact_phase->annotations.at(
+                                   "tl.sunmmio.pipeline.compact_phase_ordinal"))
+                  ->value);
+        }
+        cmd.type = DeviceType::Unspecified;
+        cmd.cost_estimate.latency_cycles =
+            Downcast<IntImm>(nested_raw_makespan.value())->value;
+        cmd.cost_estimate.issue_finish_cycles =
+            cmd.cost_estimate.latency_cycles;
+        cmd.cost_estimate.profile =
+            CostModel::ProfileName(cost_context.options.profile);
+        cmd.cost_estimate.model_version = compact_phase == nullptr
+                                              ? "nested_pipeline_summary"
+                                              : "compact_child_phase";
+        cmd.cost_estimate.latency_source =
+            compact_phase == nullptr
+                ? "nested_pipeline_conservative_makespan"
+                : "compact_child_phase_resource_windows_data_frontiers";
+        cmd.cost_estimate.op_kind = compact_phase == nullptr
+                                        ? "nested_pipeline"
+                                        : "compact_child_phase";
+        cmd.cost_estimate.resource_overlap_modeled = true;
+        for (const Integer &resource :
+             Downcast<Array<Integer>>(nested_resources.value())) {
+          cmd.spec.resources.push_back(static_cast<int>(resource->value));
+        }
+        if (ShouldEnableNestedSummary()) {
+          ICHECK(nested_resource_windows)
+              << "nested summary resource windows must be validated before "
+                 "analysis";
+          std::set<int> window_resources;
+          const int raw_makespan = cmd.cost_estimate.latency_cycles;
+          for (const Array<Integer> &window : Downcast<Array<Array<Integer>>>(
+                   nested_resource_windows.value())) {
+            ICHECK_EQ(window.size(), 3U);
+            int resource = static_cast<int>(window[0]->value);
+            int start = static_cast<int>(window[1]->value);
+            int end = static_cast<int>(window[2]->value);
+            ICHECK_GE(start, 0);
+            ICHECK_GT(end, start);
+            ICHECK_LE(end, raw_makespan);
+            cmd.spec.resource_windows[resource].push_back({start, end});
+            window_resources.insert(resource);
+          }
+          for (int resource : cmd.spec.resources) {
+            ICHECK(window_resources.count(resource))
+                << "nested summary lacks a window for resource " << resource;
+            cmd.spec.resource_windows[resource] = NormalizeResourceWindows(
+                std::move(cmd.spec.resource_windows[resource]));
+          }
+          ICHECK_EQ(window_resources.size(), cmd.spec.resources.size());
+          ICHECK(nested_buffer_frontiers)
+              << "nested summary buffer frontiers must be validated before "
+                 "analysis";
+          Map<Buffer, Array<Integer>> buffer_frontiers =
+              Downcast<Map<Buffer, Array<Integer>>>(
+                  nested_buffer_frontiers.value());
+          std::map<std::string, Array<Integer>> buffer_frontiers_by_name;
+          for (const auto &entry : buffer_frontiers) {
+            buffer_frontiers_by_name[entry.first->name] = entry.second;
+          }
+          for (AccessInfo &access : cmd.accesses) {
+            auto frontier =
+                buffer_frontiers_by_name.find(access.buffer()->name);
+            ICHECK(frontier != buffer_frontiers_by_name.end())
+                << "nested summary lacks buffer frontier for "
+                << access.buffer()->name;
+            ICHECK_EQ(frontier->second.size(), 4U);
+            int first = static_cast<int>(
+                frontier->second[access.is_write ? 2 : 0]->value);
+            int last = static_cast<int>(
+                frontier->second[access.is_write ? 3 : 1]->value);
+            ICHECK_GE(first, 0);
+            ICHECK_GE(last, first);
+            ICHECK_LE(last, raw_makespan);
+            access.first_offset = first;
+            access.last_offset = last;
+          }
+          if (compact_phase != nullptr) {
+            ICHECK(nested_buffer_access_windows)
+                << "compact child phase lacks physical-bank access windows";
+            Map<Buffer, Array<Array<Integer>>> access_windows =
+                Downcast<Map<Buffer, Array<Array<Integer>>>>(
+                    nested_buffer_access_windows.value());
+            std::map<std::string, Array<Array<Integer>>> windows_by_name;
+            for (const auto &entry : access_windows) {
+              windows_by_name[entry.first->name] = entry.second;
+            }
+            for (AccessInfo &access : cmd.accesses) {
+              if (GetPingPongMemoryKind(access.buffer()) < 0) {
+                continue;
+              }
+              auto windows = windows_by_name.find(access.buffer()->name);
+              ICHECK(windows != windows_by_name.end())
+                  << "compact phase lacks access windows for "
+                  << access.buffer()->name;
+              for (const Array<Integer> &window : windows->second) {
+                ICHECK_EQ(window.size(), 3U);
+                const bool is_write = window[0]->value != 0;
+                if (is_write != access.is_write) {
+                  continue;
+                }
+                const int start = static_cast<int>(window[1]->value);
+                const int end = static_cast<int>(window[2]->value);
+                ICHECK_GE(start, 0);
+                ICHECK_GT(end, start);
+                ICHECK_LE(end, raw_makespan);
+                access.port_windows.push_back({start, end});
+              }
+              access.port_windows =
+                  NormalizeResourceWindows(std::move(access.port_windows));
+              ICHECK(!access.port_windows.empty())
+                  << "compact phase has no matching "
+                  << (access.is_write ? "write" : "read") << " windows for "
+                  << access.buffer()->name;
+            }
+          }
+          cmd.cost_estimate.model_version =
+              compact_phase == nullptr ? "nested_pipeline_finite_horizon"
+                                       : "compact_child_phase";
+          cmd.cost_estimate.latency_source =
+              compact_phase == nullptr
+                  ? "nested_pipeline_finite_horizon_resource_windows_data_"
+                    "frontiers"
+                  : "compact_child_phase_resource_windows_data_frontiers";
+          result.summary_applied = true;
+          result.summary_data_frontiers_applied =
+              result.summary_data_frontiers_applied || !cmd.accesses.empty();
+        }
+      } else {
+        cmd.type = HardwareMapper::Map(stmt);
+        cmd.cost_estimate = CostModel::Estimate(cmd.type, stmt, cost_context);
+        cmd.spec.resources = BuildIlpResources(stmt, cmd.type, cmd.accesses);
+      }
+      ICHECK_LE(cmd.cost_estimate.latency_cycles,
+                static_cast<int64_t>(std::numeric_limits<int>::max()))
+          << "ILP command latency exceeds int range";
+      cmd.spec.latency = static_cast<int>(std::clamp<int64_t>(
+          cmd.cost_estimate.latency_cycles, 1, max_command_latency));
       cmd.spec.name = cmd.name + ": " + SummarizeStmtForName(stmt);
+      cmd.spec.prevalidated_compound = cmd.compact_child_phase;
+      for (AccessInfo &access : cmd.accesses) {
+        if (access.port_windows.empty()) {
+          access.port_windows = AccessPortWindows(cmd.spec, access);
+        }
+      }
       for (int resource : cmd.spec.resources) {
         resource_set.insert(resource);
       }
-      for (const BufferRegion &read : traverser.read_buffer_regions_) {
-        if (!IsGlobalBuffer(read->buffer)) {
-          result.used_buffers.insert(read->buffer);
+      if (is_nested_command) {
+        for (const AccessInfo &access : cmd.accesses) {
+          if (!IsGlobalBuffer(access.buffer())) {
+            result.used_buffers.insert(access.buffer());
+          }
         }
-      }
-      for (const BufferRegion &write : traverser.write_buffer_regions_) {
-        if (!IsGlobalBuffer(write->buffer)) {
-          result.used_buffers.insert(write->buffer);
+      } else {
+        for (const BufferRegion &read : traverser.read_buffer_regions_) {
+          if (!IsGlobalBuffer(read->buffer)) {
+            result.used_buffers.insert(read->buffer);
+          }
+        }
+        for (const BufferRegion &write : traverser.write_buffer_regions_) {
+          if (!IsGlobalBuffer(write->buffer)) {
+            result.used_buffers.insert(write->buffer);
+          }
         }
       }
       result.commands.push_back(cmd);
@@ -3663,8 +5664,12 @@ private:
     for (const TemplateCommand &cmd : result.commands) {
       result.prob.P[cmd.id] = cmd.spec;
     }
+    const bool has_compact_child_phases = std::any_of(
+        result.commands.begin(), result.commands.end(),
+        [](const TemplateCommand &cmd) { return cmd.compact_child_phase; });
 
     int faster = 0;
+    bool auto_faster_selected = false;
     std::vector<int> bump_indices;
     {
       auto pass_ctx = tvm::transform::PassContext::Current();
@@ -3676,10 +5681,40 @@ private:
     if (faster <= 0) {
       faster = GetEnvInt("TL_SUNMMIO_FASTER", 0);
     }
-    if (faster <= 0) {
+    if (faster <= 0 && (!gem5_profile || has_compact_child_phases)) {
+      // A compact child carries raw gem5-cycle windows into its parent.  Even
+      // a six-command parent can therefore span thousands of integral slots,
+      // and the exact modulo formulation creates a one-hot variable per slot.
+      // Conservatively quantize only this composed parent: command durations
+      // and window ends round up, while window starts round down, and nested
+      // summaries are lifted back by solver_scale_factor.  Leaf gem5 models
+      // keep their original absolute-cycle behavior.
       auto auto_selected = AutoSelectSunmmioILPFaster(result.prob.P);
+      auto_faster_selected = true;
       faster = auto_selected.first;
       bump_indices = std::move(auto_selected.second);
+      if (gem5_profile && has_compact_child_phases) {
+        // Hundreds of slots are small enough for the verified fast scheduler
+        // while retaining much finer raw-cycle ordering than the generic
+        // exact-ILP target, which is intentionally tuned for one-hot models.
+        constexpr int64_t kCompactParentSlotBudget = 512;
+        int64_t raw_total_latency = 0;
+        for (const CommandSpec &spec : result.prob.P) {
+          raw_total_latency += std::max(1, spec.latency);
+        }
+        const int64_t bounded_scale =
+            (raw_total_latency + kCompactParentSlotBudget - 1) /
+            kCompactParentSlotBudget;
+        ICHECK_LE(bounded_scale,
+                  static_cast<int64_t>(std::numeric_limits<int>::max()))
+            << "compact parent solver scale exceeds int range";
+        if (bounded_scale > faster) {
+          faster = static_cast<int>(bounded_scale);
+          // Optional +1 bumps belong to the exact factor chosen above.  The
+          // bounded fallback uses ordinary ceil division and needs no bump.
+          bump_indices.clear();
+        }
+      }
     }
     if (faster <= 0) {
       faster = 1;
@@ -3693,24 +5728,90 @@ private:
       if (bump_index_set.count(i)) {
         result.commands[i].spec.latency += 1;
       }
+      for (AccessInfo &access : result.commands[i].accesses) {
+        if (access.first_offset < 0) {
+          access.first_offset =
+              access.is_write ? result.commands[i].spec.latency : 0;
+        }
+        if (access.last_offset < 0) {
+          access.last_offset = result.commands[i].spec.latency;
+        }
+      }
       total_latency += result.commands[i].spec.latency;
       latency_gcd = latency_gcd == 0
                         ? result.commands[i].spec.latency
                         : GcdInt(latency_gcd, result.commands[i].spec.latency);
     }
 
-    if (latency_gcd <= 0) {
+    bool enable_latency_gcd = !gem5_profile;
+    {
+      auto pass_ctx = tvm::transform::PassContext::Current();
+      auto cfg = pass_ctx->GetConfig<Bool>(tl::kSunmmioILPEnableLatencyGCD);
+      if (cfg.defined()) {
+        enable_latency_gcd = cfg.value()->value;
+      } else if (std::getenv("TL_SUNMMIO_ILP_ENABLE_LATENCY_GCD") != nullptr) {
+        enable_latency_gcd =
+            GetEnvBool("TL_SUNMMIO_ILP_ENABLE_LATENCY_GCD", enable_latency_gcd);
+      }
+    }
+    if (latency_gcd <= 0 || !enable_latency_gcd) {
       latency_gcd = 1;
+    }
+    // Auto faster and latency GCD are both integral time-unit reductions. The
+    // auto factor is selected in raw-cycle units, so after exact GCD reduction
+    // only its remaining quotient belongs in the solver scale. Applying both
+    // original factors would quantize a composite command twice and make
+    // nested raw-cycle summaries grow at every parent level; discarding the
+    // auto factor entirely can leave realistic GEMMs too large to solve.
+    // Explicitly configured faster values retain their existing post-GCD
+    // semantics.
+    if (auto_faster_selected && latency_gcd > 1) {
+      faster = std::max(1, CeilDiv(faster, latency_gcd));
     }
     for (TemplateCommand &cmd : result.commands) {
       cmd.spec.latency /= latency_gcd;
       if (faster > 1) {
         cmd.spec.latency = CeilDiv(cmd.spec.latency, faster);
       }
+      ScaleResourceWindows(&cmd.spec,
+                           static_cast<int64_t>(std::max(1, latency_gcd)) *
+                               static_cast<int64_t>(std::max(1, faster)));
+      ScaleAccessFrontiers(&cmd.accesses,
+                           static_cast<int64_t>(std::max(1, latency_gcd)) *
+                               static_cast<int64_t>(std::max(1, faster)),
+                           cmd.spec.latency);
+      cmd.cost_estimate.solver_scale_factor = faster;
+      cmd.cost_estimate.solver_latency_cycles = cmd.spec.latency;
+      cmd.cost_estimate.solver_scaled = faster > 1;
     }
-    total_latency /= latency_gcd;
-    if (faster > 1) {
-      total_latency = CeilDiv(total_latency, faster);
+    result.prob.cost_model_profile =
+        CostModel::ProfileName(cost_context.options.profile);
+    result.prob.preserve_absolute_cycles =
+        cost_context.options.preserve_absolute_cycles;
+    result.prob.solver_scale_factor = faster;
+    result.prob.solver_scaled = faster > 1;
+    result.prob.latency_gcd_enabled = enable_latency_gcd;
+    result.prob.latency_gcd = latency_gcd;
+    result.prob.auto_faster_selected = auto_faster_selected;
+    result.prob.planner_fallback = false;
+    result.prob.fallback_used = false;
+    result.prob.cost_estimates.clear();
+    result.prob.cost_estimates.reserve(result.commands.size());
+    for (const TemplateCommand &cmd : result.commands) {
+      result.prob.cost_estimates.push_back(cmd.cost_estimate);
+      result.prob.fallback_used =
+          result.prob.fallback_used || cmd.cost_estimate.used_fallback;
+    }
+    if (gem5_profile) {
+      total_latency = 0;
+      for (const TemplateCommand &cmd : result.commands) {
+        total_latency += cmd.spec.latency;
+      }
+    } else {
+      total_latency /= latency_gcd;
+      if (faster > 1) {
+        total_latency = CeilDiv(total_latency, faster);
+      }
     }
 
     result.prob.Tmax = total_latency + 10;
@@ -3722,6 +5823,30 @@ private:
       result.prob.P[cmd.id] = cmd.spec;
     }
     result.versioned_buffers = DetectVersionedBuffers(result.commands);
+    if (has_compact_child_phases) {
+      // The compact injector has already turned a logical child buffer into
+      // distinct physical allocations.  Re-versioning either allocation at
+      // the parent would allocate another axis and exceed the real SRAM bank.
+      // Keep them physical so normal RAW/WAR/WAW edges protect reuse across
+      // parent iterations and FlowSpec::fixed_bank protects bank ports.
+      result.versioned_buffers.erase(
+          std::remove_if(result.versioned_buffers.begin(),
+                         result.versioned_buffers.end(),
+                         [](const Buffer &buffer) {
+                           return MaterializedChildBank(buffer) >= 0;
+                         }),
+          result.versioned_buffers.end());
+    }
+    for (const Buffer &buffer : parent_owned_buffers) {
+      if (has_compact_child_phases && MaterializedChildBank(buffer) >= 0) {
+        continue;
+      }
+      if (std::find(result.versioned_buffers.begin(),
+                    result.versioned_buffers.end(),
+                    buffer) == result.versioned_buffers.end()) {
+        result.versioned_buffers.push_back(buffer);
+      }
+    }
     std::sort(
         result.versioned_buffers.begin(), result.versioned_buffers.end(),
         [](const Buffer &a, const Buffer &b) { return a->name < b->name; });
@@ -3740,6 +5865,7 @@ private:
     BuildTemplateDependencyGraph(result.commands, num_stages,
                                  result.versioned_buffers, loop->loop_var, mode,
                                  &result.prob);
+    AddCompactChildPhaseOrderDependencies(result.commands, &result.prob);
     result.graph_valid = ValidateProblemGraph(result.commands, result.prob);
     return result;
   }
@@ -3751,10 +5877,9 @@ private:
 
   StageShrinkResult
   FindMinimalIIAcrossFlipModes(const For &loop,
-                               const SeqStmtNode *pipeline_body_seq,
-                               int threads, int forced_iterations = -1) {
-    IlpLoopAnalysis seed =
-        AnalyzeLoop(loop, pipeline_body_seq, forced_iterations);
+                               const Array<Stmt> &pipeline_body, int threads,
+                               int forced_iterations = -1) {
+    IlpLoopAnalysis seed = AnalyzeLoop(loop, pipeline_body, forced_iterations);
     // Try every physical-bank rotation policy.  Both modes allocate
     // ceil(iterations / 2) versions per bank.  Flip advances the version every
     // two iterations while rotating banks; non-flip advances the version on
@@ -3774,30 +5899,48 @@ private:
           << "TL_SUNMMIO_ILP_FORCE_BANK_FLIP_MODE must be in [0, 3]";
       modes = {BankFlipMode{(forced_mode & 2) != 0, (forced_mode & 1) != 0}};
     }
+    modes.erase(std::remove_if(modes.begin(), modes.end(),
+                               [&](const BankFlipMode &mode) {
+                                 return !BankFlipModeSupportsFixedBanks(
+                                     seed.prob, mode);
+                               }),
+                modes.end());
 
+    const int global_resource_lb = ResourceLowerBound(seed.prob);
     StageShrinkResult best;
     for (size_t index = 0; index < modes.size(); ++index) {
       const BankFlipMode &mode = modes[index];
       IlpLoopAnalysis candidate_analysis =
-          AnalyzeLoop(loop, pipeline_body_seq, forced_iterations, mode);
+          AnalyzeLoop(loop, pipeline_body, forced_iterations, mode);
       if (!candidate_analysis.graph_valid) {
         continue;
       }
-      SolveResult candidate;
-      if (!best.sol.ok || index == 0) {
-        candidate =
-            FindMinimalIIForMode(candidate_analysis.prob, threads, mode);
-      } else if (best.sol.II > 1) {
-        SolveResult probe = SolveFixedII(candidate_analysis.prob,
-                                         best.sol.II - 1, false, threads, mode);
-        if (probe.ok) {
-          candidate = FindMinimalIIForMode(candidate_analysis.prob, threads,
-                                           mode, best.sol.II - 1);
+      SolveResult candidate = TryFastVerifiedSchedule(
+          candidate_analysis.prob, mode, best.sol.ok ? best.sol.II - 1 : -1);
+      if (!candidate.ok && !best.sol.fast_verified_schedule) {
+        if (!best.sol.ok || index == 0) {
+          candidate =
+              FindMinimalIIForMode(candidate_analysis.prob, threads, mode);
+        } else if (best.sol.II > 1) {
+          SolveResult probe = SolveFixedII(
+              candidate_analysis.prob, best.sol.II - 1, false, threads, mode);
+          if (probe.ok) {
+            candidate = FindMinimalIIForMode(candidate_analysis.prob, threads,
+                                             mode, best.sol.II - 1);
+          }
         }
       }
       if (candidate.ok && (!best.sol.ok || candidate.II < best.sol.II)) {
         best.analysis = std::move(candidate_analysis);
         best.sol = std::move(candidate);
+      }
+      if (best.sol.ok && best.sol.II == global_resource_lb) {
+        // ResourceLowerBound is independent of bank flip policy.  No
+        // remaining mode can improve a solution that already attains it.
+        LOG(INFO) << "[ILP] stop flip-mode search at global resource lower "
+                     "bound II="
+                  << global_resource_lb;
+        break;
       }
     }
     if (!best.sol.ok) {
@@ -3843,10 +5986,10 @@ private:
   }
 
   StageShrinkResult SolveWithStageShrink(const For &loop,
-                                         const SeqStmtNode *pipeline_body_seq,
+                                         const Array<Stmt> &pipeline_body,
                                          int threads) {
     StageShrinkResult mode_result =
-        FindMinimalIIAcrossFlipModes(loop, pipeline_body_seq, threads);
+        FindMinimalIIAcrossFlipModes(loop, pipeline_body, threads);
     IlpLoopAnalysis base_analysis = std::move(mode_result.analysis);
     SolveResult base_sol = std::move(mode_result.sol);
     MaybeExportProblemJsonForStage(base_analysis.prob, debug_,
@@ -3859,8 +6002,8 @@ private:
     BankFlipMode fixed_mode = base_sol.bank_flip_mode;
     for (int candidate_iterations = base_analysis.iterations - 1;
          candidate_iterations >= 1; --candidate_iterations) {
-      IlpLoopAnalysis candidate_analysis = AnalyzeLoop(
-          loop, pipeline_body_seq, candidate_iterations, fixed_mode);
+      IlpLoopAnalysis candidate_analysis =
+          AnalyzeLoop(loop, pipeline_body, candidate_iterations, fixed_mode);
       MaybeExportProblemJsonForStage(candidate_analysis.prob, debug_,
                                      candidate_iterations);
       SolveResult feas = SolveFixedII(candidate_analysis.prob, base_sol.II,
@@ -3872,7 +6015,7 @@ private:
     }
 
     IlpLoopAnalysis final_analysis =
-        AnalyzeLoop(loop, pipeline_body_seq, best_iterations, fixed_mode);
+        AnalyzeLoop(loop, pipeline_body, best_iterations, fixed_mode);
     MaybeExportProblemJsonForStage(final_analysis.prob, debug_,
                                    final_analysis.iterations);
     SolveResult final_sol = SolveFixedII(final_analysis.prob, base_sol.II, true,
@@ -3900,6 +6043,12 @@ private:
          ++fid) {
       const auto &flow = analysis->prob.flows[fid];
       if (flow.buffer_name.empty()) {
+        continue;
+      }
+      if (flow.fixed_bank >= 0) {
+        // This allocation already names its physical bank.  It participates in
+        // scheduling constraints but must not be exported as a logical buffer
+        // for the injector to rotate or version again.
         continue;
       }
       auto flow_pos = internal_pos.find(fid);
@@ -4014,13 +6163,13 @@ private:
           if (!uses_write && !uses_read) {
             continue;
           }
-          int occ =
-              ComputeFoldedOccupancy(sol.t[i], spec.latency, sol.II, slot);
           if (uses_write) {
-            write_use += occ;
+            write_use += ComputeFoldedResourceOccupancy(spec, write_resource,
+                                                        sol.t[i], sol.II, slot);
           }
           if (uses_read) {
-            read_use += occ;
+            read_use += ComputeFoldedResourceOccupancy(spec, read_resource,
+                                                       sol.t[i], sol.II, slot);
           }
         }
         if (write_use > 0 && read_use > 0) {
@@ -4056,6 +6205,153 @@ private:
       return StmtExprMutator::VisitStmt_(op);
     }
 
+    const std::string pipeline_mode = pipeline_mode_;
+
+    const bool nested_enabled = ShouldEnableNestedPipeline();
+    PipelineNestInspector nest;
+    nest.Inspect(loop);
+    const bool has_nested_pipeline = nest.max_depth > 1;
+    const bool child_phases_exposed =
+        loop->annotations.count("tl.sunmmio.pipeline.child_phases_pending") > 0;
+    bool planned_children_first = false;
+    if (!nested_enabled && has_nested_pipeline) {
+      Stmt body = this->VisitStmt(op->body);
+      loop.CopyOnWrite()->body = body;
+      For sequential = StripNumStages(loop);
+      return MakePipelineFallback(sequential, pipeline_mode,
+                                  "nested_validation",
+                                  "nested_feature_disabled");
+    }
+
+    if (nested_enabled && has_nested_pipeline) {
+      std::string fallback_reason;
+      if (nest.max_depth > 3) {
+        fallback_reason = "nested_depth_unsupported";
+      } else if (nest.dynamic_extent) {
+        fallback_reason = "nested_dynamic_extent_unsupported";
+      } else if (nest.unsupported_kind) {
+        fallback_reason = "nested_loop_kind_unsupported";
+      } else if (nest.indirect_nesting) {
+        fallback_reason = "nested_control_flow_unsupported";
+      }
+      if (!fallback_reason.empty()) {
+        For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+        sequential = StripNumStages(sequential);
+        return MakePipelineFallback(sequential, pipeline_mode,
+                                    "nested_validation", fallback_reason);
+      }
+
+      if (expose_child_phases_) {
+        // Plan only the deepest pipeline loops in this pass.  The engine
+        // converts each solved child to at most three executable phase blocks
+        // before invoking this pass again, so the parent receives a compact
+        // finite-horizon phase DAG rather than one atomic summary or a fully
+        // expanded leaf-event list.
+        Stmt body = this->VisitStmt(op->body);
+        loop.CopyOnWrite()->body = body;
+        Optional<String> child_failure = FindNestedChildFailure(body);
+        if (child_failure) {
+          For sequential = StripNumStages(loop);
+          return MakePipelineFallback(
+              sequential,
+              PipelineDiagnostic{false, pipeline_mode, "nested_validation",
+                                 "nested_child_fallback",
+                                 std::string(child_failure.value())});
+        }
+        loop.CopyOnWrite()->annotations.Set(
+            "tl.sunmmio.pipeline.child_phases_pending", Bool(true));
+        int source_nested_depth = nest.max_depth;
+        if (auto existing_depth = loop->annotations.Get(
+                "tl.sunmmio.pipeline.source_nested_depth")) {
+          source_nested_depth =
+              std::max(source_nested_depth,
+                       static_cast<int>(
+                           Downcast<IntImm>(existing_depth.value())->value));
+        }
+        loop.CopyOnWrite()->annotations.Set(
+            "tl.sunmmio.pipeline.source_nested_depth",
+            Integer(source_nested_depth));
+        return loop;
+      }
+
+      // ASC-NEST phase 1: plan descendants before building the parent
+      // problem. A planned child is represented in the parent as one
+      // conservative command that occupies every resource used by the child
+      // for the child's complete makespan.
+      Stmt body = this->VisitStmt(op->body);
+      loop.CopyOnWrite()->body = body;
+      Optional<String> child_failure = FindNestedChildFailure(body);
+      if (child_failure) {
+        For sequential = StripNumStages(loop);
+        return MakePipelineFallback(
+            sequential,
+            PipelineDiagnostic{false, pipeline_mode, "nested_validation",
+                               "nested_child_fallback",
+                               std::string(child_failure.value())});
+      }
+      std::vector<Buffer> parent_owned_buffers;
+      Optional<String> shared_buffers =
+          FindNestedSharedBuffers(loop, &parent_owned_buffers);
+      if (!parent_owned_buffers.empty()) {
+        Array<Buffer> annotation(parent_owned_buffers.begin(),
+                                 parent_owned_buffers.end());
+        loop.CopyOnWrite()->annotations.Set(
+            "tl.sunmmio.pipeline.parent_owned_buffers", annotation);
+      }
+      if (shared_buffers) {
+        For sequential = StripNumStages(loop);
+        return MakePipelineFallback(
+            sequential,
+            PipelineDiagnostic{false, pipeline_mode, "nested_validation",
+                               "nested_shared_buffer_unsupported",
+                               std::string(shared_buffers.value())});
+      }
+      Optional<String> expansion_failure = ExpandParentMixedControlLoops(&loop);
+      if (expansion_failure) {
+        For sequential = StripNumStages(loop);
+        return MakePipelineFallback(
+            sequential,
+            PipelineDiagnostic{false, pipeline_mode, "nested_validation",
+                               "mixed_hardware_control_loop_unsupported",
+                               std::string(expansion_failure.value())});
+      }
+      planned_children_first = true;
+    }
+
+    if (child_phases_exposed && !has_nested_pipeline) {
+      Optional<String> expansion_failure = ExpandParentMixedControlLoops(&loop);
+      if (expansion_failure) {
+        For sequential = StripNumStages(loop);
+        return MakePipelineFallback(
+            sequential,
+            PipelineDiagnostic{false, pipeline_mode, "nested_validation",
+                               "compact_child_phase_analysis_unsupported",
+                               std::string(expansion_failure.value())});
+      }
+      // Command IDs below refer to the compact phase blocks already present
+      // in loop->body. Preserve them instead of revisiting op->body and
+      // restoring the original nested child loops.
+      planned_children_first = true;
+    }
+
+    if (pipeline_mode == "multilayer_ilp" && !planned_children_first) {
+      // A leaf pipeline may still contain an ordinary static control loop that
+      // owns several hardware commands (for example D14's DMA + GEMM owner
+      // loop).  Costing that For node as one VectorCore command is both wrong
+      // and can make the intrinsic analyzer fail.  Reuse the bounded parent
+      // expansion before leaf classification; unsupported dynamic/control
+      // forms continue to fail closed with the original loop body intact.
+      Optional<String> expansion_failure = ExpandParentMixedControlLoops(&loop);
+      if (expansion_failure) {
+        return MakePipelineFallback(
+            StripNumStages(loop),
+            PipelineDiagnostic{false, pipeline_mode, "nested_validation",
+                               "mixed_hardware_control_loop_unsupported",
+                               std::string(expansion_failure.value())});
+      }
+      planned_children_first = true;
+    }
+
     // A single logical iteration has no cross-iteration overlap to schedule.
     // Leaving it in the ILP window model can manufacture an out-of-range
     // prologue/epilogue iteration when the solved makespan spans two IIs.
@@ -4071,16 +6367,18 @@ private:
         }
       }
       sequential.CopyOnWrite()->annotations = annotations;
-      return MakePipelineFallback(sequential, "ilp", "planning",
+      return MakePipelineFallback(sequential, pipeline_mode, "planning",
                                   "short_extent_unsupported");
     }
 
-    const SeqStmtNode *pipeline_body_seq = GetPipelineBodySeq(loop);
-    ICHECK(pipeline_body_seq != nullptr)
-        << "Pipeline body must normalize to SeqStmt.";
-    for (const Stmt &stmt : pipeline_body_seq->seq) {
+    Array<Stmt> pipeline_body;
+    if (!GetPipelineBodyStatements(loop, &pipeline_body)) {
+      return MakePipelineFallback(loop, pipeline_mode, "planning",
+                                  "unsupported_statement");
+    }
+    for (const Stmt &stmt : pipeline_body) {
       if (!stmt.as<BlockRealizeNode>() && !stmt.as<EvaluateNode>() &&
-          !stmt.as<ForNode>()) {
+          !stmt.as<ForNode>() && !stmt.as<AttrStmtNode>()) {
         For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
         Map<String, Any> annotations;
         for (const auto &kv : sequential->annotations) {
@@ -4089,57 +6387,76 @@ private:
           }
         }
         sequential.CopyOnWrite()->annotations = annotations;
-        return MakePipelineFallback(sequential, "ilp", "planning",
+        return MakePipelineFallback(sequential, pipeline_mode, "planning",
                                     "unsupported_statement");
       }
     }
-    for (const Stmt &stmt : pipeline_body_seq->seq) {
-      if (HardwareMapper::HasNestedHardwareCommands(stmt)) {
-        For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
-        Map<String, Any> annotations;
-        for (const auto &kv : sequential->annotations) {
-          if (kv.first != "num_stages") {
-            annotations.Set(kv.first, kv.second);
-          }
+    // The ordinary ILP planner must not cost a serial loop containing DMA or
+    // TensorCore work as one VectorCore command.  Multilayer planning has its
+    // own child-summary/compact-phase validation below and deliberately keeps
+    // such loops available for hierarchical normalization.
+    if (pipeline_mode != "multilayer_ilp") {
+      for (const Stmt &stmt : pipeline_body) {
+        if (HardwareMapper::HasNestedHardwareCommands(stmt)) {
+          For sequential = StripNumStages(loop);
+          return MakePipelineFallback(sequential, pipeline_mode, "planning",
+                                      "unsupported_nested_hardware_loop");
         }
-        sequential.CopyOnWrite()->annotations = annotations;
-        return MakePipelineFallback(sequential, "ilp", "planning",
-                                    "unsupported_nested_hardware_loop");
       }
+    }
+    Optional<String> invalid_summary =
+        ValidateNestedSummaryInputs(pipeline_body);
+    if (invalid_summary) {
+      For sequential = StripNumStages(loop);
+      return MakePipelineFallback(
+          sequential,
+          PipelineDiagnostic{false, pipeline_mode, "nested_validation",
+                             "nested_summary_unavailable",
+                             std::string(invalid_summary.value())});
     }
     int threads = GetEnvInt("HIGHS_THREADS", 20);
     IlpLoopAnalysis analysis;
     SolveResult sol;
     if (ShouldEnableStageShrink()) {
       StageShrinkResult shrink_result =
-          SolveWithStageShrink(loop, pipeline_body_seq, threads);
+          SolveWithStageShrink(loop, pipeline_body, threads);
       analysis = std::move(shrink_result.analysis);
       sol = std::move(shrink_result.sol);
     } else {
       StageShrinkResult mode_result =
-          FindMinimalIIAcrossFlipModes(loop, pipeline_body_seq, threads);
+          FindMinimalIIAcrossFlipModes(loop, pipeline_body, threads);
       analysis = std::move(mode_result.analysis);
       SolveResult min_ii = std::move(mode_result.sol);
+      if (min_ii.ok && (analysis.summary_applied || child_phases_exposed) &&
+          extent != nullptr) {
+        min_ii = RefineFiniteHorizonSchedule(
+            analysis.prob, min_ii, static_cast<int64_t>(extent->value));
+      }
       MaybeExportProblemJson(analysis.prob, debug_);
       if (min_ii.ok) {
-        sol = SolveFixedII(analysis.prob, min_ii.II, true, threads,
-                           min_ii.bank_flip_mode);
+        if (min_ii.objective_optimized || min_ii.fast_verified_schedule) {
+          sol = std::move(min_ii);
+        } else {
+          sol = SolveFixedII(analysis.prob, min_ii.II, true, threads,
+                             min_ii.bank_flip_mode, &min_ii);
+        }
       }
     }
     if (!analysis.graph_valid) {
-      return MakePipelineFallback(loop, "ilp", "graph_validation",
+      return MakePipelineFallback(loop, pipeline_mode, "graph_validation",
                                   "incomplete_access_info");
     }
     if (GetEnvBool("TL_SUNMMIO_ILP_EXPORT_ONLY", false)) {
       return loop;
     }
     if (!sol.ok) {
-      return MakePipelineFallback(loop, "ilp", "planning", "ilp_infeasible");
+      return MakePipelineFallback(loop, pipeline_mode, "planning",
+                                  "ilp_infeasible");
     }
     PopulateRuntimeBankMetadata(&analysis, sol);
     std::unordered_set<std::string> resident_buffer_names;
     for (const FlowSpec &flow : analysis.prob.flows) {
-      if (flow.resident && !flow.buffer_name.empty()) {
+      if (flow.resident && flow.fixed_bank < 0 && !flow.buffer_name.empty()) {
         resident_buffer_names.insert(flow.buffer_name);
       }
     }
@@ -4160,6 +6477,38 @@ private:
       }
       analysis.runtime_resident_banked_buffers.push_back(buffer);
     }
+    if (child_phases_exposed) {
+      std::map<std::string, int> materialized_bank_masks;
+      for (const Buffer &buffer : analysis.used_buffers) {
+        int bank = MaterializedChildBank(buffer);
+        if (bank < 0) {
+          continue;
+        }
+        const std::string name = buffer->name;
+        materialized_bank_masks[name.substr(0, name.size() - 5)] |= 1 << bank;
+      }
+      std::set<std::string> rebanked_child_buffers;
+      for (const Buffer &buffer : analysis.runtime_banked_buffers) {
+        int bank = MaterializedChildBank(buffer);
+        const std::string name = buffer->name;
+        if (bank >= 0 &&
+            materialized_bank_masks[name.substr(0, name.size() - 5)] == 3) {
+          rebanked_child_buffers.insert(buffer->name);
+        }
+      }
+      if (!rebanked_child_buffers.empty()) {
+        std::string detail;
+        for (const std::string &name : rebanked_child_buffers) {
+          detail += detail.empty() ? name : "," + name;
+        }
+        return MakePipelineFallback(
+            StripNumStages(loop),
+            PipelineDiagnostic{
+                false, pipeline_mode, "memory_capacity",
+                "compact_child_physical_bank_reuse_requires_parent_rebanking",
+                detail});
+      }
+    }
     // Disabled per current ILP annotation semantics:
     // keep the bank-rotation decision from the solved flow model as-is, and do
     // not prune ping/pong before annotation.
@@ -4167,8 +6516,29 @@ private:
     // PruneUnnecessaryRuntimeBanking(&analysis, sol);
     SolutionVerifyResult verify = VerifySolution(analysis.prob, sol);
     if (!verify.ok) {
-      return MakePipelineFallback(loop, "ilp", "planning",
+      return MakePipelineFallback(loop, pipeline_mode, "planning",
                                   "schedule_verification_failed");
+    }
+    ProfitabilityEstimate profitability;
+    if (nested_enabled && extent != nullptr &&
+        (analysis.summary_applied || child_phases_exposed) &&
+        ShouldEnableMultilayerProfitabilityGuard()) {
+      profitability = EstimateMultilayerProfitability(
+          analysis, sol, static_cast<int64_t>(extent->value));
+      if (!profitability.profitable) {
+        std::ostringstream detail;
+        detail << "model=" << profitability.model
+               << " scope=" << profitability.scope
+               << " classifier=" << profitability.classifier
+               << " raw_scale=" << profitability.raw_scale
+               << " baseline_cycles=" << profitability.raw_baseline_cycles
+               << " candidate_cycles=" << profitability.raw_candidate_cycles
+               << " gain_cycles=" << profitability.raw_estimated_gain_cycles;
+        return MakePipelineFallback(
+            StripNumStages(loop),
+            PipelineDiagnostic{false, pipeline_mode_, "profitability",
+                               "finite_horizon_unprofitable", detail.str()});
+      }
     }
     std::string solution_json_path =
         GetEnvString("TL_SUNMMIO_ILP_SOLUTION_JSON");
@@ -4183,20 +6553,56 @@ private:
     }
     if (debug_) {
       LOG(INFO) << "ILP problem N=" << analysis.prob.N
-                << " dep_edges=" << analysis.prob.dep_edges.size()
+                << " dependencies=" << analysis.prob.dependencies.size()
                 << " flows=" << analysis.prob.flows.size()
                 << " solved=" << sol.ok << " ii=" << sol.II;
     }
 
     Map<String, Any> annotations;
-    for (const auto &kv : op->annotations) {
+    for (const auto &kv : loop->annotations) {
       if (kv.first != "num_stages" && kv.first != "versioned_buffers") {
         annotations.Set(kv.first, kv.second);
       }
     }
 
     int stage_count = CeilDiv(sol.makespan, std::max(1, sol.II));
-    SetPipelineAppliedAnnotations(&annotations, "ilp");
+    SetPipelineAppliedAnnotations(&annotations, pipeline_mode);
+    if (child_phases_exposed) {
+      int compact_phase_count = 0;
+      std::set<std::string> compact_groups;
+      for (const TemplateCommand &cmd : analysis.commands) {
+        if (cmd.compact_child_phase) {
+          ++compact_phase_count;
+          compact_groups.insert(cmd.compact_child_group);
+        }
+      }
+      annotations.erase("tl.sunmmio.pipeline.child_phases_pending");
+      annotations.Set("tl.sunmmio.pipeline.child_phases_exposed", Bool(true));
+      annotations.Set("tl.sunmmio.pipeline.parent_consumed_child_summary",
+                      Bool(false));
+      annotations.Set("tl.sunmmio.pipeline.child_phase_representation",
+                      String("compact_finite_horizon_phase_dag"));
+      annotations.Set("tl.sunmmio.pipeline.compact_child_phase_count",
+                      Integer(compact_phase_count));
+      annotations.Set("tl.sunmmio.pipeline.compact_child_group_count",
+                      Integer(compact_groups.size()));
+      annotations.Set("tl.sunmmio.pipeline.parent_command_count",
+                      Integer(analysis.prob.N));
+    }
+    if (profitability.checked) {
+      annotations.Set("tl.sunmmio.pipeline.profitability_model",
+                      String(profitability.model));
+      annotations.Set("tl.sunmmio.pipeline.profitability_scope",
+                      String(profitability.scope));
+      annotations.Set("tl.sunmmio.pipeline.profitability_raw_scale",
+                      Integer(profitability.raw_scale));
+      annotations.Set("tl.sunmmio.pipeline.profitability_baseline_cycles",
+                      Integer(profitability.raw_baseline_cycles));
+      annotations.Set("tl.sunmmio.pipeline.profitability_candidate_cycles",
+                      Integer(profitability.raw_candidate_cycles));
+      annotations.Set("tl.sunmmio.pipeline.profitability_estimated_gain_cycles",
+                      Integer(profitability.raw_estimated_gain_cycles));
+    }
     auto pass_ctx = tvm::transform::PassContext::Current();
     bool enable_lifetime_pruning =
         pass_ctx
@@ -4215,6 +6621,12 @@ private:
     annotations.Set("ii", Integer(sol.II));
     annotations.Set("makespan", Integer(sol.makespan));
     annotations.Set("stage_count", Integer(stage_count));
+    const int64_t fill_drain_duration =
+        static_cast<int64_t>(std::max(0, stage_count - 1)) *
+        static_cast<int64_t>(sol.II);
+    annotations.Set("prologue_duration", Integer(fill_drain_duration));
+    annotations.Set("body_duration", Integer(sol.II));
+    annotations.Set("epilogue_duration", Integer(fill_drain_duration));
     Array<String> prologue_orders;
     Array<String> body_orders;
     Array<String> epilogue_orders;
@@ -4293,10 +6705,437 @@ private:
     annotations.Set("prologue_orders", prologue_orders);
     annotations.Set("body_orders", body_orders);
     annotations.Set("epilogue_orders", epilogue_orders);
+    Array<Integer> command_start_times;
+    Array<Integer> command_emit_priorities;
+    for (int id = 0; id < analysis.prob.N; ++id) {
+      command_start_times.push_back(Integer(sol.t[id]));
+      command_emit_priorities.push_back(Integer(command_priority(id)));
+    }
+    // Phase 4 composes already-solved 1D schedules across an outer boundary.
+    // Keep the inner solver result explicit so composition never re-solves a
+    // flattened multi-dimensional problem.
+    annotations.Set("tl.sunmmio.pipeline.command_start_times",
+                    command_start_times);
+    annotations.Set("tl.sunmmio.pipeline.command_emit_priorities",
+                    command_emit_priorities);
 
-    Array<Buffer> used_buffers_array(analysis.used_buffers.begin(),
-                                     analysis.used_buffers.end());
-    annotations.Set("used_buffers", used_buffers_array);
+    if (nested_enabled) {
+      const int64_t latency_gcd =
+          static_cast<int64_t>(std::max(1, analysis.prob.latency_gcd));
+      const int64_t solver_scale =
+          static_cast<int64_t>(std::max(1, analysis.prob.solver_scale_factor));
+      ICHECK_LE(latency_gcd, std::numeric_limits<int64_t>::max() / solver_scale)
+          << "nested summary raw scale overflow";
+      const int64_t raw_scale = latency_gcd * solver_scale;
+      const bool finite_horizon = extent != nullptr && extent->value > 0;
+      const int64_t logical_extent =
+          finite_horizon ? static_cast<int64_t>(extent->value) : 1;
+      const int64_t normalized_makespan =
+          finite_horizon ? FiniteHorizonScheduleCost(sol, logical_extent)
+                         : static_cast<int64_t>(sol.makespan);
+      ICHECK_LE(normalized_makespan,
+                std::numeric_limits<int64_t>::max() / raw_scale)
+          << "nested summary finite-horizon makespan overflow";
+      ICHECK_LE(static_cast<int64_t>(sol.makespan),
+                std::numeric_limits<int64_t>::max() / raw_scale)
+          << "nested summary template makespan overflow";
+      ICHECK_LE(static_cast<int64_t>(sol.II),
+                std::numeric_limits<int64_t>::max() / raw_scale)
+          << "nested summary II overflow";
+      const int64_t raw_makespan = normalized_makespan * raw_scale;
+      const int64_t raw_template_makespan =
+          static_cast<int64_t>(sol.makespan) * raw_scale;
+      const int64_t raw_ii = static_cast<int64_t>(sol.II) * raw_scale;
+      ICHECK_LE(raw_makespan,
+                static_cast<int64_t>(std::numeric_limits<int>::max()));
+      ICHECK_LE(raw_template_makespan,
+                static_cast<int64_t>(std::numeric_limits<int>::max()));
+      ICHECK_LE(raw_ii, static_cast<int64_t>(std::numeric_limits<int>::max()));
+      Array<Integer> summary_resources;
+      for (int resource : analysis.prob.R) {
+        summary_resources.push_back(Integer(resource));
+      }
+      annotations.Set("tl.sunmmio.pipeline.region_id",
+                      String("asc_nest_" + std::to_string(next_region_id_++)));
+      int nested_depth = nest.max_depth;
+      if (auto source_depth = loop->annotations.Get(
+              "tl.sunmmio.pipeline.source_nested_depth")) {
+        nested_depth = std::max(
+            nested_depth,
+            static_cast<int>(Downcast<IntImm>(source_depth.value())->value));
+      }
+      annotations.Set("tl.sunmmio.pipeline.nested_depth",
+                      Integer(nested_depth));
+      annotations.Set("tl.sunmmio.pipeline.summary_raw_makespan",
+                      Integer(raw_makespan));
+      annotations.Set("tl.sunmmio.pipeline.summary_raw_template_makespan",
+                      Integer(raw_template_makespan));
+      annotations.Set("tl.sunmmio.pipeline.summary_raw_ii", Integer(raw_ii));
+      annotations.Set("tl.sunmmio.pipeline.summary_logical_extent",
+                      Integer(finite_horizon ? logical_extent : -1));
+      annotations.Set("tl.sunmmio.pipeline.summary_finite_horizon",
+                      Bool(finite_horizon));
+      annotations.Set("tl.sunmmio.pipeline.summary_resources",
+                      summary_resources);
+      annotations.Set("tl.sunmmio.pipeline.summary_solver_scale",
+                      Integer(analysis.prob.solver_scale_factor));
+      annotations.Set("tl.sunmmio.pipeline.summary_latency_gcd",
+                      Integer(analysis.prob.latency_gcd));
+
+      if (ShouldEnableNestedSummary()) {
+        std::map<int, std::vector<std::pair<int64_t, int64_t>>>
+            resource_windows;
+        for (const TemplateCommand &cmd : analysis.commands) {
+          for (int resource : analysis.prob.P[cmd.id].resources) {
+            auto windows =
+                analysis.prob.P[cmd.id].resource_windows.find(resource);
+            for (int64_t iter = 0; iter < logical_extent; ++iter) {
+              const int64_t shift = iter * static_cast<int64_t>(sol.II);
+              if (windows == analysis.prob.P[cmd.id].resource_windows.end()) {
+                const int64_t start =
+                    (static_cast<int64_t>(sol.t[cmd.id]) + shift) * raw_scale;
+                const int64_t end =
+                    (static_cast<int64_t>(sol.t[cmd.id]) +
+                     static_cast<int64_t>(analysis.prob.P[cmd.id].latency) +
+                     shift) *
+                    raw_scale;
+                resource_windows[resource].push_back({start, end});
+                continue;
+              }
+              for (const auto &window : windows->second) {
+                const int64_t start = (static_cast<int64_t>(sol.t[cmd.id]) +
+                                       window.first + shift) *
+                                      raw_scale;
+                const int64_t end = (static_cast<int64_t>(sol.t[cmd.id]) +
+                                     window.second + shift) *
+                                    raw_scale;
+                resource_windows[resource].push_back({start, end});
+              }
+            }
+          }
+        }
+
+        Array<Array<Integer>> summary_resource_windows;
+        for (auto &resource_entry : resource_windows) {
+          auto &windows = resource_entry.second;
+          std::sort(windows.begin(), windows.end());
+          std::vector<std::pair<int64_t, int64_t>> merged;
+          for (const auto &window : windows) {
+            if (merged.empty() || window.first > merged.back().second) {
+              merged.push_back(window);
+            } else {
+              merged.back().second =
+                  std::max(merged.back().second, window.second);
+            }
+          }
+          for (const auto &window : merged) {
+            summary_resource_windows.push_back({Integer(resource_entry.first),
+                                                Integer(window.first),
+                                                Integer(window.second)});
+          }
+        }
+
+        struct BufferFrontier {
+          Buffer buffer;
+          int64_t first_read{-1};
+          int64_t last_read_end{-1};
+          int64_t first_write_ready{-1};
+          int64_t last_write_ready{-1};
+        };
+        std::map<std::string, BufferFrontier> buffer_frontiers;
+        for (const TemplateCommand &cmd : analysis.commands) {
+          for (const AccessInfo &access : cmd.accesses) {
+            if (IsGlobalBuffer(access.buffer())) {
+              continue;
+            }
+            const int64_t first =
+                static_cast<int64_t>(sol.t[cmd.id] + access.first_offset) *
+                raw_scale;
+            const int64_t last =
+                (static_cast<int64_t>(sol.t[cmd.id] + access.last_offset) +
+                 (logical_extent - 1) * static_cast<int64_t>(sol.II)) *
+                raw_scale;
+            BufferFrontier &frontier = buffer_frontiers[access.buffer()->name];
+            frontier.buffer = access.buffer();
+            if (access.is_write) {
+              frontier.first_write_ready =
+                  frontier.first_write_ready < 0
+                      ? first
+                      : std::min(frontier.first_write_ready, first);
+              frontier.last_write_ready =
+                  std::max(frontier.last_write_ready, last);
+            } else {
+              frontier.first_read = frontier.first_read < 0
+                                        ? first
+                                        : std::min(frontier.first_read, first);
+              frontier.last_read_end = std::max(frontier.last_read_end, last);
+            }
+          }
+        }
+
+        Map<Buffer, Array<Integer>> summary_buffer_frontiers;
+        for (const auto &entry : buffer_frontiers) {
+          const BufferFrontier &frontier = entry.second;
+          summary_buffer_frontiers.Set(frontier.buffer,
+                                       {Integer(frontier.first_read),
+                                        Integer(frontier.last_read_end),
+                                        Integer(frontier.first_write_ready),
+                                        Integer(frontier.last_write_ready)});
+        }
+
+        annotations.Set("tl.sunmmio.pipeline.summary_requested", Bool(true));
+        annotations.Set("tl.sunmmio.pipeline.summary_observed", Bool(true));
+        annotations.Set("tl.sunmmio.pipeline.summary_applied",
+                        Bool(analysis.summary_applied));
+        annotations.Set("tl.sunmmio.pipeline.summary_data_frontiers_applied",
+                        Bool(analysis.summary_data_frontiers_applied));
+        annotations.Set(
+            "tl.sunmmio.pipeline.summary_model_version",
+            String(finite_horizon
+                       ? "finite_horizon_resource_windows_data_frontiers"
+                       : "resource_windows_data_frontiers"));
+        annotations.Set("tl.sunmmio.pipeline.summary_resource_windows_raw",
+                        summary_resource_windows);
+        annotations.Set("tl.sunmmio.pipeline.summary_buffer_frontiers_raw",
+                        summary_buffer_frontiers);
+
+        // Export a compact, executable phase DAG for the intermediate
+        // multilayer injection step.  The parent sees at most three commands
+        // for this child (fill, repeated steady body, drain), while each
+        // command retains the exact finite-horizon resource windows and data
+        // frontiers of the leaf events it owns.
+        struct CompactPhaseEvent {
+          int iter{0};
+          int id{-1};
+          int64_t absolute_start{0};
+        };
+        struct CompactPhaseExport {
+          const char *name{nullptr};
+          int ordinal{0};
+          int64_t anchor{0};
+          int64_t nominal_duration{0};
+          std::vector<CompactPhaseEvent> events;
+        };
+
+        const int64_t prologue_end =
+            static_cast<int64_t>(std::max(0, stage_count - 1)) * sol.II;
+        const int64_t steady_count =
+            logical_extent - window_orders.steady_state_max_iter_offset;
+        ICHECK_GT(steady_count, 0);
+        const int64_t epilogue_anchor =
+            prologue_end + steady_count * static_cast<int64_t>(sol.II);
+        std::vector<CompactPhaseExport> compact_phases{
+            {"prologue", 0, 0, prologue_end, {}},
+            {"body",
+             1,
+             prologue_end,
+             steady_count * static_cast<int64_t>(sol.II),
+             {}},
+            {"epilogue", 2, epilogue_anchor, prologue_end, {}}};
+
+        for (const ExpandedOrderEntry &entry : window_orders.prologue) {
+          compact_phases[0].events.push_back(
+              {entry.iter, entry.id, entry.absolute_start});
+        }
+        for (int64_t base = 0; base < steady_count; ++base) {
+          for (const ExpandedOrderEntry &entry : window_orders.body) {
+            int64_t iter = base + entry.iter;
+            compact_phases[1].events.push_back(
+                {static_cast<int>(iter), entry.id,
+                 static_cast<int64_t>(sol.t[entry.id]) + iter * sol.II});
+          }
+        }
+        const int64_t epilogue_base = steady_count - 1;
+        for (const ExpandedOrderEntry &entry : window_orders.epilogue) {
+          int64_t iter = epilogue_base + entry.iter;
+          compact_phases[2].events.push_back(
+              {static_cast<int>(iter), entry.id,
+               static_cast<int64_t>(sol.t[entry.id]) + iter * sol.II});
+        }
+
+        const String compact_group("compact_child_" +
+                                   std::to_string(next_compact_group_id_++));
+        annotations.Set("tl.sunmmio.pipeline.compact_phase_group",
+                        compact_group);
+        annotations.Set("tl.sunmmio.pipeline.compact_phase_model",
+                        String("finite_horizon_phase_dag"));
+        auto resolve_event_bank = [&](const Buffer &buffer, int command_id,
+                                      int logical_iter, bool is_write) {
+          if (std::find(analysis.runtime_banked_buffers.begin(),
+                        analysis.runtime_banked_buffers.end(),
+                        buffer) == analysis.runtime_banked_buffers.end()) {
+            return -1;
+          }
+          bool flip = true;
+          auto flip_it = analysis.runtime_bank_flip_modes.find(buffer->name);
+          if (flip_it != analysis.runtime_bank_flip_modes.end()) {
+            flip = flip_it->second != 0;
+          }
+          int phase = 0;
+          const auto &per_op_maps = is_write
+                                        ? analysis.runtime_bank_writer_phases
+                                        : analysis.runtime_bank_reader_phases;
+          auto buffer_map = per_op_maps.find(buffer->name);
+          bool has_per_op_phase = false;
+          if (buffer_map != per_op_maps.end()) {
+            auto command_phase = buffer_map->second.find(command_id);
+            if (command_phase != buffer_map->second.end()) {
+              phase = command_phase->second;
+              has_per_op_phase = true;
+            }
+          }
+          if (!has_per_op_phase) {
+            auto start_phase =
+                analysis.runtime_bank_start_phases.find(buffer->name);
+            if (start_phase != analysis.runtime_bank_start_phases.end()) {
+              phase = start_phase->second;
+            }
+            if (!is_write) {
+              auto read_delta =
+                  analysis.runtime_bank_read_delta_parities.find(buffer->name);
+              if (read_delta !=
+                  analysis.runtime_bank_read_delta_parities.end()) {
+                phase += read_delta->second;
+              }
+            }
+          }
+          return PositiveMod((flip ? logical_iter : 0) + phase, 2);
+        };
+        for (const CompactPhaseExport &phase : compact_phases) {
+          std::map<int, std::vector<std::pair<int, int>>>
+              phase_resource_windows;
+          std::map<std::string, BufferFrontier> phase_buffer_frontiers;
+          struct BufferAccessWindows {
+            Buffer buffer;
+            // bank, is_write, start, end in solver time units.
+            std::vector<std::array<int64_t, 4>> windows;
+          };
+          std::map<std::string, BufferAccessWindows>
+              phase_buffer_access_windows;
+          int64_t phase_duration = phase.nominal_duration;
+
+          for (const CompactPhaseEvent &event : phase.events) {
+            const TemplateCommand &cmd = analysis.commands[event.id];
+            const CommandSpec &spec = analysis.prob.P[event.id];
+            const int64_t relative_start = event.absolute_start - phase.anchor;
+            ICHECK_GE(relative_start, 0);
+            phase_duration =
+                std::max(phase_duration,
+                         relative_start + static_cast<int64_t>(spec.latency));
+            for (int resource : spec.resources) {
+              auto windows = spec.resource_windows.find(resource);
+              if (windows == spec.resource_windows.end()) {
+                phase_resource_windows[resource].push_back(
+                    {static_cast<int>(relative_start),
+                     static_cast<int>(relative_start + spec.latency)});
+              } else {
+                for (const auto &window : windows->second) {
+                  phase_resource_windows[resource].push_back(
+                      {static_cast<int>(relative_start + window.first),
+                       static_cast<int>(relative_start + window.second)});
+                }
+              }
+            }
+            for (const AccessInfo &access : cmd.accesses) {
+              const int64_t first = relative_start + access.first_offset;
+              const int64_t last = relative_start + access.last_offset;
+              phase_duration = std::max(phase_duration, last);
+              BufferFrontier &frontier =
+                  phase_buffer_frontiers[access.buffer()->name];
+              frontier.buffer = access.buffer();
+              if (access.is_write) {
+                frontier.first_write_ready =
+                    frontier.first_write_ready < 0
+                        ? first
+                        : std::min(frontier.first_write_ready, first);
+                frontier.last_write_ready =
+                    std::max(frontier.last_write_ready, last);
+              } else {
+                frontier.first_read =
+                    frontier.first_read < 0
+                        ? first
+                        : std::min(frontier.first_read, first);
+                frontier.last_read_end = std::max(frontier.last_read_end, last);
+              }
+              if (GetPingPongMemoryKind(access.buffer()) >= 0) {
+                BufferAccessWindows &access_export =
+                    phase_buffer_access_windows[access.buffer()->name];
+                access_export.buffer = access.buffer();
+                const int bank = resolve_event_bank(
+                    access.buffer(), event.id, event.iter, access.is_write);
+                const auto &port_windows = access.port_windows;
+                ICHECK(!port_windows.empty())
+                    << "SRAM access must carry a physical-port window";
+                for (const auto &window : port_windows) {
+                  access_export.windows.push_back(
+                      {bank, access.is_write ? 1 : 0,
+                       relative_start + window.first,
+                       relative_start + window.second});
+                }
+              }
+            }
+          }
+
+          Array<Integer> phase_resources;
+          Array<Array<Integer>> phase_windows;
+          for (auto &resource_entry : phase_resource_windows) {
+            phase_resources.push_back(Integer(resource_entry.first));
+            auto windows =
+                NormalizeResourceWindows(std::move(resource_entry.second));
+            for (const auto &window : windows) {
+              phase_windows.push_back({Integer(resource_entry.first),
+                                       Integer(window.first * raw_scale),
+                                       Integer(window.second * raw_scale)});
+            }
+          }
+          Map<Buffer, Array<Integer>> phase_frontiers;
+          for (const auto &entry : phase_buffer_frontiers) {
+            const BufferFrontier &frontier = entry.second;
+            auto scale_frontier = [&](int64_t value) {
+              return value < 0 ? value : value * raw_scale;
+            };
+            phase_frontiers.Set(
+                frontier.buffer,
+                {Integer(scale_frontier(frontier.first_read)),
+                 Integer(scale_frontier(frontier.last_read_end)),
+                 Integer(scale_frontier(frontier.first_write_ready)),
+                 Integer(scale_frontier(frontier.last_write_ready))});
+          }
+          Map<Buffer, Array<Array<Integer>>> phase_access_windows;
+          for (const auto &entry : phase_buffer_access_windows) {
+            Array<Array<Integer>> windows;
+            for (const std::array<int64_t, 4> &window : entry.second.windows) {
+              windows.push_back({Integer(window[0]), Integer(window[1]),
+                                 Integer(window[2] * raw_scale),
+                                 Integer(window[3] * raw_scale)});
+            }
+            phase_access_windows.Set(entry.second.buffer, windows);
+          }
+
+          const std::string prefix =
+              "tl.sunmmio.pipeline.compact_" + std::string(phase.name);
+          annotations.Set(
+              prefix + "_raw_latency",
+              Integer(std::max<int64_t>(1, phase_duration) * raw_scale));
+          annotations.Set(prefix + "_resources", phase_resources);
+          annotations.Set(prefix + "_resource_windows_raw", phase_windows);
+          annotations.Set(prefix + "_buffer_frontiers_raw", phase_frontiers);
+          annotations.Set(prefix + "_buffer_access_windows_raw",
+                          phase_access_windows);
+          annotations.Set(prefix + "_ordinal", Integer(phase.ordinal));
+          annotations.Set(prefix + "_event_count",
+                          Integer(phase.events.size()));
+        }
+      }
+    }
+
+    Optional<Array<Buffer>> used_buffers_array =
+        StableUsedBufferExporter::Export(func_, analysis.used_buffers);
+    if (!used_buffers_array.defined()) {
+      return MakePipelineFallback(StripNumStages(loop), pipeline_mode,
+                                  "planning", "used_buffer_order_unproven");
+    }
+    annotations.Set("used_buffers", used_buffers_array.value());
     Array<Buffer> versioned_buffers_array(analysis.versioned_buffers.begin(),
                                           analysis.versioned_buffers.end());
     annotations.Set("versioned_buffers", versioned_buffers_array);
@@ -4364,7 +7203,7 @@ private:
     }
     annotations.Set("runtime_bank_flip_modes", runtime_bank_flip_modes);
 
-    Stmt body = this->VisitStmt(op->body);
+    Stmt body = planned_children_first ? loop->body : this->VisitStmt(op->body);
     For new_loop = loop;
     ForNode *loop_ptr = new_loop.CopyOnWrite();
     loop_ptr->body = body;
@@ -4375,17 +7214,51 @@ private:
   PrimFunc func_;
   ASTTraverser traverser_;
   bool debug_{false};
+  std::string pipeline_mode_{"ilp"};
+  bool force_nested_pipeline_{false};
+  bool force_nested_summary_{false};
+  bool expose_child_phases_{false};
+  int next_region_id_{0};
+  int next_compact_group_id_{0};
 };
 
-tvm::transform::Pass SunmmioPipelinePlanningILP(bool debug = false) {
+static tvm::transform::Pass CreateSunmmioPipelinePlanningILP(
+    bool debug, std::string pipeline_mode, bool force_nested_pipeline,
+    bool force_nested_summary, bool expose_child_phases,
+    const char *pass_name) {
   using namespace tir::transform;
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
     CheckMXViewPipeline(f);
     PrimFuncNode *fptr = f.CopyOnWrite();
-    fptr->body = SunmmioPipelinePlannerILP::Substitute(f, debug);
+    fptr->body = SunmmioPipelinePlannerILP::Substitute(
+        f, debug, pipeline_mode, force_nested_pipeline, force_nested_summary,
+        expose_child_phases);
     return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.SunmmioPipelinePlanningILP", {});
+  return CreatePrimFuncPass(pass_func, 0, pass_name, {});
+}
+
+tvm::transform::Pass SunmmioPipelinePlanningILP(bool debug = false) {
+  return CreateSunmmioPipelinePlanningILP(
+      debug, "ilp", /*force_nested_pipeline=*/false,
+      /*force_nested_summary=*/false,
+      /*expose_child_phases=*/false, "tl.SunmmioPipelinePlanningILP");
+}
+
+tvm::transform::Pass SunmmioMultilayerPipelinePlanningILP(bool debug = false) {
+  return CreateSunmmioPipelinePlanningILP(
+      debug, "multilayer_ilp", /*force_nested_pipeline=*/true,
+      /*force_nested_summary=*/true,
+      /*expose_child_phases=*/false, "tl.SunmmioMultilayerPipelinePlanningILP");
+}
+
+tvm::transform::Pass
+SunmmioMultilayerPipelinePlanningStepILP(bool debug = false) {
+  return CreateSunmmioPipelinePlanningILP(
+      debug, "multilayer_ilp", /*force_nested_pipeline=*/true,
+      /*force_nested_summary=*/true,
+      /*expose_child_phases=*/true,
+      "tl.SunmmioMultilayerPipelinePlanningStepILP");
 }
 
 } // namespace bank_ilp_internal
@@ -4394,10 +7267,32 @@ tvm::transform::Pass SunmmioPipelinePlanningILP(bool debug = false) {
   return bank_ilp_internal::SunmmioPipelinePlanningILP(debug);
 }
 
+tvm::transform::Pass SunmmioMultilayerPipelinePlanningILP(bool debug = false) {
+  return bank_ilp_internal::SunmmioMultilayerPipelinePlanningILP(debug);
+}
+
+tvm::transform::Pass
+SunmmioMultilayerPipelinePlanningStepILP(bool debug = false) {
+  return bank_ilp_internal::SunmmioMultilayerPipelinePlanningStepILP(debug);
+}
+
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
-  refl::GlobalDef().def("tl.transform.SunmmioPipelinePlanningILP",
-                        SunmmioPipelinePlanningILP);
+  refl::GlobalDef()
+      .def("tl.transform.SunmmioPipelinePlanningILP",
+           SunmmioPipelinePlanningILP)
+      .def("tl.transform.SunmmioMultilayerPipelinePlanningILP",
+           SunmmioMultilayerPipelinePlanningILP)
+      .def("tl.transform.SunmmioMultilayerPipelinePlanningStepILP",
+           SunmmioMultilayerPipelinePlanningStepILP)
+      // Internal read-only test hook: exactly the production exporter, without
+      // running a solver, modifying IR, or adding an alternate pipeline path.
+      .def("tl.testing.SunmmioILPStableUsedBuffers",
+           [](tir::PrimFunc func, Array<tir::Buffer> buffers) {
+             std::set<tir::Buffer> required(buffers.begin(), buffers.end());
+             return bank_ilp_internal::StableUsedBufferExporter::Export(
+                 func, required);
+           });
 }
 
 } // namespace tl

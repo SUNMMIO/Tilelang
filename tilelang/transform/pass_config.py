@@ -138,7 +138,28 @@ class PassConfigKey(str, Enum):
     """Disable Sunmmio pipeline planning and injection. Default: False"""
 
     TL_SUNMMIO_PIPELINE_MODE = "tl.sunmmio_pipeline_mode"
-    """Select Sunmmio pipeline implementation. Accepts: "greedy", "ilp". Default: "greedy"."""
+    """Select Sunmmio pipeline implementation.
+
+    Accepts: "greedy", "ilp", "multilayer_ilp". Default: "greedy".
+    """
+
+    TL_SUNMMIO_MULTILAYER_PROFITABILITY_GUARD = "tl.sunmmio_multilayer_profitability_guard"
+    """Keep a sequential parent loop when finite-horizon multilayer scheduling
+    cannot amortize its control, multiversion, or synchronization overhead.
+    The already-planned child pipeline is preserved. Default: True.
+    """
+
+    TL_SUNMMIO_MULTILAYER_POST_SYNC_SELECTION = "tl.sunmmio_multilayer_post_sync_selection"
+    """Compare multilayer and child-only candidates after dependency-driven
+    sync insertion. Default: True.
+    """
+
+    TL_SUNMMIO_COST_MODEL = "tl.sunmmio_cost_model"
+    """Select the SunMMIO command-latency model.
+
+    ``"gem5_a4e_2026"`` uses calibrated A4E durations and is recommended for
+    multilayer schedules whose child phases span several hardware engines.
+    """
 
     TL_SUNMMIO_GEMM_TWO_COMMUNICATIONS = "tl.sunmmio_gemm_two_communications"
     """Use two Allgather-style transfers directly to ASRAM for supported BF16
@@ -154,8 +175,21 @@ class PassConfigKey(str, Enum):
     the positive value to scale command-latency estimates. A non-positive or
     unset ILP value selects the scaling factor automatically. Default: -1."""
 
+    TL_SUNMMIO_ILP_ENABLE_LATENCY_GCD = "tl.sunmmio_ilp_enable_latency_gcd"
+    """Enable auditable latency-GCD normalization before ILP faster scaling.
+
+    It is disabled by default unless this option or
+    ``TL_SUNMMIO_ILP_ENABLE_LATENCY_GCD`` is true.
+    """
+
     TL_SUNMMIO_ILP_STAGE_SHRINK = "tl.sunmmio_ilp_stage_shrink"
     """Enable Sunmmio ILP stage shrink: solve at original num_stages, then try smaller stages at fixed II and reoptimize on the minimum feasible stage. Default: False."""
+
+    TL_SUNMMIO_ILP_NESTED_PIPELINE = "tl.sunmmio_ilp_nested_pipeline"
+    """Enable recursive planning for nested Sunmmio ILP pipeline loops. Default: False."""
+
+    TL_SUNMMIO_ILP_NESTED_SUMMARY = "tl.sunmmio_ilp_nested_summary"
+    """Use nested resource-window and buffer-frontier summaries. Default: False."""
 
     TL_SUNMMIO_ILP_MULTIVERSION_LIFETIME_PRUNING = "tl.sunmmio_ilp_multiversion_lifetime_pruning"
     """Prune unnecessary Sunmmio ILP runtime buffer versions using scheduled lifetimes. Disable to conservatively retain every theoretical version. Default: True."""
