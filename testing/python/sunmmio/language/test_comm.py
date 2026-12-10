@@ -983,10 +983,10 @@ def test_comm_put_lower(M, N, block_M, block_N, dtype, accum_dtype):
     def main(
         A: T.Tensor((M, N), dtype),
     ):
-        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
+        with T.Kernel(16, threads=128) as core:
             A_shared = T.alloc_shared([block_M, block_N], dtype, scope="shared.rsram")
             B_shared = T.alloc_shared([block_M, block_N], dtype, scope="shared.rsram")
-            T.copy(A[by * block_M, bx * block_N], A_shared)
+            T.copy(A[core // 4 * block_M, core % 4 * block_N], A_shared)
 
             T.comm.put(A_shared, B_shared, (1, 2), (2, 3))
 
@@ -1002,6 +1002,14 @@ def test_comm_put_lower(M, N, block_M, block_N, dtype, accum_dtype):
     assert [int(call.args[5]) for call in calls] == [4, 4]
     assert [int(call.args[6]) for call in calls] == [15, 15]
     assert [int(call.args[8]) for call in calls] == [6, 10]
+    for call in calls:
+        recv = call.args[4]
+        assert isinstance(recv, tvm.tir.Select)
+        assert isinstance(recv.condition, tvm.tir.EQ)
+    assert _eval_per_core_i64(calls[0].args[3]) == [4 if core == 6 else 0 for core in range(16)]
+    assert _eval_per_core_i64(calls[0].args[4]) == [2 if core == 10 else 0 for core in range(16)]
+    assert _eval_per_core_i64(calls[1].args[3]) == [8 if core == 10 else 0 for core in range(16)]
+    assert _eval_per_core_i64(calls[1].args[4]) == [4 if core == 11 else 0 for core in range(16)]
 
 
 @pytest.mark.parametrize(

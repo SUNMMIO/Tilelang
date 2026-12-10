@@ -505,17 +505,26 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
       << Downcast<IntImm>(dst_elements)->value;
 
   auto make_put_broadcast = [&](PrimExpr src_region, PrimExpr dst_region,
-                                int direction, PrimExpr peer_mask,
-                                PrimExpr bcast_src_core) {
-    MulticastMasks masks;
+                                int direction, PrimExpr bcast_src_core,
+                                PrimExpr bcast_dst_core) {
+    auto local_bit = [&](const PrimExpr &core) {
+      return MakeLocalSingleBit(
+          analyzer->Simplify(LocalCoreIndex(core, direction, mesh_ncol)));
+    };
+    PrimExpr current_core = AsI64(T.block_var);
+    PrimExpr send = Select(current_core == AsI64(bcast_src_core),
+                           local_bit(bcast_dst_core), I64Imm(0));
+    MulticastMasks masks{analyzer->Simplify(send), I64Imm(0), I64Imm(-1)};
     if (validated_recv_mask.defined()) {
-      PrimExpr send = Select(AsI64(T.block_var) == AsI64(bcast_src_core),
-                             AsI64(peer_mask), I64Imm(0));
-      masks = {analyzer->Simplify(send),
-               analyzer->Simplify(AsI64(validated_recv_mask)), I64Imm(-1)};
+      masks.recv = analyzer->Simplify(AsI64(validated_recv_mask));
     } else {
-      masks = MakeOneToManyMasks(T.block_var, bcast_src_core, peer_mask,
-                                 direction, mesh_ncol, analyzer);
+      // A static hop has one known receiver. Compare its global core ID
+      // directly instead of reconstructing it from a line and a local mask.
+      masks.recv =
+          analyzer->Simplify(Select(current_core == AsI64(bcast_dst_core),
+                                    local_bit(bcast_src_core), I64Imm(0)));
+      masks.lane = MakeLocalSingleBit(analyzer->Simplify(
+          PhysicalLaneIndex(bcast_src_core, direction, mesh_ncol)));
     }
     Array<PrimExpr> args;
     PrimExpr barrier_peers = direction == 0 ? MakeHorizontalMask(mesh_ncol)
@@ -533,13 +542,9 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   };
 
   if (validated_direction >= 0) {
-    PrimExpr dst_local = validated_direction == 0
-                             ? floormod(AsI32(dst_core), I32Imm(mesh_ncol))
-                             : floordiv(AsI32(dst_core), I32Imm(mesh_ncol));
     return make_put_broadcast(MakeRegionExpr(src, src_range, /*access_mask=*/1),
                               MakeRegionExpr(dst, dst_range, /*access_mask=*/2),
-                              validated_direction,
-                              MakeLocalSingleBit(dst_local), src_core);
+                              validated_direction, src_core, dst_core);
   }
 
   const auto *src_core_imm = src_core.as<IntImmNode>();
@@ -559,31 +564,29 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
 
   if (src_core_row == dst_core_row) {
     // 1D put via horizontal communication
-    return make_put_broadcast(
-        MakeRegionExpr(src, src_range, /*access_mask=*/1),
-        MakeRegionExpr(dst, dst_range, /*access_mask=*/2),
-        /*direction=*/0, MakeLocalSingleBit(I32Imm(dst_core_col)), src_core);
+    return make_put_broadcast(MakeRegionExpr(src, src_range, /*access_mask=*/1),
+                              MakeRegionExpr(dst, dst_range, /*access_mask=*/2),
+                              /*direction=*/0, src_core, dst_core);
   } else if (src_core_col == dst_core_col) {
     // 1D put via vertical communication
-    return make_put_broadcast(
-        MakeRegionExpr(src, src_range, /*access_mask=*/1),
-        MakeRegionExpr(dst, dst_range, /*access_mask=*/2),
-        /*direction=*/1, MakeLocalSingleBit(I32Imm(dst_core_row)), src_core);
+    return make_put_broadcast(MakeRegionExpr(src, src_range, /*access_mask=*/1),
+                              MakeRegionExpr(dst, dst_range, /*access_mask=*/2),
+                              /*direction=*/1, src_core, dst_core);
   } else {
     Array<Stmt> seq;
     // vertical transfer from src core to intermediate core
-    int intermediate_core_id = dst_core_row * mesh_ncol + src_core_col;
-    Stmt put1 = make_put_broadcast(
-        MakeRegionExpr(src, src_range, /*access_mask=*/1),
-        MakeRegionExpr(dst, dst_range, /*access_mask=*/2), /*direction=*/1,
-        MakeLocalSingleBit(I32Imm(dst_core_row)), src_core);
+    PrimExpr intermediate_core =
+        I32Imm(dst_core_row * mesh_ncol + src_core_col);
+    Stmt put1 =
+        make_put_broadcast(MakeRegionExpr(src, src_range, /*access_mask=*/1),
+                           MakeRegionExpr(dst, dst_range, /*access_mask=*/2),
+                           /*direction=*/1, src_core, intermediate_core);
     seq.push_back(put1);
     // horizontal transfer from intermediate core to dst core
-    PrimExpr intermediate_core = I32Imm(intermediate_core_id);
-    Stmt put2 = make_put_broadcast(
-        MakeRegionExpr(dst, dst_range, /*access_mask=*/1),
-        MakeRegionExpr(dst, dst_range, /*access_mask=*/2), /*direction=*/0,
-        MakeLocalSingleBit(I32Imm(dst_core_col)), intermediate_core);
+    Stmt put2 =
+        make_put_broadcast(MakeRegionExpr(dst, dst_range, /*access_mask=*/1),
+                           MakeRegionExpr(dst, dst_range, /*access_mask=*/2),
+                           /*direction=*/0, intermediate_core, dst_core);
     seq.push_back(put2);
     return SeqStmt::Flatten(seq);
   }
