@@ -1216,7 +1216,8 @@ private:
         }
         return;
       }
-      if (call->op.same_as(sunmmio_layout_transform())) {
+      if (call->op.same_as(sunmmio_layout_transform()) ||
+          call->op.same_as(sunmmio_cumsum())) {
         AddAccess(NormalizeToBufferRegion(call->args[0]), false);
         AddAccess(NormalizeToBufferRegion(call->args[1]), true);
         return;
@@ -4155,6 +4156,7 @@ private:
     const SeqStmtNode *pipeline_body_seq = command_body.as<SeqStmtNode>();
     if (!pipeline_body_seq) {
       For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      fallback.CopyOnWrite()->annotations.erase("num_stages");
       bool mx = mx_accesses_.Touches(op->body);
       return MakePipelineFallback(
           fallback, "ilp", "planning",

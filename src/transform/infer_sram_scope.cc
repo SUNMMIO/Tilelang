@@ -95,6 +95,13 @@ public:
     substituter.phase_ = Phase::kCollectInfo;
     fptr->body = substituter.VisitStmt(f->body);
 
+    // A gathered panel used in different operand banks needs readable
+    // storage. Stage each use from the live panel, including after partial
+    // or conditional gathers, instead of replaying a prior copy.
+    for (const Buffer &panel : substituter.gather_destinations_) {
+      if (substituter.conflicting_operands_.count(panel->data))
+        substituter.copy_source_buffers_.insert(panel);
+    }
     substituter.PinCopySourcesToRsram();
     substituter.InferUnspecifiedBuffer();
 
@@ -327,6 +334,9 @@ private:
     Buffer buffer = region->buffer;
     gemm_operand_vars_.insert(buffer->data);
     if ((buffer.scope() == "shared") || (buffer.scope() == "shared.dyn")) {
+      if (buffer_remap_.count(buffer) &&
+          buffer_remap_[buffer].scope() != expected_scope)
+        conflicting_operands_.insert(buffer->data);
       if (!buffer_remap_.count(buffer)) {
         buffer_remap_.Set(buffer, RemapBufferScope(buffer, expected_scope));
       }
@@ -618,6 +628,33 @@ private:
 
   PrimExpr VisitExpr_(const CallNode *op) final {
     if (InInfoCollectionPhase()) {
+      if (op->op.same_as(Op::Get("tl.tileop.comm_allgather"))) {
+        // The destination is an address descriptor, not an on-chip load.
+        // Keep real source reads and descriptor-index reads checked normally.
+        VisitExpr(op->args[0]);
+        BufferRegion dst = NormalizeToBufferRegion(op->args[1]);
+        bool forward_from_dst = Downcast<IntImm>(op->args[2])->value == 2;
+        if (forward_from_dst) {
+          ICHECK(dst->buffer.scope() != kSunmmioScopeASRAM &&
+                 dst->buffer.scope() != kSunmmioScopeWSRAM)
+              << "Full-mesh AllGather forwards data from the destination; "
+                 "gather into RSRAM before copying to a GEMM operand";
+        }
+        if (dst->buffer.scope() == "shared" ||
+            dst->buffer.scope() == "shared.dyn") {
+          gather_destinations_.insert(dst->buffer);
+          if (forward_from_dst)
+            copy_source_buffers_.insert(dst->buffer);
+          buffers_to_infer.insert(dst->buffer);
+        }
+        for (const Range &range : dst->region) {
+          VisitExpr(range->min);
+          VisitExpr(range->extent);
+        }
+        for (size_t i = 2; i < op->args.size(); ++i)
+          VisitExpr(op->args[i]);
+        return tvm::ffi::GetRef<Call>(op);
+      }
       auto tile_op = ParseOperator(tvm::ffi::GetRef<Call>(op));
       if (auto *copy = tile_op.as<CopyNode>()) {
         if (copy->dst.defined() && copy->src.defined() &&
@@ -754,6 +791,9 @@ private:
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> gemm_operand_vars_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> final_output_vars_;
 
+  std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
+      gather_destinations_;
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> conflicting_operands_;
   std::set<Buffer> buffers_to_infer;
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       original_alloc_buffers_;

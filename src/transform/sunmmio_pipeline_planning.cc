@@ -1864,6 +1864,7 @@ public:
     const SeqStmtNode *pipeline_body_seq = inner_stmt.as<SeqStmtNode>();
     if (!pipeline_body_seq) {
       For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      fallback.CopyOnWrite()->annotations.erase("num_stages");
       bool mx = mx_accesses_.Touches(op->body);
       return MakePipelineFallback(
           fallback, "greedy", "planning",

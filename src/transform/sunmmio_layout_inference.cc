@@ -806,6 +806,36 @@ bool SunmmioLayoutInferencePass::TryAssign(const Buffer &buffer,
       if (IsSameLayout(existing.layout, layout, &analyzer_)) {
         return false; // same layout, no change
       }
+      // A reduction can request compact rank-1 output while its whole-buffer
+      // DRAM copy requests padded output. Both address every logical element
+      // identically. At kCommon, retain the larger physical carrier instead
+      // of reporting a permutation conflict or oscillating between proposals.
+      // Immutable and kStrict layouts have already been handled above.
+      if (level == InferLevel::kCommon &&
+          buffer.scope() == kSunmmioScopeRSRAM && buffer->shape.size() == 1) {
+        auto covered_extent = [&](const Layout &candidate) -> int64_t {
+          const auto *cute = candidate.as<CuteLayoutNode>();
+          if (!cute || cute->GetLogicalShape().size() != 1 ||
+              cute->GetModeShape().size() != 1 ||
+              cute->GetDimLevels().size() != 1 ||
+              cute->GetDimLevels()[0].IntValue() != 1 ||
+              !is_one(cute->GetModeStride()[0]) ||
+              !analyzer_.CanProveEqual(cute->GetLogicalShape()[0],
+                                       buffer->shape[0]) ||
+              !analyzer_.CanProve(cute->GetModeShape()[0] >= buffer->shape[0]))
+            return -1;
+          const auto *extent = cute->GetModeShape()[0].as<IntImmNode>();
+          return extent ? extent->value : -1;
+        };
+        int64_t old_extent = covered_extent(existing.layout);
+        int64_t new_extent = covered_extent(layout);
+        if (old_extent > 0 && new_extent > 0) {
+          if (new_extent <= old_extent)
+            return false;
+          existing = {layout, level, op_idx, immutable};
+          return true;
+        }
+      }
       // Same level, different layout — irreconcilable conflict.
       LOG(FATAL) << "SunmmioLayoutInference: layout conflict on buffer \""
                  << buffer->name << "\" at level " << static_cast<int>(level)

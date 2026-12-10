@@ -247,7 +247,8 @@ public:
       auto reads = address_reads.GetReads();
       read_buffer_regions_.insert(reads.begin(), reads.end());
     } else if (call && (call->op.same_as(sunmmio_layout_transform()) ||
-                        call->op.same_as(sunmmio_transpose()))) {
+                        call->op.same_as(sunmmio_transpose()) ||
+                        call->op.same_as(sunmmio_cumsum()))) {
       read_buffer_regions_.insert(NormalizeToBufferRegion(call->args[0]));
       write_buffer_regions_.insert(NormalizeToBufferRegion(call->args[1]));
     } else if (call && call->op.same_as(device_lib())) {
