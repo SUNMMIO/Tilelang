@@ -338,6 +338,10 @@ TVM_DLL const Op &sunmmio_slide_window();
 TVM_DLL const Op &sunmmio_pack_even();
 TVM_DLL const Op &sunmmio_pack_odd();
 
+// Forward FP32 scan of complete contiguous rank-1 RSRAM buffers.
+// Kept opaque until codegen so scan stages remain tile SSA values.
+TVM_DLL const Op &sunmmio_cumsum();
+
 /*!
  * \brief tvm intrinsic for mma operation of Sunmmio target.
  *

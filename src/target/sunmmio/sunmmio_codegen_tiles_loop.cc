@@ -18,6 +18,7 @@
 #include <tvm/arith/pattern.h>
 #include <tvm/ir/op.h>
 #include <tvm/node/structural_equal.h>
+#include <tvm/node/structural_hash.h>
 #include <tvm/runtime/logging.h>
 
 namespace tvm {
@@ -33,6 +34,33 @@ bool IsSunmmioLocalVarBuffer(const tir::Buffer &buffer) {
   }
   return buffer.scope() == "local.var";
 }
+
+// An FP32 consumer outside a foldable multiply still materializes the
+// promotion. Compare expressions structurally: two uses of a[i,j] need
+// not share a TIR node.
+class RequiredPromotions : public StmtExprVisitor {
+public:
+  std::unordered_set<PrimExpr, StructuralHash, StructuralEqual> casts;
+
+private:
+  void VisitExpr_(const CastNode *op) final {
+    if (op->dtype == DataType::Float(32) &&
+        op->value.dtype() == DataType::BFloat(16))
+      casts.insert(ffi::GetRef<PrimExpr>(op));
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const MulNode *op) final {
+    for (const PrimExpr &arg : {op->a, op->b}) {
+      const auto *cast = arg.as<CastNode>();
+      if (op->dtype == DataType::Float(32) && cast &&
+          cast->value.dtype() == DataType::BFloat(16))
+        VisitExpr(cast->value);
+      else
+        VisitExpr(arg);
+    }
+  }
+};
 
 struct TilesScopeInfo {
   const ForNode *root{nullptr};
@@ -624,6 +652,8 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     return false;
   }
 
+  RequiredPromotions required_promotions;
+  required_promotions(op->body);
   TilesScopeInfo scope;
   scope.root = op;
   scope.domain_shape =
@@ -3667,13 +3697,31 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       std::optional<DataType> integer_preferred =
           canonical_integer_preferred_dtype(preferred_dtype);
       DataType expr_result_dtype = CanonicalizeSuvmDType(dtype).with_lanes(1);
+      // Narrowing a uniform numerator or divisor before division can change
+      // the quotient even when the consumer only needs a narrow result.
       bool use_integer_preferred =
-          integer_preferred.has_value() && expr_result_dtype.is_int();
+          integer_preferred.has_value() && expr_result_dtype.is_int() &&
+          op != BinaryOp::kFloorDiv && op != BinaryOp::kFloorMod;
       std::optional<DataType> operand_preferred_dtype =
           (supports_mixed_precision || use_integer_preferred) ? preferred_dtype
                                                               : std::nullopt;
-      SunMMIOValue lhs = lower_expr(lhs_expr, state, operand_preferred_dtype);
-      SunMMIOValue rhs = lower_expr(rhs_expr, state, operand_preferred_dtype);
+      auto lower_operand = [&](const PrimExpr &operand) {
+        // TIR promotes BF16 inputs to the common FP32 multiply dtype. The
+        // hardware accepts BF16 directly. Evaluate the original operand at
+        // its own dtype so any earlier BF16 rounding still takes place.
+        if (op == BinaryOp::kMul && dtype == DataType::Float(32)) {
+          const auto *cast = operand.as<CastNode>();
+          if (cast && cast->dtype == dtype &&
+              cast->value.dtype() == DataType::BFloat(16) &&
+              !required_promotions.casts.count(operand)) {
+            MarkVisitedExprRoot(operand);
+            return lower_expr(cast->value, state, std::nullopt);
+          }
+        }
+        return lower_expr(operand, state, operand_preferred_dtype);
+      };
+      SunMMIOValue lhs = lower_operand(lhs_expr);
+      SunMMIOValue rhs = lower_operand(rhs_expr);
       DataType result_dtype =
           use_integer_preferred
               ? integer_preferred.value()
@@ -3758,6 +3806,12 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         [&](CompareOp op, const PrimExpr &lhs_expr, const PrimExpr &rhs_expr,
             const std::optional<std::vector<int64_t>> &forced_shape,
             std::optional<DataType> operand_preferred_dtype) {
+          // A uniform predicate produces a scalar i1. Its operands have
+          // no mask lane width constraint, even for a BF16 select.
+          if (operand_preferred_dtype &&
+              !infer_tile_expr_shape(lhs_expr, state) &&
+              !infer_tile_expr_shape(rhs_expr, state))
+            operand_preferred_dtype.reset();
           SunMMIOValue lhs =
               lower_expr(lhs_expr, state, operand_preferred_dtype);
           SunMMIOValue rhs =
@@ -4217,13 +4271,17 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       return emit_binary(BinaryOp::kDiv, div->a, div->b, div->dtype);
     }
     if (const auto *div = expr.as<FloorDivNode>()) {
-      return emit_binary(BinaryOp::kDiv, div->a, div->b, div->dtype);
+      return emit_binary(div->dtype.is_int() ? BinaryOp::kFloorDiv
+                                             : BinaryOp::kDiv,
+                         div->a, div->b, div->dtype);
     }
     if (const auto *mod = expr.as<ModNode>()) {
       return emit_binary(BinaryOp::kMod, mod->a, mod->b, mod->dtype);
     }
     if (const auto *mod = expr.as<FloorModNode>()) {
-      return emit_binary(BinaryOp::kMod, mod->a, mod->b, mod->dtype);
+      return emit_binary(mod->dtype.is_int() ? BinaryOp::kFloorMod
+                                             : BinaryOp::kMod,
+                         mod->a, mod->b, mod->dtype);
     }
     if (const auto *min = expr.as<MinNode>()) {
       return emit_binary(BinaryOp::kMin, min->a, min->b, min->dtype);
