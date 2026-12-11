@@ -3452,6 +3452,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
       PrimExpr stride = Integer(1);
       for (size_t i = type.layout_hstride.size() - row_modes;
            i < type.layout_hstride.size(); ++i) {
+        // Once the inner modes cover the row, outer coordinates stay zero.
+        if (analyzer.CanProve(stride >= row->extent))
+          break;
         ICHECK(analyzer.CanProveEqual(type.layout_hstride[i], stride) ||
                analyzer.CanProveEqual(type.layout_hshape[i], 1))
             << "Sunmmio cumsum requires a contiguous row";

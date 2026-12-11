@@ -107,6 +107,10 @@ inline bool GemmPyHasFinalOut(const CallNode *call) {
          call->args.size() == kGemmPyFinalOutArgCount;
 }
 
+// For calls with final_out, return an ordinary GEMM if writeback is dead.
+Optional<Call> FoldDisabledGemmFinalOut(const CallNode *call,
+                                        arith::Analyzer *analyzer);
+
 } // namespace tl
 } // namespace tvm
 

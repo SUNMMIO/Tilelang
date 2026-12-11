@@ -21,6 +21,17 @@ namespace tl {
 
 using namespace tir;
 
+Optional<Call> FoldDisabledGemmFinalOut(const CallNode *call,
+                                        arith::Analyzer *analyzer) {
+  const PrimExpr &write = call->args[kGemmPyArgWriteFinalOut];
+  if (SideEffect(write) > CallEffectKind::kPure ||
+      !analyzer->CanProve(Not(write)))
+    return std::nullopt;
+  Array<PrimExpr> args = call->args;
+  args.resize(kGemmPyArgFinalOut);
+  return Call(call->dtype, call->op, args, call->annotations, call->span);
+}
+
 // NormalizeToBufferRegion moved to src/op/utils.{h,cc}
 
 // MakeAccessPtrFromRegion moved to src/op/utils.{h,cc}

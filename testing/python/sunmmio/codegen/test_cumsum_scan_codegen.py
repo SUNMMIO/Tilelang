@@ -144,20 +144,20 @@ def test_unsupported_scan_is_rejected(tmp_path, kwargs, message):
         validate_sunmmio_codegen_with_npuir_opt(kernel(**kwargs), tmp_path)
 
 
-@pytest.mark.parametrize("outer_stride", [128, 256])
-def test_split_mode_contiguity(tmp_path, outer_stride):
+@pytest.mark.parametrize(("length", "outer_stride"), [(256, 128), (256, 256), (128, 256)])
+def test_split_mode_contiguity(tmp_path, length, outer_stride):
     from tilelang.layout import CuteLayout
 
-    layout = CuteLayout((256,), (128, 2), (1, outer_stride), (2,))._inner
+    layout = CuteLayout((length,), (128, 2), (1, outer_stride), (2,))._inner
 
     @T.prim_func
     def main():
         with T.Kernel(T.mesh_ncores()):
-            a = T.alloc_shared((256,), T.float32, scope="shared.rsram")
+            a = T.alloc_shared((length,), T.float32, scope="shared.rsram")
             T.annotate_layout({a: layout})
             T.cumsum(a)
 
-    if outer_stride == 128:
+    if outer_stride == 128 or length == 128:
         validate_sunmmio_codegen_with_npuir_opt(main, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
     else:
         with pytest.raises(Exception, match="contiguous rank-1 layout"):
