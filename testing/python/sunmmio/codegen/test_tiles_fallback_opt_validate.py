@@ -252,6 +252,30 @@ def transposed_access_scalar_fallback_kernel(domain=4, shape=16, dtype=T.float32
     return main
 
 
+@target("Sunmmio")
+def b08_dynamic_column_kernel(dtype, rows=32, alpha=1.0, *, aliased=False, extra_store=False):
+    shape = (32, 64)
+    layout = make_zz_layout(shape)
+
+    @T.prim_func
+    def main():
+        with T.Kernel() as cid:
+            src = T.alloc_shared(shape, dtype)
+            dst = T.alloc_shared(shape, dtype)
+            T.annotate_layout({src: layout, dst: layout})
+            T.fill(src, 1)
+            T.fill(dst, 0)
+            source = dst if aliased else src
+            source_col = cid % 32
+            target_col = (3 * cid + 17) % 64
+            for row in T.Tiles([rows], parallel=True):
+                dst[row, target_col] = dst[row, target_col] + source[row, source_col] * T.Cast(dtype, alpha)
+                if extra_store:
+                    src[row, 33] = dst[row, target_col]
+
+    return main
+
+
 def _validate_aligned_1d_bridge(kernel, tmp_path, filename):
     src = validate_sunmmio_codegen_with_npuir_opt(
         kernel,
@@ -367,6 +391,48 @@ def test_cross_carrier_rank1_full_pipeline(dtype, carrier, wide, mlir_dtype, tmp
 )
 def test_unplannable_tiles_fall_back_to_scalar_pick_set(factory, filename, tmp_path):
     _validate_scalar_pick_set_fallback(factory(), tmp_path, filename)
+
+
+@pytest.mark.parametrize(("dtype", "tile", "alpha"), [(T.bfloat16, "8x32xbf16", 1.0), (T.float32, "4x32xf32", 0.5)])
+def test_b08_dynamic_column_reuses_physical_tiles(dtype, tile, alpha, tmp_path):
+    src = validate_sunmmio_codegen_with_npuir_opt(
+        b08_dynamic_column_kernel(dtype, alpha=alpha),
+        tmp_path,
+        expected_tokens=(f"!suvm.tile<{tile}>", "arith.addf"),
+        opt_args=STRICT_MLIR_OPT_ARGS,
+    )
+    before, loop = src.split("iter_args(", 1)
+    body, after = loop.split("scf.yield ", 1)
+    result = before.splitlines()[-1].split(" = ", 1)[0].strip()
+    updated = next(line for line in body.splitlines() if "suvm.tile.set" in line).split(" = ", 1)[0].strip()
+    assert after.startswith(f"{updated} :")
+    assert before.count("suvm.tile.load") == 2
+    assert body.count("suvm.tile.pick") == 2
+    assert ("arith.mulf" in body) == (alpha != 1.0)
+    assert "suvm.tile.load" not in body
+    assert "suvm.tile.store" not in body
+    assert "suvm.sync" not in body
+    store = f"suvm.tile.store {result},"
+    assert after.count("suvm.tile.store") == 1
+    assert after.index(store) < after.index("suvm.sync vector,rsram")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"rows": 7}, id="partial-tile"),
+        pytest.param({"aliased": True}, id="aliased-buffers"),
+        pytest.param({"extra_store": True}, id="additional-store"),
+    ],
+)
+def test_b08_dynamic_column_keeps_scalar_fallback(options, tmp_path):
+    src = validate_sunmmio_codegen_with_npuir_opt(
+        b08_dynamic_column_kernel(T.bfloat16, **options),
+        tmp_path,
+        expected_tokens=("suvm.tile.pick", "suvm.tile.set", "suvm.tile.store"),
+        opt_args=STRICT_MLIR_OPT_ARGS,
+    )
+    assert "iter_args(" not in src
 
 
 if __name__ == "__main__":

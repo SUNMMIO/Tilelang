@@ -11,6 +11,7 @@
 #include "../../tileview/tileview_planner_common.h"
 #include "../../transform/common/attr.h"
 #include "../sunmmio_utils.h"
+#include "npuir/Dialect/SUVM/IR/Ops.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ir/type.h>
@@ -1648,12 +1649,202 @@ void CodeGenTileLangSunMMIO::VisitStmt_(const tir::ForNode *op) {
     coverage_domain_ = CoverageDomain::kTiles;
   }
   MarkVisitedNodeType(op->GetTypeKey());
-  if (TryLowerTilesScope(op)) {
+  if (TryLowerTilesScope(op) || TryLowerScalarTileReuse(op)) {
     coverage_domain_ = saved_domain;
     return;
   }
   EmitFor(op);
   coverage_domain_ = saved_domain;
+}
+
+bool CodeGenTileLangSunMMIO::TryLowerScalarTileReuse(const tir::ForNode *op) {
+  const auto *extent = op->extent.as<IntImmNode>();
+  if (!op->annotations.count(tl::attr::kScalarTileReuse) ||
+      op->kind != ForKind::kSerial || !is_zero(op->min) || !extent ||
+      extent->value <= 0 || (op->step.defined() && !is_one(op->step.value()))) {
+    return false;
+  }
+
+  Stmt store_stmt = op->body;
+  Stmt trailing_sync;
+  if (const auto *seq = op->body.as<SeqStmtNode>()) {
+    if (seq->seq.size() != 2) {
+      return false;
+    }
+    store_stmt = seq->seq[0];
+    trailing_sync = seq->seq[1];
+    const auto *eval = trailing_sync.as<EvaluateNode>();
+    const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+    if (!call || !call->op.same_as(tl::sunmmio_sync()) ||
+        call->args.size() != 1 ||
+        !is_const_int(call->args[0],
+                      tl::kSunmmioSyncVector | tl::kSunmmioSyncRsram)) {
+      return false;
+    }
+  }
+  const auto *store = store_stmt.as<BufferStoreNode>();
+  if (!store || store->predicate.defined()) {
+    return false;
+  }
+  const auto *add = store->value.as<AddNode>();
+  const auto *old = add ? add->a.as<BufferLoadNode>() : nullptr;
+  if (!old || old->predicate.defined() || !old->buffer.same_as(store->buffer) ||
+      !StructuralEqual()(old->indices, store->indices)) {
+    return false;
+  }
+
+  PrimExpr scale;
+  bool scale_first = false;
+  const auto *source = add->b.as<BufferLoadNode>();
+  if (const auto *mul = add->b.as<MulNode>()) {
+    source = mul->a.as<BufferLoadNode>();
+    scale = mul->b;
+    if (!source) {
+      source = mul->b.as<BufferLoadNode>();
+      scale = mul->a;
+      scale_first = true;
+    }
+    // The B08 scale is a constant in the destination's element type.
+    const auto *cast = scale.as<CastNode>();
+    if (scale.dtype() != store->buffer->dtype ||
+        !(scale.as<FloatImmNode>() ||
+          (cast && cast->value.as<FloatImmNode>()))) {
+      return false;
+    }
+  }
+  DataType dtype = store->buffer->dtype;
+  if (!source || source->predicate.defined() ||
+      source->buffer->dtype != dtype ||
+      (dtype != DataType::BFloat(16) && dtype != DataType::Float(32))) {
+    return false;
+  }
+
+  auto is_row_access = [&](const Buffer &buffer,
+                           const ffi::Array<PrimExpr> &indices) {
+    return IsSunmmioRsramScope(buffer.scope()) && buffer->shape.size() == 2 &&
+           indices.size() == 2 && indices[0].same_as(op->loop_var) &&
+           !UsesVar(
+               indices[1],
+               [&](const VarNode *var) { return var == op->loop_var.get(); }) &&
+           SideEffect(indices[1]) <= CallEffectKind::kPure;
+  };
+  if (!is_row_access(store->buffer, store->indices) ||
+      !is_row_access(source->buffer, source->indices)) {
+    return false;
+  }
+
+  auto *suvm = dynamic_cast<SuvmSunmmioBuilder *>(builder_.get());
+  if (!suvm) {
+    return false;
+  }
+  const BufferBinding &dst = LookupBuffer(store->buffer);
+  const BufferBinding &src = LookupBuffer(source->buffer);
+  auto get_alloc = [&](const BufferBinding &binding) -> mlir::suvm::AllocOp {
+    mlir::Value value = suvm->Context().LookupMLIRValue(binding.handle);
+    return value ? value.getDefiningOp<mlir::suvm::AllocOp>() : nullptr;
+  };
+  auto dst_alloc = get_alloc(dst);
+  auto src_alloc = get_alloc(src);
+  if (!dst_alloc || !src_alloc || dst_alloc == src_alloc) {
+    return false;
+  }
+
+  auto config = tl::GetSunmmioTileProcessorConfig(target_);
+  auto dst_plan = PlanScalarTileAccess(store->buffer, store->indices, dtype,
+                                       builder_->LookupLayout(store->buffer),
+                                       config, nullptr);
+  auto src_plan = PlanScalarTileAccess(source->buffer, source->indices, dtype,
+                                       builder_->LookupLayout(source->buffer),
+                                       config, nullptr);
+  if (!dst_plan || !src_plan ||
+      dst_plan->tiled_dims != std::vector<int64_t>{0, 1} ||
+      dst_plan->tiled_dims != src_plan->tiled_dims ||
+      dst_plan->tile_shape != src_plan->tile_shape) {
+    return false;
+  }
+  const int64_t rows = dst_plan->tile_shape[0];
+  const int64_t cols = dst_plan->tile_shape[1];
+  if (rows <= 1 || extent->value % rows != 0 ||
+      rows * cols * dtype.bits() != config.register_bits) {
+    return false;
+  }
+
+  // The scalar planner uses row / rows and row % rows. The exact access
+  // indices and zero-based loop above let us use the group and lane IVs.
+  MarkVisitedExprTree(op->min);
+  MarkVisitedExprTree(op->extent);
+  if (op->step.defined()) {
+    MarkVisitedExprTree(op->step.value());
+  }
+  MarkVisitedNodeType(store->GetTypeKey());
+  MarkVisitedExprTree(store->value);
+  for (const PrimExpr &index : store->indices) {
+    MarkVisitedExprTree(index);
+  }
+
+  auto dst_partition = EnsureIndex(EvalExpr(dst_plan->partition_indices[1]));
+  auto src_partition = EnsureIndex(EvalExpr(src_plan->partition_indices[1]));
+  auto dst_col = EnsureIndex(EvalExpr(dst_plan->local_indices[1]));
+  auto src_col = EnsureIndex(EvalExpr(src_plan->local_indices[1]));
+  const auto scalar_type = MakeScalarType(dtype);
+  SunMMIOValue factor;
+  if (scale.defined()) {
+    factor = EnsureType(EvalExpr(scale), scalar_type, dtype);
+  }
+
+  const auto zero = EmitConstIndex(0);
+  const auto one = EmitConstIndex(1);
+  const auto index_type = zero.type;
+  const auto group_bound = EmitConstIndex(extent->value / rows);
+  const auto lane_bound = EmitConstIndex(rows);
+  const SunMMIOValue group{zero.dtype, NewValueName(), index_type};
+  const SunMMIOValue lane{zero.dtype, NewValueName(), index_type};
+  const auto &tile_shape = dst_plan->tile_shape;
+  const auto view_type =
+      MakeTileTypeForShape(dtype, tile_shape, SunMMIOType::Kind::kTileView);
+  const auto tile_type =
+      MakeTileTypeForShape(dtype, tile_shape, SunMMIOType::Kind::kTile);
+
+  builder_->BeginFor(group.value, zero, group_bound, one, {}, {});
+  auto make_view = [&](const BufferBinding &binding,
+                       const SunMMIOValue &partition) {
+    SunMMIOValue memtensor{dtype, binding.handle, binding.buffer_type};
+    return builder_->GetPartitionedTileView(
+        NewValueName(), memtensor, {group, partition}, dst_plan->tiled_dims,
+        view_type, dtype);
+  };
+  auto dst_view = make_view(dst, dst_partition);
+  auto src_view = make_view(src, src_partition);
+  auto dst_tile = builder_->TileLoad(NewValueName(), dst_view, tile_type,
+                                     std::nullopt, std::nullopt, dtype);
+  auto src_tile = builder_->TileLoad(NewValueName(), src_view, tile_type,
+                                     std::nullopt, std::nullopt, dtype);
+  builder_->BeginFor(lane.value, zero, lane_bound, one, {}, {dst_tile});
+  auto dst_value = builder_->TilePick(NewValueName(), dst_tile, {lane, dst_col},
+                                      scalar_type, dtype);
+  auto src_value = builder_->TilePick(NewValueName(), src_tile, {lane, src_col},
+                                      scalar_type, dtype);
+  const auto flavor = GetArithmeticFlavor(dtype);
+  if (scale.defined()) {
+    src_value =
+        builder_->Binary(NewValueName(), BinaryOp::kMul, flavor,
+                         scale_first ? factor : src_value,
+                         scale_first ? src_value : factor, scalar_type, dtype);
+  }
+  auto sum = builder_->Binary(NewValueName(), BinaryOp::kAdd, flavor, dst_value,
+                              src_value, scalar_type, dtype);
+  auto updated = builder_->TileSet(NewValueName(), sum, dst_tile,
+                                   {lane, dst_col}, tile_type, dtype);
+  builder_->BindValueAlias(dst_tile.value, updated);
+  builder_->EndFor();
+  builder_->TileStore(dst_tile, dst_view, std::nullopt);
+  if (trailing_sync.defined()) {
+    // Each row used to write RSRAM. Only the group store needs that wait now.
+    MarkVisitedNodeType(op->body->GetTypeKey());
+    VisitStmtTracked(trailing_sync);
+  }
+  builder_->EndFor();
+  return true;
 }
 
 void CodeGenTileLangSunMMIO::EmitWhile(const tir::WhileNode *op) {
