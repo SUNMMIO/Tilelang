@@ -133,8 +133,20 @@ private:
     }
 
     Map<Var, String> alloc_ping_pong;
-    for (const auto &kv : bank_peer_buffers_) {
-      alloc_ping_pong.Set(kv.second->data, String("pong"));
+    if (auto existing =
+            f->GetAttr<Map<Var, String>>(tl::attr::kSunmmioAllocPingPong)) {
+      for (const auto &[var, bank] : existing.value()) {
+        alloc_ping_pong.Set(var_remap_.count(var) ? var_remap_[var] : var,
+                            bank);
+      }
+    }
+    for (const auto &[buffer, remapped] : buffer_remap_) {
+      auto peer_it = bank_peer_buffers_.find(buffer.get());
+      if (peer_it == bank_peer_buffers_.end()) {
+        continue;
+      }
+      alloc_ping_pong.Set(remapped->data, String("ping"));
+      alloc_ping_pong.Set(peer_it->second->data, String("pong"));
     }
 
     if (alloc_ping_pong.empty()) {
@@ -333,6 +345,34 @@ private:
         }
       }
       block.CopyOnWrite()->annotations.Set(attr::kTileViewMap, new_map);
+    }
+
+    if (block->annotations.count(attr::kSunmmioAllocPingPong)) {
+      auto map = block->annotations.Get(attr::kSunmmioAllocPingPong)
+                     ->as<Map<Var, String>>()
+                     .value();
+      Map<Var, String> new_map;
+      for (const auto &[var, bank] : map) {
+        auto buffer_it = buffer_data_to_buffer_.find(var);
+        if (buffer_it == buffer_data_to_buffer_.end()) {
+          new_map.Set(var_remap_.count(var) ? var_remap_[var] : var, bank);
+          continue;
+        }
+        const Buffer &buffer = (*buffer_it).second;
+        auto remap_it = buffer_remap_.find(buffer);
+        auto peer_it = bank_peer_buffers_.find(buffer.get());
+        if (remap_it == buffer_remap_.end() ||
+            peer_it == bank_peer_buffers_.end()) {
+          new_map.Set(
+              remap_it == buffer_remap_.end() ? var : (*remap_it).second->data,
+              bank);
+          continue;
+        }
+        new_map.Set((*remap_it).second->data, String("ping"));
+        new_map.Set(peer_it->second->data, String("pong"));
+      }
+      block.CopyOnWrite()->annotations.Set(attr::kSunmmioAllocPingPong,
+                                           new_map);
     }
 
     block.CopyOnWrite()->reads.MutateByApply(

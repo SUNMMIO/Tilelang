@@ -235,6 +235,7 @@ enum class PhysicalSramBank : int {
 
 using PerCommandBankPhases =
     std::unordered_map<const BufferNode *, std::unordered_map<int, int>>;
+using FrontendBankPhaseMap = std::unordered_map<const VarNode *, int>;
 
 struct GreedyBankColoring {
   PerCommandBankPhases writer_phases;
@@ -376,6 +377,7 @@ static bool IsRuntimeBankedBuffer(const BufferNode *buffer) {
 static std::vector<GreedyBankColoring> BuildGreedyBankColorings(
     const LocalDDG &local_ddg,
     const std::unordered_set<const BufferNode *> &versioned_buffers, int faster,
+    const FrontendBankPhaseMap &frontend_bank_phases,
     size_t *total_candidate_count) {
   using WriterKey = std::pair<const BufferNode *, int>;
   std::map<const BufferNode *, std::set<int>> writers_by_buffer;
@@ -394,6 +396,7 @@ static std::vector<GreedyBankColoring> BuildGreedyBankColorings(
   struct WriterColor {
     int variable{-1};
     int precolor{0};
+    int anchor{-1};
   };
   std::map<WriterKey, WriterColor> writer_colors;
   int search_bits = 0;
@@ -402,12 +405,15 @@ static std::vector<GreedyBankColoring> BuildGreedyBankColorings(
     if (writers_it == writers_by_buffer.end()) {
       continue;
     }
+    auto anchor_it = frontend_bank_phases.find(buffer->data.get());
+    int anchor =
+        anchor_it == frontend_bank_phases.end() ? -1 : anchor_it->second;
+    int variable = anchor < 0 ? search_bits++ : -1;
     int precolor = 0;
     for (int writer_id : writers_it->second) {
-      writer_colors[{buffer, writer_id}] = {search_bits, precolor};
+      writer_colors[{buffer, writer_id}] = {variable, precolor, anchor};
       precolor ^= 1;
     }
-    ++search_bits;
   }
 
   ICHECK(faster == -1 || faster > 0)
@@ -428,8 +434,10 @@ static std::vector<GreedyBankColoring> BuildGreedyBankColorings(
       coloring.bits[i] = static_cast<int>((mask >> i) & 1);
     }
     for (const auto &[writer, color] : writer_colors) {
+      int base_phase =
+          color.variable >= 0 ? coloring.bits[color.variable] : color.anchor;
       coloring.writer_phases[writer.first][writer.second] =
-          coloring.bits[color.variable] ^ color.precolor;
+          base_phase ^ color.precolor;
     }
 
     bool valid = true;
@@ -439,7 +447,9 @@ static std::vector<GreedyBankColoring> BuildGreedyBankColorings(
       if (it_writer == writer_colors.end())
         continue;
       const WriterColor &color = it_writer->second;
-      int writer_phase = coloring.bits[color.variable] ^ color.precolor;
+      int base_phase =
+          color.variable >= 0 ? coloring.bits[color.variable] : color.anchor;
+      int writer_phase = base_phase ^ color.precolor;
       int reader_phase = writer_phase ^ (edge.distance & 1);
       auto &reader_map = coloring.reader_phases[edge.buffer];
       auto [it_reader, inserted] =
@@ -1793,9 +1803,44 @@ public:
   }
 
   SunmmioPipelinePlanner(const PrimFunc &f, bool debug)
-      : stmt_rw_collector_(f), debug_(debug) {}
+      : stmt_rw_collector_(f), debug_(debug) {
+    CollectFrontendBankPhases(f);
+  }
+
+  void RecordFrontendBankPhases(const Map<Var, String> &banks) {
+    for (const auto &[var, bank] : banks) {
+      ICHECK(bank == "ping" || bank == "pong")
+          << "Invalid SunMMIO SRAM bank `" << bank << "`";
+      int phase = bank == "ping" ? 0 : 1;
+      auto [it, inserted] = frontend_bank_phases_.emplace(var.get(), phase);
+      ICHECK(inserted || it->second == phase)
+          << "Conflicting SunMMIO SRAM banks for allocation `" << var->name_hint
+          << "`";
+    }
+  }
+
+  void CollectFrontendBankPhases(const PrimFunc &f) {
+    if (auto banks =
+            f->GetAttr<Map<Var, String>>(tl::attr::kSunmmioAllocPingPong)) {
+      RecordFrontendBankPhases(banks.value());
+    }
+    PostOrderVisit(f->body, [&](const ObjectRef &obj) {
+      const auto *block = obj.as<BlockNode>();
+      if (block == nullptr ||
+          !block->annotations.count(tl::attr::kSunmmioAllocPingPong)) {
+        return;
+      }
+      auto banks = block->annotations.Get(tl::attr::kSunmmioAllocPingPong)
+                       ->as<Map<Var, String>>();
+      ICHECK(banks.has_value())
+          << "Expected `" << tl::attr::kSunmmioAllocPingPong
+          << "` to be Map<Var, String>";
+      RecordFrontendBankPhases(banks.value());
+    });
+  }
 
   StmtReadWriteCollector stmt_rw_collector_;
+  FrontendBankPhaseMap frontend_bank_phases_;
   bool debug_ = false;
 
   Stmt VisitStmt_(const ForNode *op) final {
@@ -1999,6 +2044,7 @@ public:
     size_t total_coloring_candidates = 0;
     std::vector<GreedyBankColoring> coloring_candidates =
         BuildGreedyBankColorings(local_ddg, versioned_buffers, faster,
+                                 frontend_bank_phases_,
                                  &total_coloring_candidates);
     GreedyBankColoring selected_coloring = coloring_candidates.front();
     float selected_body_makespan = std::numeric_limits<float>::max();

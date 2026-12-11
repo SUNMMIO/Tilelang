@@ -14,6 +14,7 @@
 
 #include "../layout/cute_layout.h"
 #include "../layout/layout.h"
+#include "../op/builtin.h"
 #include "../target/sunmmio_utils.h"
 #include "../target/utils.h"
 
@@ -361,7 +362,13 @@ SubstituteAnnotations(const Map<String, ffi::Any> &annotations,
                       arith::Analyzer *analyzer) {
   Map<String, ffi::Any> result;
   for (const auto &[key, value] : annotations) {
-    result.Set(key, SubstituteAnnotationValue(value, vmap, analyzer));
+    // Buffer Vars and string bank names do not contain mesh symbols. Avoid
+    // treating this type-erased map as a generic annotation map.
+    if (key == tl::attr::kSunmmioAllocPingPong) {
+      result.Set(key, value);
+    } else {
+      result.Set(key, SubstituteAnnotationValue(value, vmap, analyzer));
+    }
   }
   return result;
 }
