@@ -8,6 +8,7 @@
 #include "../target/sunmmio/hardware_types.h"
 #include "common/ast_traverser.h"
 #include "common/mx_view.h"
+#include "common/sunmmio_lowered_alias.h"
 #include "common/sunmmio_pipeline_utils.h"
 #include "sunmmio_pipeline_planning/final_out.h"
 #include "sunmmio_pipeline_planning/mx_pipeline.h"
@@ -68,6 +69,7 @@ struct AccessInfo {
   BufferRegion region;
   bool is_write{false};
   int iter_offset{0};
+  const CallNode *shift_identity{nullptr};
 
   const Buffer &buffer() const { return region->buffer; }
 };
@@ -1150,6 +1152,7 @@ void DedupAccesses(std::vector<AccessInfo> *accesses) {
     for (const AccessInfo &old : deduped) {
       if (access.is_write != old.is_write ||
           access.iter_offset != old.iter_offset ||
+          access.shift_identity != old.shift_identity ||
           !access.region->buffer.same_as(old.region->buffer)) {
         continue;
       }
@@ -1185,11 +1188,12 @@ public:
   }
 
 private:
-  void AddAccess(const BufferRegion &region, bool is_write) {
-    accesses_.push_back(
-        AccessInfo{region, is_write,
-                   DetectPipelineIterOffsetFromRegion(
-                       region, pipeline_loop_var_, &analyzer_)});
+  void AddAccess(const BufferRegion &region, bool is_write,
+                 const CallNode *shift_identity = nullptr) {
+    accesses_.push_back(AccessInfo{region, is_write,
+                                   DetectPipelineIterOffsetFromRegion(
+                                       region, pipeline_loop_var_, &analyzer_),
+                                   shift_identity});
   }
 
   void VisitStmt_(const BufferStoreNode *op) final {
@@ -1204,9 +1208,11 @@ private:
   void VisitStmt_(const EvaluateNode *op) final {
     if (const auto *call = op->value.as<CallNode>()) {
       if (call->op.same_as(dma_copy())) {
+        ICHECK_GE(call->args.size(), 3U);
         BufferRegion source = NormalizeToBufferRegion(call->args[0]);
         BufferRegion destination = NormalizeToBufferRegion(call->args[1]);
-        AddAccess(source, false);
+        AddAccess(source, false,
+                  SunmmioLoweredShiftIdentity(call, call->args[2]));
         AddAccess(destination, true);
         for (const BufferRegion &region : {source, destination}) {
           for (const Range &range : region->region) {
@@ -1247,7 +1253,10 @@ private:
         return;
       }
       if (call->op.same_as(Op::Get("tl.broadcast_"))) {
-        AddAccess(NormalizeToBufferRegion(call->args[0]), false);
+        ICHECK_GE(call->args.size(), static_cast<size_t>(kBroadcastArgCount));
+        AddAccess(NormalizeToBufferRegion(call->args[kBroadcastArgSrc]), false,
+                  SunmmioLoweredShiftIdentity(
+                      call, call->args[kBroadcastArgSrcOffsetByte]));
         AddAccess(NormalizeToBufferRegion(call->args[1]), true);
         return;
       }
@@ -1748,6 +1757,18 @@ std::string SummarizeStmtForName(const Stmt &stmt) {
         BufferRegion dst = NormalizeToBufferRegion(call->args[1]);
         return "dma_copy(" + buffer_label(src->buffer) + "->" +
                buffer_label(dst->buffer) + ")";
+      }
+      if (call->op.same_as(Op::Get("tl.broadcast_"))) {
+        BufferRegion src =
+            NormalizeToBufferRegion(call->args[kBroadcastArgSrc]);
+        BufferRegion dst =
+            NormalizeToBufferRegion(call->args[kBroadcastArgDst]);
+        bool shifted =
+            SunmmioLoweredShiftIdentity(
+                call, call->args[kBroadcastArgSrcOffsetByte]) != nullptr;
+        return std::string(shifted ? "broadcast_shifted(" : "broadcast(") +
+               buffer_label(src->buffer) + "->" + buffer_label(dst->buffer) +
+               ")";
       }
     }
     return "evaluate";
@@ -2721,6 +2742,12 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
                                    command.iter);
   };
 
+  auto force_may_alias_after_lowering = [](const AccessInfo &lhs,
+                                           const AccessInfo &rhs) {
+    return SunmmioLoweredShiftIdentitiesDiffer(lhs.shift_identity,
+                                               rhs.shift_identity);
+  };
+
   std::unordered_map<const BufferNode *, std::vector<AccessRecord>>
       buffer_access_history;
   buffer_access_history.reserve(versioned.size() + commands.size());
@@ -2755,13 +2782,16 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
            ++it) {
         const ExpandedCommand &src_cmd = expanded_commands[it->expanded_idx];
         const AccessInfo &src_access = src_cmd.cmd->accesses[it->access_idx];
-        if (versioned.count(buf) &&
+        bool force_may_alias =
+            force_may_alias_after_lowering(src_access, dst_access);
+        if (!force_may_alias && versioned.count(buf) &&
             access_version(buf, src_cmd, src_access, it->access_idx) !=
                 access_version(buf, curr_cmd, dst_access, dst_access_idx)) {
           continue;
         }
         if (it->type != AccessType::kWrite ||
-            !PipelineRegionIntersect(dst_region->region, it->region->region)) {
+            (!force_may_alias && !PipelineRegionIntersect(
+                                     dst_region->region, it->region->region))) {
           continue;
         }
         maybe_record_edge(src_cmd.template_id, curr_cmd.template_id,
@@ -2796,12 +2826,15 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
            ++it) {
         const ExpandedCommand &src_cmd = expanded_commands[it->expanded_idx];
         const AccessInfo &src_access = src_cmd.cmd->accesses[it->access_idx];
-        if (versioned.count(buf) &&
+        bool force_may_alias =
+            force_may_alias_after_lowering(src_access, dst_access);
+        if (!force_may_alias && versioned.count(buf) &&
             access_version(buf, src_cmd, src_access, it->access_idx) !=
                 access_version(buf, curr_cmd, dst_access, dst_access_idx)) {
           continue;
         }
-        if (!PipelineRegionIntersect(dst_region->region, it->region->region)) {
+        if (!force_may_alias &&
+            !PipelineRegionIntersect(dst_region->region, it->region->region)) {
           continue;
         }
         maybe_record_edge(src_cmd.template_id, curr_cmd.template_id,

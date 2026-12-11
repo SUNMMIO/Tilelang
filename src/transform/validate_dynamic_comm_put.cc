@@ -1,11 +1,12 @@
 /*!
  * \file tl/transform/validate_dynamic_comm_put.cc
- * \brief Validate dynamic inter-core put routes before tile-op lowering.
+ * \brief Validate inter-core put routes and communication-line participation.
  */
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/attrs.h>
+#include <tvm/tir/analysis.h>
 #include <tvm/tir/stmt_functor.h>
 #include <tvm/tir/transform.h>
 
@@ -26,14 +27,14 @@ using namespace tir::transform;
 
 namespace {
 
-class ValidateDynamicCommPutMutator : public StmtExprMutator {
+class ValidateCommPutMutator : public StmtExprMutator {
 public:
   static PrimFunc Run(PrimFunc func) {
     auto target = func->GetAttr<Target>(tvm::attr::kTarget);
     if (!target.defined() || !TargetIsSunmmio(target.value())) {
       return func;
     }
-    ValidateDynamicCommPutMutator validator(target.value());
+    ValidateCommPutMutator validator(target.value());
     Stmt body = validator.VisitStmt(func->body);
     if (!body.same_as(func->body)) {
       func.CopyOnWrite()->body = std::move(body);
@@ -42,7 +43,7 @@ public:
   }
 
 private:
-  explicit ValidateDynamicCommPutMutator(Target target) {
+  explicit ValidateCommPutMutator(Target target) {
     auto mesh = GetSunmmioMeshConfig(target);
     mesh_nrows_ = mesh.nrow;
     mesh_ncols_ = mesh.ncol;
@@ -51,7 +52,6 @@ private:
   struct Route {
     int64_t src;
     int64_t dst;
-    int direction;
   };
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
@@ -99,16 +99,25 @@ private:
   }
 
   Stmt VisitStmt_(const ForNode *op) final {
+    size_t old_size = loop_bounds_.size();
+    loop_bounds_.push_back(ResolveLets(op->min));
+    loop_bounds_.push_back(ResolveLets(op->extent));
+    if (op->step.defined()) {
+      loop_bounds_.push_back(ResolveLets(op->step.value()));
+    }
     ++control_depth_;
     Stmt result = StmtExprMutator::VisitStmt_(op);
     --control_depth_;
+    loop_bounds_.resize(old_size);
     return result;
   }
 
   Stmt VisitStmt_(const WhileNode *op) final {
+    loop_bounds_.push_back(ResolveLets(op->condition));
     ++control_depth_;
     Stmt result = StmtExprMutator::VisitStmt_(op);
     --control_depth_;
+    loop_bounds_.pop_back();
     return result;
   }
 
@@ -117,11 +126,7 @@ private:
     if (op->var.dtype().is_handle())
       return StmtExprMutator::VisitStmt_(op);
     PrimExpr value = VisitExpr(op->value);
-    Map<Var, PrimExpr> replacements;
-    for (const auto &[var, bound] : let_bindings_) {
-      replacements.Set(tvm::ffi::GetRef<Var>(var), bound);
-    }
-    let_bindings_.emplace(op->var.get(), Substitute(value, replacements));
+    let_bindings_.emplace(op->var.get(), ResolveLets(value));
     Stmt body = VisitStmt(op->body);
     let_bindings_.erase(op->var.get());
     if (value.same_as(op->value) && body.same_as(op->body)) {
@@ -138,14 +143,37 @@ private:
       return visited;
     }
     ICHECK_EQ(call->args.size(), 5U);
-    if (analyzer_.Simplify(call->args[3]).as<IntImmNode>() &&
-        analyzer_.Simplify(call->args[4]).as<IntImmNode>()) {
-      return visited;
-    }
     ICHECK(current_core_.defined() && core_extent_ > 0 &&
            core_extent_ <= mesh_nrows_ * mesh_ncols_)
-        << "Dynamic T.comm.put requires a constant blockIdx.x extent within "
+        << "T.comm.put requires a constant blockIdx.x extent within "
            "the Sunmmio mesh";
+    ICHECK_LE(core_extent_, 64) << "T.comm.put supports at most 64 cores";
+
+    PrimExpr src_core = analyzer_.Simplify(ResolveLets(call->args[3]));
+    PrimExpr dst_core = analyzer_.Simplify(ResolveLets(call->args[4]));
+    const auto *src_imm = src_core.as<IntImmNode>();
+    const auto *dst_imm = dst_core.as<IntImmNode>();
+    if (src_imm && dst_imm) {
+      int64_t src = src_imm->value;
+      int64_t dst = dst_imm->value;
+      ValidateCore(src, "src_core");
+      ValidateCore(dst, "dst_core");
+      if (src / mesh_ncols_ == dst / mesh_ncols_) {
+        ValidateStaticLine(/*direction=*/0, src / mesh_ncols_);
+      } else {
+        ValidateStaticLine(/*direction=*/1, src % mesh_ncols_);
+        if (src % mesh_ncols_ != dst % mesh_ncols_) {
+          ValidateStaticLine(/*direction=*/0, dst / mesh_ncols_);
+        }
+      }
+      if (src_core.same_as(call->args[3]) && dst_core.same_as(call->args[4])) {
+        return visited;
+      }
+      Array<PrimExpr> args = call->args;
+      args.Set(3, src_core);
+      args.Set(4, dst_core);
+      return Call(call->dtype, call->op, args, call->annotations, call->span);
+    }
     ICHECK_EQ(control_depth_, 0)
         << "Dynamic T.comm.put requires uniform control flow";
 
@@ -177,7 +205,7 @@ private:
       }
       ICHECK_EQ(direction, route_direction)
           << "Dynamic T.comm.put requires one uniform row/column direction";
-      routes.push_back({src, dst, route_direction});
+      routes.push_back({src, dst});
     }
 
     std::vector<bool> active;
@@ -187,8 +215,7 @@ private:
           Resolve(execution_predicate_, cid, "execution predicate") != 0);
     }
 
-    // A no-guard put schedule is a one-hop permutation. Its disjoint cycles
-    // are the minimal groups whose members must execute the same barriers.
+    // A dynamic put schedule is a one-hop permutation on each physical line.
     std::vector<int64_t> sender_for_target(core_extent_, -1);
     for (int64_t cid = 0; cid < core_extent_; ++cid) {
       const Route &route = routes[cid];
@@ -207,18 +234,26 @@ private:
     }
 
     int64_t line_count = direction == 0 ? mesh_nrows_ : mesh_ncols_;
-    int64_t line_size = direction == 0 ? mesh_ncols_ : mesh_nrows_;
+    int64_t line_size = GetLineSize(direction);
+    std::vector<int64_t> barrier_masks(core_extent_, 0);
     for (int64_t line = 0; line < line_count; ++line) {
-      auto core_at = [&](int64_t position) {
-        return direction == 0 ? line * mesh_ncols_ + position
-                              : position * mesh_ncols_ + line;
-      };
-      bool line_active = active[core_at(0)];
-      for (int64_t position = 1; position < line_size; ++position) {
-        ICHECK_EQ(active[core_at(position)], line_active)
+      int64_t first = CoreOnLine(direction, line, 0);
+      if (first >= core_extent_) {
+        continue;
+      }
+      CheckLineWithinExtent(direction, line);
+      uint64_t mask = 0;
+      for (int64_t position = 0; position < line_size; ++position) {
+        int64_t core = CoreOnLine(direction, line, position);
+        ICHECK_EQ(active[core], active[first])
             << "Dynamic T.comm.put execution predicate must be uniform across "
                "each communication line; mismatch on "
             << (direction == 0 ? "row " : "column ") << line;
+        mask |= uint64_t{1} << core;
+      }
+      for (int64_t position = 0; position < line_size; ++position) {
+        barrier_masks[CoreOnLine(direction, line, position)] =
+            static_cast<int64_t>(mask);
       }
     }
 
@@ -228,38 +263,6 @@ private:
       int64_t sender_local =
           direction == 0 ? sender % mesh_ncols_ : sender / mesh_ncols_;
       recv_masks[target] = static_cast<int64_t>(uint64_t{1} << sender_local);
-    }
-
-    std::vector<bool> cycle_visited(core_extent_, false);
-    std::vector<int64_t> barrier_masks(core_extent_, 0);
-    for (int64_t start = 0; start < core_extent_; ++start) {
-      if (cycle_visited[start]) {
-        continue;
-      }
-      std::vector<int64_t> cycle;
-      int64_t cid = start;
-      while (!cycle_visited[cid]) {
-        cycle_visited[cid] = true;
-        cycle.push_back(cid);
-        cid = routes[cid].dst;
-      }
-      ICHECK_EQ(cid, start)
-          << "Dynamic T.comm.put destination mapping must decompose into "
-             "disjoint cycles";
-
-      int64_t mask = 0;
-      bool cycle_active = active[cycle.front()];
-      for (int64_t member : cycle) {
-        ICHECK_EQ(active[member], cycle_active)
-            << "Dynamic T.comm.put execution predicate differs within the "
-               "synchronization group containing cid="
-            << start;
-        mask = static_cast<int64_t>(static_cast<uint64_t>(mask) |
-                                    (uint64_t{1} << member));
-      }
-      for (int64_t member : cycle) {
-        barrier_masks[member] = mask;
-      }
     }
 
     Map<String, ObjectRef> annotations = call->annotations;
@@ -272,8 +275,7 @@ private:
 
   PrimExpr MakePerCoreValue(const std::vector<int64_t> &values) {
     ICHECK(!values.empty());
-    // Keep the proof symbolic in cid. Barrier lowering verifies that every
-    // cycle member computes the same mask, then uses one dynamic barrier ID.
+    // Barrier lowering enumerates the distinct physical-line masks.
     PrimExpr result = IntImm(DataType::Int(64), values.back());
     for (int64_t cid = static_cast<int64_t>(values.size()) - 2; cid >= 0;
          --cid) {
@@ -283,20 +285,72 @@ private:
     return analyzer_.Simplify(result);
   }
 
-  int64_t Resolve(const PrimExpr &expr, int64_t cid, const char *name) {
+  PrimExpr ResolveLets(const PrimExpr &expr) {
     Map<Var, PrimExpr> replacements;
     for (const auto &[var, bound] : let_bindings_) {
       replacements.Set(tvm::ffi::GetRef<Var>(var), bound);
     }
-    PrimExpr value = Substitute(expr, replacements);
-    value = analyzer_.Simplify(Substitute(
-        value, {{current_core_, IntImm(current_core_.dtype(), cid)}}));
+    return Substitute(expr, replacements);
+  }
+
+  PrimExpr AtCore(const PrimExpr &expr, int64_t core) {
+    return analyzer_.Simplify(Substitute(
+        expr, {{current_core_, IntImm(current_core_.dtype(), core)}}));
+  }
+
+  int64_t Resolve(const PrimExpr &expr, int64_t cid, const char *name) {
+    PrimExpr value = AtCore(ResolveLets(expr), cid);
     const auto *imm = value.as<IntImmNode>();
     ICHECK(imm) << "Dynamic T.comm.put " << name
                 << " must depend only on cid and compile-time constants; "
                    "cannot resolve at cid="
                 << cid << ": " << value;
     return imm->value;
+  }
+
+  void ValidateCore(int64_t core, const char *name) const {
+    ICHECK(core >= 0 && core < core_extent_)
+        << "T.comm.put " << name << " is not an active core: " << core;
+  }
+
+  int64_t GetLineSize(int direction) const {
+    return direction == 0 ? mesh_ncols_ : mesh_nrows_;
+  }
+
+  int64_t CoreOnLine(int direction, int64_t line, int64_t position) const {
+    return direction == 0 ? line * mesh_ncols_ + position
+                          : position * mesh_ncols_ + line;
+  }
+
+  void CheckLineWithinExtent(int direction, int64_t line) const {
+    ICHECK_LT(CoreOnLine(direction, line, GetLineSize(direction) - 1),
+              core_extent_)
+        << "T.comm.put requires every core in its communication line";
+  }
+
+  void ValidateStaticLine(int direction, int64_t line) {
+    CheckLineWithinExtent(direction, line);
+    int64_t first = CoreOnLine(direction, line, 0);
+    auto check_uniform = [&](const PrimExpr &expr, const char *description) {
+      auto report = [&] {
+        return std::string("Static T.comm.put ") + description +
+               " must be uniform across each communication line; mismatch on " +
+               (direction == 0 ? "row " : "column ") + std::to_string(line);
+      };
+      ICHECK(SideEffect(expr) <= CallEffectKind::kPure) << report();
+      PrimExpr reference = AtCore(expr, first);
+      for (int64_t position = 1; position < GetLineSize(direction);
+           ++position) {
+        PrimExpr other = AtCore(expr, CoreOnLine(direction, line, position));
+        ICHECK(StructuralEqual()(reference, other) ||
+               analyzer_.CanProveEqual(reference, other))
+            << report();
+      }
+    };
+    check_uniform(ResolveLets(execution_predicate_), "execution predicate");
+    for (const PrimExpr &bound : loop_bounds_) {
+      check_uniform(bound, "loop bounds and conditions");
+    }
   }
 
   arith::Analyzer analyzer_;
@@ -306,6 +360,7 @@ private:
   int64_t mesh_ncols_ = 0;
   int control_depth_ = 0;
   PrimExpr execution_predicate_ = Bool(true);
+  std::vector<PrimExpr> loop_bounds_;
   std::unordered_map<const VarNode *, PrimExpr> let_bindings_;
 };
 
@@ -314,7 +369,7 @@ private:
 tvm::transform::Pass ValidateDynamicCommPutRoutes() {
   auto pass_func = [](PrimFunc func, const IRModule &,
                       const PassContext &) -> PrimFunc {
-    return ValidateDynamicCommPutMutator::Run(std::move(func));
+    return ValidateCommPutMutator::Run(std::move(func));
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.ValidateDynamicCommPutRoutes",
                             {});

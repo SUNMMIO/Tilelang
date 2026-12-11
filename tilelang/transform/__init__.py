@@ -155,7 +155,7 @@ def ValidateTileViewRegions():
 
 
 def ValidateDynamicCommPutRoutes():
-    """Validate dynamic Sunmmio put routes and their participants."""
+    """Validate Sunmmio put participation and resolve dynamic routes."""
     return _ffi_api.ValidateDynamicCommPutRoutes()  # type: ignore
 
 
