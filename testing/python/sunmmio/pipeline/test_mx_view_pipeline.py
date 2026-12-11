@@ -330,7 +330,6 @@ def compile_pipeline(kernel, mode, tmp_path, monkeypatch, *, check_plan=None, ch
         "TL_SUNMMIO_PIPELINE_GRAPH_JSON" if mode == "greedy" else "TL_SUNMMIO_ILP_PROBLEM_JSON",
         str(problem_path),
     )
-    monkeypatch.setenv("HIGHS_THREADS", "2")
     plans = []
 
     @tvm.instrument.pass_instrument
