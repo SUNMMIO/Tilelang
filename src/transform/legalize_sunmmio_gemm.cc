@@ -251,12 +251,8 @@ class CanonicalizeFinalOut : public StmtExprMutator {
 private:
   PrimExpr VisitExpr_(const CallNode *call) final {
     if (GemmPyHasFinalOut(call)) {
-      const PrimExpr &write_final_out = call->args[kGemmPyArgWriteFinalOut];
-      if (SideEffect(write_final_out) <= CallEffectKind::kPure &&
-          analyzer_.CanProve(Not(write_final_out))) {
-        Array<PrimExpr> args = call->args;
-        args.resize(kGemmPyArgFinalOut);
-        return Call(call->dtype, call->op, args, call->annotations, call->span);
+      if (auto ordinary = FoldDisabledGemmFinalOut(call, &analyzer_)) {
+        return ordinary.value();
       }
       BufferRegion output =
           NormalizeToBufferRegion(call->args[kGemmPyArgFinalOut]);

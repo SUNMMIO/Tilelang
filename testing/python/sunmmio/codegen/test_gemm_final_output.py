@@ -162,7 +162,7 @@ def test_gemm_final_output_preserves_activation_staging_source(tmp_path):
 
 
 @target("Sunmmio")
-def gemm_reuses_final_output_as_activation(use_view):
+def gemm_reuses_final_output_as_activation(use_view, write_final_out=True):
     shape = (32, 32)
     placement = T.placement.replicated()
     layout = make_zz_layout(shape)
@@ -183,7 +183,7 @@ def gemm_reuses_final_output_as_activation(use_view):
             T.copy(A, activation)
             T.copy(B, weight)
             T.gemm(reused, weight, acc, clear_accum=True)
-            T.gemm(activation, weight, acc, clear_accum=False, final_out=reused, write_final_out=True)
+            T.gemm(activation, weight, acc, clear_accum=False, final_out=reused, write_final_out=write_final_out)
             if use_view:
                 view = T.decl_buffer(shape, T.bfloat16, data=reused.data, scope="shared")
                 T.gemm(view, weight, result, clear_accum=True)
@@ -218,6 +218,16 @@ def test_gemm_infers_rsram_for_reused_final_output(tmp_path, mode, use_view):
         assert storage[before.group(1)] == storage[after.group(1)] == output
         assert before.start() < first.start() < final.start() < after.start() < last.start()
         assert re.search(r"^\s*suvm\.sync [^\n]*\btc\b", src[final.end() : after.start()], re.M)
+
+
+def test_disabled_final_output_preserves_activation_scope(tmp_path):
+    src = _lower_to_llvm(gemm_reuses_final_output_as_activation(False, write_final_out=False), tmp_path)
+    storage = _view_storage(src)
+    mmas = list(MMA.finditer(src))
+    assert len(mmas) == 6
+    # The first and last GEMMs read the same activation allocation.
+    assert storage[mmas[0].group(2)] == storage[mmas[4].group(2)]
+    assert storage[mmas[0].group(2)] != storage[mmas[2].group(2)]
 
 
 @target("Sunmmio")

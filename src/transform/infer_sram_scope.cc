@@ -91,7 +91,7 @@ public:
     auto *fptr = f.CopyOnWrite();
 
     // Phase 1 collects buffer usage info and initial scope decisions from the
-    // original IR without rewriting it.
+    // original IR and removes statically disabled GEMM writebacks.
     substituter.phase_ = Phase::kCollectInfo;
     fptr->body = substituter.VisitStmt(f->body);
 
@@ -407,7 +407,7 @@ private:
         {operand_key, MakeRegionExpr(transfer_buffer, transfer_region, 1)});
   }
 
-  void CollectGemmScopes(const CallNode *call) {
+  Stmt CollectGemmScopes(const EvaluateNode *stmt, const CallNode *call) {
     CollectOperandScope(NormalizeToBufferRegion(call->args[0]),
                         kSunmmioScopeASRAM);
     CollectOperandScope(NormalizeToBufferRegion(call->args[1]),
@@ -431,12 +431,16 @@ private:
                         }))
           << "T.gemm final_out shape must match C: C=" << c_shape
           << ", final_out=" << out_shape;
+      if (auto ordinary = FoldDisabledGemmFinalOut(call, analyzer_)) {
+        return Evaluate(ordinary.value(), stmt->span);
+      }
       CollectOperandScope(out_region, kSunmmioScopeRSRAM);
       const Buffer &buffer = out_region->buffer;
       if (buffer.scope() == "shared" || buffer.scope() == "shared.dyn") {
         PinFinalOutputToRsram(buffer);
       }
     }
+    return tvm::ffi::GetRef<Stmt>(stmt);
   }
 
   Stmt ResolveGemmConflicts(const CallNode *call) {
@@ -504,8 +508,7 @@ private:
       if (const auto *call = op->value.as<CallNode>()) {
         if (call->op.same_as(Op::Get("tl.tileop.gemm")) ||
             call->op.same_as(Op::Get("tl.tileop.gemm_py"))) {
-          CollectGemmScopes(call);
-          return tvm::ffi::GetRef<Stmt>(op);
+          return CollectGemmScopes(op, call);
         }
       }
     }
