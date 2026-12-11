@@ -42,7 +42,7 @@ def NormalizeMXViews(validate=False):
 
 
 def CheckMXViewPipeline():
-    """Reject automatic pipelining of MX view storage."""
+    """Validate the supported MX view pipeline configurations."""
     return _ffi_api.CheckMXViewPipeline()
 
 

@@ -3,6 +3,7 @@
 
 #include "../../op/builtin.h"
 #include "../../op/utils.h"
+#include "../../target/sunmmio_utils.h"
 #include "tvm/ir/expr.h"
 #include "tvm/runtime/logging.h"
 #include "tvm/tir/buffer.h"
@@ -261,6 +262,10 @@ public:
       read_buffer_regions_.insert(NormalizeToBufferRegion(call->args[2]));
 
       write_buffer_regions_.insert(NormalizeToBufferRegion(call->args[2]));
+      if (MmaSunmmioHasFinalOut(call)) {
+        write_buffer_regions_.insert(
+            NormalizeToBufferRegion(call->args[kMmaSunmmioArgFinalOut]));
+      }
     } else {
       auto [read_regions, write_regions] = buffer_region_collector(op->value);
       for (auto it : read_regions) {

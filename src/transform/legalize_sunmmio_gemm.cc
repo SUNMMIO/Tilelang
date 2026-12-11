@@ -227,26 +227,57 @@ Call ReissueWriter(const CallNode *writer, Array<PrimExpr> args, int offset) {
   return Call(writer->dtype, Downcast<Op>(writer->op), args, annotations);
 }
 
-// Clone a Gemm/GemmPy Call, setting the accOffsetByte positional arg
-// (index 19 — appended after cCoords at 17/18). The Gemm and GemmPy
-// constructors both read args[19] as accOffsetByte_ when present,
-// defaulting to 0 otherwise.
-Call CloneGemmCallWithAccOffset(const CallNode *call, int acc_offset_byte) {
-  constexpr int kAccOffsetArgIndex = 19;
-  Array<PrimExpr> new_args;
-  new_args.reserve(std::max<size_t>(call->args.size(), kAccOffsetArgIndex + 1));
-  for (size_t i = 0; i < call->args.size() && i < kAccOffsetArgIndex; ++i) {
-    new_args.push_back(call->args[i]);
-  }
-  while (static_cast<int>(new_args.size()) < kAccOffsetArgIndex) {
+// Clone a GEMM for the second activation stripe. The accumulator and final
+// output use the same row stripe, with independent offsets in bytes.
+Call CloneGemmCallForSecondStripe(const CallNode *call, Target target,
+                                  DataType c_dtype) {
+  Array<PrimExpr> new_args = call->args;
+  while (new_args.size() <= kGemmPyArgAccOffset) {
     new_args.push_back(IntImm(DataType::Int(32), 0));
   }
-  new_args.push_back(IntImm(DataType::Int(32), acc_offset_byte));
-  for (size_t i = kAccOffsetArgIndex + 1; i < call->args.size(); ++i) {
-    new_args.push_back(call->args[i]);
+  new_args.Set(
+      kGemmPyArgAccOffset,
+      IntImm(DataType::Int(32), ComputeAccOffsetBytes(target, c_dtype)));
+  if (GemmPyHasFinalOut(call)) {
+    auto out_region = NormalizeToBufferRegion(call->args[kGemmPyArgFinalOut]);
+    int out_offset = ComputeAccOffsetBytes(target, out_region->buffer->dtype);
+    new_args.Set(kGemmPyArgFinalOutOffset,
+                 IntImm(DataType::Int(32), out_offset));
   }
   return Call(call->dtype, Downcast<Op>(call->op), new_args, call->annotations);
 }
+
+class CanonicalizeFinalOut : public StmtExprMutator {
+private:
+  PrimExpr VisitExpr_(const CallNode *call) final {
+    if (GemmPyHasFinalOut(call)) {
+      const PrimExpr &write_final_out = call->args[kGemmPyArgWriteFinalOut];
+      if (SideEffect(write_final_out) <= CallEffectKind::kPure &&
+          analyzer_.CanProve(Not(write_final_out))) {
+        Array<PrimExpr> args = call->args;
+        args.resize(kGemmPyArgFinalOut);
+        return Call(call->dtype, call->op, args, call->annotations, call->span);
+      }
+      BufferRegion output =
+          NormalizeToBufferRegion(call->args[kGemmPyArgFinalOut]);
+      const auto &shape = output->buffer->shape;
+      const bool covers_entire_buffer = std::equal(
+          output->region.begin(), output->region.end(), shape.begin(),
+          shape.end(), [&](const Range &range, const PrimExpr &extent) {
+            return analyzer_.CanProveEqual(range->min, 0) &&
+                   analyzer_.CanProveEqual(range->extent, extent);
+          });
+      ICHECK(covers_entire_buffer)
+          << "T.gemm final_out must cover its entire buffer. Use a separate "
+             "full output tile. Got region "
+          << output->region << " for " << output->buffer->name << " with shape "
+          << shape;
+    }
+    return StmtExprMutator::VisitExpr_(call);
+  }
+
+  arith::Analyzer analyzer_;
+};
 
 bool IsHardwareBatchedRegion(const PrimExpr &region_expr) {
   BufferRegion region = NormalizeToBufferRegion(region_expr);
@@ -772,6 +803,8 @@ bool CallMayWriteSource(const CallNode *call, const BufferNode *source) {
            (node->mbar_.defined() && writes(node->mbar_->buffer));
   if (const auto *node = tile_op.as<GemmPyNode>())
     return writes(node->c_) ||
+           (node->finalOutRegion_.defined() && !is_zero(node->writeFinalOut_) &&
+            writes(node->finalOutRegion_->buffer)) ||
            (node->mbar_.defined() && writes(node->mbar_->buffer));
   if (const auto *node = tile_op.as<GemmSPNode>())
     return writes(node->c_);
@@ -922,8 +955,19 @@ bool CallReadsStorage(const CallNode *call, const BufferNode *buffer,
     }
     return ExprUsesStorage(arg, buffer);
   };
-  auto trailing_args_read = [&](size_t start) {
+  auto trailing_args_read = [&](size_t start, std::optional<size_t> write_arg =
+                                                  std::nullopt) {
     for (size_t i = start; i < call->args.size(); ++i) {
+      if (write_arg == i) {
+        auto region = NormalizeToBufferRegion(call->args[i]);
+        for (const Range &range : region->region) {
+          if (ExprUsesStorage(range->min, buffer) ||
+              ExprUsesStorage(range->extent, buffer)) {
+            return true;
+          }
+        }
+        continue;
+      }
       if (arg_reads(i))
         return true;
     }
@@ -947,6 +991,8 @@ bool CallReadsStorage(const CallNode *call, const BufferNode *buffer,
     // args[9] for both frontends; a dynamic value is conservatively a read.
     if (arg_reads(2) && (call->args.size() <= 9 || !is_one(call->args[9])))
       return true;
+    if (GemmPyHasFinalOut(call))
+      return trailing_args_read(3, kGemmPyArgFinalOut);
     return trailing_args_read(3);
   }
 
@@ -1208,10 +1254,9 @@ private:
         out.push_back(Evaluate(ReissueWriter(AsEvaluatedCall(gather),
                                              AsEvaluatedCall(gather)->args,
                                              cfg_.asram_bank_stripe_bytes)));
-        out.push_back(IfThenElse(
-            guard->condition,
-            Evaluate(CloneGemmCallWithAccOffset(
-                first.get(), ComputeAccOffsetBytes(target_, info->c_dtype)))));
+        out.push_back(IfThenElse(guard->condition,
+                                 Evaluate(CloneGemmCallForSecondStripe(
+                                     first.get(), target_, info->c_dtype))));
         ++i;
         continue;
       }
@@ -1471,7 +1516,7 @@ private:
 // If every gemm in `consumers` is a consecutive run of siblings within one
 // SeqStmt, return them in program order; otherwise std::nullopt.
 //
-// Adjacency is the whole groupability test. In the grouped emit
+// In the grouped emit
 // [G1..Gn, W', G1'..Gn'] each gemm pair touches only its own C accumulator
 // (pass-1 / pass-2 write disjoint stripe rows), so nothing between the
 // pairs observes a half-formed C. Requiring the gemms to be strictly
@@ -1492,6 +1537,13 @@ FindGroupableRun(const Stmt &body,
     for (int i = 0; i < static_cast<int>(seq->seq.size()); ++i) {
       const CallNode *call = AsEvaluatedCall(seq->seq[i]);
       if (call != nullptr && consumers.count(call)) {
+        // The ordinary group rule assumes each GEMM only updates its C
+        // stripes. Keep conditional stores and predicates ordered with
+        // respect to other GEMMs until their independence can be established.
+        if (GemmPyHasFinalOut(call)) {
+          conflict = true;
+          return;
+        }
         hits.emplace_back(i, call);
       }
     }
@@ -2101,9 +2153,9 @@ private:
       out->push_back(Evaluate(CloneWriter(entry.writer, /*offset=*/stripe)));
     }
 
-    // pass-2: cloned gemm carrying accOffsetByte.
-    int acc_off = ComputeAccOffsetBytes(target_, entry.c_dtype);
-    out->push_back(Evaluate(CloneGemmCallWithAccOffset(entry.gemm, acc_off)));
+    // pass-2: cloned GEMM with the second-stripe offsets.
+    out->push_back(Evaluate(
+        CloneGemmCallForSecondStripe(entry.gemm, target_, entry.c_dtype)));
 
     if (entry.restore_after) {
       EmitStripeZeroRestore(entry, out);
@@ -2136,8 +2188,8 @@ private:
       const CallNode *g = entry.group_gemms[j];
       auto info = GetBf16AsramGemmInfo(g, cfg_);
       ICHECK(info.has_value());
-      int acc_off = ComputeAccOffsetBytes(target_, info->c_dtype);
-      out->push_back(Evaluate(CloneGemmCallWithAccOffset(g, acc_off)));
+      out->push_back(
+          Evaluate(CloneGemmCallForSecondStripe(g, target_, info->c_dtype)));
     }
     if (entry.restore_after) {
       EmitStripeZeroRestore(entry, out);
@@ -2194,7 +2246,9 @@ PrimFunc Run(PrimFunc f, bool twice) {
   SunmmioTileProcessorConfig cfg =
       GetSunmmioTileProcessorConfig(target.value());
 
-  Stmt body = f->body;
+  // Drop disabled writes and validate active output regions before grouping
+  // GEMMs and forming physical tile views.
+  Stmt body = CanonicalizeFinalOut()(f->body);
   auto original_gemms = Bf16AsramOperandFlow::Analyze(body, cfg);
   if (!original_gemms.empty()) {
     // Select the reaching A/B broadcasts before guarded Put expansion marks

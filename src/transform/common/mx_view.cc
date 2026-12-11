@@ -5,6 +5,7 @@
 #include "../../op/utils.h"
 #include "../../target/sunmmio_utils.h"
 #include "attr.h"
+#include <algorithm>
 #include <tvm/ffi/reflection/accessor.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/tir/analysis.h>
@@ -783,29 +784,84 @@ void CheckMXViewPipeline(const PrimFunc &func) {
   auto views = CollectMXViews(func->body);
   if (views.empty())
     return;
-  std::unordered_set<const VarNode *> storage;
+  std::unordered_map<const VarNode *, const MXViewInfo *> storage;
   for (const auto &[var, view] : views) {
-    storage.insert(var);
-    storage.insert(view.parent->data.get());
+    storage.emplace(var, &view);
+    storage.emplace(view.parent->data.get(), &view);
   }
   PostOrderVisit(func->body, [&](const ObjectRef &obj) {
     const auto *loop = obj.as<ForNode>();
-    if (!loop || !loop->annotations.count("num_stages"))
+    if (!loop)
       return;
-    if (auto stages = loop->annotations.at("num_stages").as<IntImm>();
-        stages && stages.value()->value <= 0)
+    auto annotation = loop->annotations.Get("num_stages");
+    if (!annotation)
       return;
-    bool touches = false;
+    int stages = Downcast<IntImm>(annotation.value())->value;
+    if (stages <= 0)
+      return;
+    bool guarded_body = false;
+    Stmt body = loop->body;
+    while (true) {
+      if (const auto *block = body.as<BlockRealizeNode>()) {
+        guarded_body |= !is_one(block->predicate);
+        body = block->block->body;
+      } else if (const auto *let = body.as<LetStmtNode>()) {
+        body = let->body;
+      } else if (const auto *decl = body.as<DeclBufferNode>()) {
+        body = decl->body;
+      } else if (const auto *attr = body.as<AttrStmtNode>()) {
+        body = attr->body;
+      } else {
+        guarded_body |= body.as<IfThenElseNode>() != nullptr;
+        break;
+      }
+    }
+    std::unordered_set<const VarNode *> allocations_inside_loop;
     PostOrderVisit(loop->body, [&](const ObjectRef &node) {
-      if (const auto *v = node.as<VarNode>())
-        touches |= storage.count(v) != 0;
-      if (const auto *l = node.as<BufferLoadNode>())
-        touches |= storage.count(l->buffer->data.get()) != 0;
-      if (const auto *s = node.as<BufferStoreNode>())
-        touches |= storage.count(s->buffer->data.get()) != 0;
+      if (const auto *block = node.as<BlockNode>()) {
+        for (const Buffer &buffer : block->alloc_buffers)
+          allocations_inside_loop.insert(buffer->data.get());
+      }
     });
-    ICHECK(!touches) << "MX views and their parent storage do not support "
-                        "automatic pipelining";
+    std::unordered_set<const VarNode *> checked;
+    PostOrderVisit(loop->body, [&](const ObjectRef &node) {
+      const VarNode *data = nullptr;
+      if (const auto *load = node.as<BufferLoadNode>())
+        data = load->buffer->data.get();
+      if (const auto *store = node.as<BufferStoreNode>())
+        data = store->buffer->data.get();
+      auto view = storage.find(data);
+      if (view == storage.end())
+        return;
+      const MXViewInfo &info = *view->second;
+      const Buffer &parent = info.parent;
+      if (!checked.insert(parent->data.get()).second)
+        return;
+      ICHECK(!guarded_body) << "MX view pipeline for '" << parent->name
+                            << "' cannot schedule a guarded loop body";
+      ICHECK_EQ(stages, 2) << "MX view pipeline for '" << parent->name
+                           << "' requires num_stages=2";
+      ICHECK(!allocations_inside_loop.count(parent->data.get()))
+          << "MX view pipeline for '" << parent->name
+          << "' requires the parent allocation to enclose the pipeline loop";
+      ICHECK(parent.scope() == "shared.rsram" && parent->shape.size() == 2 &&
+             std::all_of(parent->shape.begin(), parent->shape.end(),
+                         [](const PrimExpr &extent) {
+                           const auto *imm = extent.as<IntImmNode>();
+                           return imm && imm->value > 0;
+                         }) &&
+             (sunmmio::IsMXDType(parent->dtype) && parent->dtype.bits() == 8))
+          << "MX view pipeline for '" << parent->name
+          << "' requires a static rank-2 RSRAM MXFP8 parent";
+      auto layout = info.binding->annotations.Get(kMXParentLayout);
+      auto analysis =
+          layout ? sunmmio::AnalyzeMXLayout(Downcast<Layout>(layout.value()),
+                                            parent->dtype)
+                 : std::nullopt;
+      ICHECK(analysis && analysis->kind == sunmmio::MXLayoutKind::kMXZZ)
+          << "MX view pipeline for '" << parent->name
+          << "' requires MXZZ layout";
+    });
   });
 }
 

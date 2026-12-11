@@ -24,8 +24,10 @@ def mx_view(mx: tir.Buffer) -> tuple[tir.Buffer, tir.Buffer]:
     standalone scalar access is unsupported.
 
     Supports static rank-2 MXFP4/MXFP8 parents with MXZZ, MXZNZ, or MX
-    row-major layout. Declare views once per parent allocation. Automatic
-    pipelining involving the parent or its fields is unsupported.
+    row-major layout. Declare views once per parent allocation. Greedy and
+    ILP support two-stage automatic pipelining for static rank-2 local MXFP8
+    parents with MXZZ layout. Allocate the parent outside the pipelined loop
+    and initialize any loop-invariant field before the loop.
     """
     if not isinstance(mx, tir.Buffer):
         raise TypeError("T.mx_view expects a complete allocated MX Buffer")

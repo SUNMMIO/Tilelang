@@ -9,6 +9,8 @@ beta software, minor releases may still contain explicitly documented compatibil
 
 ### Added
 
+- SunMMIO A4E GEMM v2 supports FP32 accumulation with direct BF16 writeback to
+  a separate output tile through `final_out` and `write_final_out`.
 - SunMMIO frontend and SUVM code generation for NPU-IR 0.1.5 device library
   operations: `T.topk`, `T.exp_refined`, `T.log_refined`,
   `T.reciprocal_refined`, and `T.rsqrt_refined`.

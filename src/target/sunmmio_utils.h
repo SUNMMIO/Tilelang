@@ -6,6 +6,7 @@
 #ifndef TVM_TL_TARGET_SUNMMIO_UTILS_H_
 #define TVM_TL_TARGET_SUNMMIO_UTILS_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -47,6 +48,21 @@ constexpr const char *kAttrSrcOffsetByte = "src_offset_byte";
 // legalization pass sets this field on the cloned second-pass Gemm to
 // select the second stripe-parity's starting row in the RSRAM accumulator.
 constexpr const char *kFieldAccOffsetByte = "accOffsetByte";
+
+// tl.mma_sunmmio keeps its original operands and optionally appends the
+// final output region, its write predicate, and its stripe byte offset.
+constexpr std::size_t kMmaSunmmioArgCount = 7;
+constexpr std::size_t kMmaSunmmioArgFinalOut = 7;
+constexpr std::size_t kMmaSunmmioArgWriteFinalOut = 8;
+constexpr std::size_t kMmaSunmmioArgFinalOutOffset = 9;
+constexpr std::size_t kMmaSunmmioFinalOutArgCount = 10;
+
+inline bool MmaSunmmioHasFinalOut(const tir::CallNode *call) {
+  const auto count = call->args.size();
+  ICHECK(count == kMmaSunmmioArgCount || count == kMmaSunmmioFinalOutArgCount)
+      << "Invalid tl.mma_sunmmio operand count: " << count;
+  return count == kMmaSunmmioFinalOutArgCount;
+}
 
 struct SunmmioTileProcessorConfig {
   int register_bits;
