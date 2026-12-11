@@ -4341,6 +4341,28 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     }
     if (const auto *call = expr.as<CallNode>()) {
       const auto *op_node = call->op.as<OpNode>();
+      if (op_node && op_node->name == "tl.sunmmio_slide_block") {
+        int64_t lanes = Downcast<IntImm>(call->args.back())->value;
+        auto complete_row = [&](SunMMIOValue value) {
+          // Full-row forwarding can bind a constant/scalar producer, including
+          // one folded to a scalar after fusion. Materialize its lane values;
+          // do not treat a partial vector as a scalar broadcast.
+          if (value.type.kind == SunMMIOType::Kind::kScalar) {
+            return builder_->TileFill(NewValueName(), value,
+                                      MakeTileType(value.dtype, {lanes}),
+                                      value.dtype);
+          }
+          ICHECK(ExtractStaticShape(value.type) == std::vector<int64_t>{lanes})
+              << "slide block must lower to its complete column interval";
+          return value;
+        };
+        auto current =
+            complete_row(lower_expr(call->args[0], state, std::nullopt));
+        std::optional<SunMMIOValue> next;
+        if (call->args.size() == 3)
+          next = complete_row(lower_expr(call->args[1], state, std::nullopt));
+        return EmitSlideBlock(current, next, lanes);
+      }
       if (op_node && op_node->name == "tl.infinity") {
         ICHECK_EQ(call->args.size(), 1U)
             << "tl.infinity expects one dtype argument";
@@ -5242,7 +5264,7 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
             DataType::Int(32));
         std::vector<SunMMIOValue> live_out_values =
             collect_tile_live_out_values(state);
-        std::string iv = "%" + loop->loop_var->name_hint;
+        std::string iv = NewValueName();
         builder_->BeginFor(iv, min, upper, step, loop->annotations,
                            live_out_values);
         EnterScope();
@@ -5482,7 +5504,7 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         NewValueName(), BinaryOp::kAdd, ArithmeticFlavor::kIndex, min, extent,
         SunMMIOType{SunMMIOType::Kind::kIndex, DataType::Int(32), 1, {}},
         DataType::Int(32));
-    std::string iv = "%" + loop->loop_var->name_hint;
+    std::string iv = NewValueName();
     std::vector<SunMMIOValue> live_out_values =
         collect_tile_live_out_values(state);
     if (!live_out_values.empty()) {

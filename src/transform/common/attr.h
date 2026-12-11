@@ -31,6 +31,7 @@ constexpr const char *kTileDomain = "tile.domain";
 constexpr const char *kTileLoopStage = "tile.loop_stage";
 // Requests a backend unroll count for the outermost materialized loop of a
 // T.Tiles scope. The frontend restricts the supported tuning factors.
+constexpr const char *kSunmmioCarrierAccess = "sunmmio.carrier_access";
 constexpr const char *kTileLoopUnroll = "tile.loop_unroll";
 
 // ---- these attrs will be added / normalized by legalize_tiles_loop pass ----

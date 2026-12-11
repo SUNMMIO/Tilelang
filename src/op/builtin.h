@@ -332,6 +332,11 @@ TVM_DLL const Op &sunmmio_layout_transform();
  * tl.sunmmio_transpose(src_region, dst_region[, odma_unit])
  */
 TVM_DLL const Op &sunmmio_transpose();
+TVM_DLL const Op &sunmmio_slide_block();
+TVM_DLL const Op &sunmmio_slide_region();
+TVM_DLL const Op &sunmmio_slide_window();
+TVM_DLL const Op &sunmmio_pack_even();
+TVM_DLL const Op &sunmmio_pack_odd();
 
 // Forward FP32 scan of complete contiguous rank-1 RSRAM buffers.
 // Kept opaque until codegen so scan stages remain tile SSA values.

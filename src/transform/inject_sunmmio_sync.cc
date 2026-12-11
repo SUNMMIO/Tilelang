@@ -1009,6 +1009,33 @@ private:
       }
       return true;
     }
+    if (call->op.same_as(sunmmio_slide_window())) {
+      ICHECK_EQ((call->args.size() - 1) % 4, 0U);
+      for (size_t i = 0; i < call->args.size(); i = i == 0 ? 1 : i + 4) {
+        CollectRegionArgumentLoads(call, {i}, argument_loads);
+        accesses->push_back(
+            MakeRegionAccess(NormalizeToBufferRegion(call->args[i]), i == 0,
+                             i == 0 ? AccessProducerKind::kTileStore
+                                    : AccessProducerKind::kTileLoad,
+                             kTileMemoryUnits));
+      }
+      return true;
+    }
+    if (call->op.same_as(sunmmio_slide_region()) ||
+        call->op.same_as(sunmmio_pack_even()) ||
+        call->op.same_as(sunmmio_pack_odd())) {
+      if (call->args.size() == 3)
+        CollectRegionArgumentLoads(call, {0, 1, 2}, argument_loads);
+      else
+        CollectRegionArgumentLoads(call, {0, 1}, argument_loads);
+      for (size_t i = 0; i < call->args.size(); ++i)
+        accesses->push_back(
+            MakeRegionAccess(NormalizeToBufferRegion(call->args[i]), i == 0,
+                             i == 0 ? AccessProducerKind::kTileStore
+                                    : AccessProducerKind::kTileLoad,
+                             kTileMemoryUnits));
+      return true;
+    }
     bool is_pack = call->op.same_as(mx_pack());
     bool is_unpack = call->op.same_as(mx_unpack());
     if (!is_pack && !is_unpack) {
@@ -1293,6 +1320,11 @@ private:
   }
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == attr::kSunmmioCarrierAccess) {
+      auto entry = DrainPending();
+      Stmt body = VisitStmt(op->body);
+      return PrependSync(AppendSync(std::move(body), DrainPending()), entry);
+    }
     std::vector<UnitAccess> accesses;
     CollectTileLoads(op->value, &accesses);
     SunmmioSyncUnits required = ProcessAccesses(accesses);
