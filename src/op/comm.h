@@ -20,7 +20,16 @@ constexpr const char *kCommBarrierMaskAttr = "tl.comm_barrier_mask";
 constexpr const char *kCommBarrierCandidateMasksAttr =
     "tl.comm_barrier_candidate_masks";
 constexpr const char *kCommMcastBatchEndAttr = "tl.comm_mcast_batch_end";
+// Local unit waits that InjectSunmmioSync proved can follow this multicast.
+constexpr const char *kCommMcastDeferredSyncAttr =
+    "tl.comm_mcast_deferred_sync";
+// A preceding multicast shares this broadcast's pre-barrier. The value is
+// the other link in the preceding batch, or zero for a single-link batch.
+constexpr const char *kCommSharedMcastBarrierAttr =
+    "tl.comm_shared_mcast_barrier";
 constexpr const char *kCommPutRecvMaskAttr = "tl.comm_put_recv_mask";
+// A put broadcast completes its entire communication-line protocol inline.
+constexpr const char *kCommPutBroadcastAttr = "tl.comm_put_broadcast";
 constexpr const char *kAttrAllowRank3Multicast =
     "tl.allow_rank3_allreduce_multicast";
 
@@ -34,7 +43,7 @@ enum BroadcastArg : int {
   kBroadcastArgSendMask = 3,        // i64 direction-local destinations
   kBroadcastArgRecvMask = 4,        // i64 direction-local sources
   kBroadcastArgLaneMask = 5,        // i64 physical lines; -1 means all
-  kBroadcastArgBarrierPeerMask = 6, // receiver set used by barrier planning
+  kBroadcastArgBarrierPeerMask = 6, // direction-local barrier peers
   kBroadcastArgSrcOffsetByte = 7,   // source-pointer byte offset
   kBroadcastArgCount = 8,   // fixed args before optional src_core/metadata
   kBroadcastArgSrcCore = 8, // optional; barrier-planning provenance
