@@ -574,7 +574,14 @@ private:
                                "only targets legalized tile loops."
                              : "");
         Stmt fallback = StripTileLoopAnnotations(loop);
-        if (domain.size() == 1) {
+        if (domain.size() == 1 &&
+            std::any_of(accesses.begin(), accesses.end(),
+                        [](const BufferAccessRecord &access) {
+                          DataType dtype = access.buffer->dtype;
+                          return access.is_store &&
+                                 (dtype == DataType::BFloat(16) ||
+                                  dtype == DataType::Float(32));
+                        })) {
           For candidate = Downcast<For>(fallback);
           candidate.CopyOnWrite()->annotations.Set(attr::kScalarTileReuse,
                                                    Integer(1));
