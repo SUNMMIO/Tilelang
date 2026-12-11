@@ -152,6 +152,19 @@ def test_world_size_partitions_the_jit_cache_and_rank_shape():
     assert _as_int_tuple(world_four.attrs["tensor_meta"]["A"]["rank_shape"]) == (5, 32)
 
 
+def test_eager_world_size_preserves_defaults_and_specialization():
+    @tilelang.jit(target="sunmmio")
+    def kernel(A, world_size: int = 2):
+        A: T.Tensor((world_size * 32,), T.int32)
+        with T.Kernel():
+            T.evaluate(A[0])
+
+    for kwargs, world_size in (({}, 2), ({"world_size": 4}, 4), ({}, 2)):
+        func = kernel.get_tir(**kwargs)
+        assert int(func.attrs["tl.dist.world_size"]) == world_size
+        assert _as_int_tuple(func.buffer_map[func.params[0]].shape) == (world_size * 32,)
+
+
 def test_world_size_builtin_defaults_to_one_without_compile_context():
     assert int(T.dist.world_size()) == 1
 

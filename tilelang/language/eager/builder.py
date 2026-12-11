@@ -1248,11 +1248,12 @@ class TirTemplate(Generic[_P, _T]):
             return self.prim_func
         values = self._parse_phase2_key(**given_tensor_args, **kwargs)
         subs = {name.orig_name: value for name, value in zip(self.matcher, values)}
-        builder = Builder()
-        builder.eager_jit = "phase2"
-        builder.eager_jit_subs = subs
-        with _dist_world_context_from_arguments(kwargs), builder.prim_func(self.name):
-            builder.instantiate_body(self.ir_gen)(**tensor_args, **kwargs)
+        with _dist_world_context_from_arguments(kwargs):
+            builder = Builder()
+            builder.eager_jit = "phase2"
+            builder.eager_jit_subs = subs
+            with builder.prim_func(self.name):
+                builder.instantiate_body(self.ir_gen)(**tensor_args, **kwargs)
         pf = builder.get()
         pf = builder.attach_metadata(pf)
         if builder.out_idx:
@@ -1291,6 +1292,10 @@ class JITFunc(Generic[_P, _T]):
 
     def _parse_phase1_key(self, *args, **kwargs):
         kwargs.update({k: v for k, v in zip(self.arg_names, args)})
+        if self.mode == "eager" and "world_size" in self.arg_names and "world_size" not in kwargs:
+            parameter = inspect.signature(self.orig_func).parameters["world_size"]
+            if parameter.default is not inspect.Parameter.empty:
+                kwargs["world_size"] = parameter.default
         tensor_args = {}
         for k in self.tensor_args:
             if k in kwargs:
@@ -1343,24 +1348,25 @@ class JITFunc(Generic[_P, _T]):
 
     def _build_tir_template(self, *args, **kwargs) -> TirTemplate[_P, _T]:
         """Build TIR template based on the execution mode."""
-        with _dist_world_context_for_call(self.orig_func, args, kwargs):
-            if self.mode == "lazy":
-                # lazy: function returns PrimFunc directly
+        if self.mode == "lazy":
+            with _dist_world_context_for_call(self.orig_func, args, kwargs):
                 return TirTemplate.from_lazy_style(self.orig_func.__name__, self.orig_func(*args, **kwargs))
-            elif self.mode == "eager":
-                # eager: trace function body through Builder to construct TIR
-                builder = Builder()
-                builder.eager_jit = "phase1"
-                with builder.prim_func(self.orig_func.__name__):
-                    builder.instantiate_body(self.ir_gen)(**self.tensor_args, **kwargs)
-                pf = builder.get()
-                pf = builder.attach_metadata(pf)
-                pf.orig_func = self.orig_func
-                if builder.out_idx:
-                    pf.out_idx_override = builder.out_idx
-                return TirTemplate.create(self.orig_func.__name__, pf, builder.constexpr_var, self.ir_gen)
-            else:
-                raise ValueError(f"Invalid jit mode: {self.mode}, expected 'lazy' or 'eager'")
+        if self.mode != "eager":
+            raise ValueError(f"Invalid jit mode: {self.mode}, expected 'lazy' or 'eager'")
+
+        # Eager template arguments omit tensors and can include T.const values.
+        # Use the compile-time world size without rebinding the Python signature.
+        with _dist_world_context_from_arguments(kwargs):
+            builder = Builder()
+            builder.eager_jit = "phase1"
+            with builder.prim_func(self.orig_func.__name__):
+                builder.instantiate_body(self.ir_gen)(**self.tensor_args, **kwargs)
+        pf = builder.get()
+        pf = builder.attach_metadata(pf)
+        pf.orig_func = self.orig_func
+        if builder.out_idx:
+            pf.out_idx_override = builder.out_idx
+        return TirTemplate.create(self.orig_func.__name__, pf, builder.constexpr_var, self.ir_gen)
 
     def parse_args(self, *args, **kwargs):
         """Parse arguments and return cache key and tensor args."""
