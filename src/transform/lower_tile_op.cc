@@ -130,6 +130,13 @@ public:
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     ICHECK(target.defined()) << "LowerTileOpPass: Require the target attribute";
     substituter.target_ = target.value();
+    if (TargetIsSunmmio(target.value())) {
+      if (auto layouts = f->GetAttr<Map<Buffer, Layout>>(attr::kLayoutMap))
+        substituter.layout_map_ = layouts.value();
+      if (auto layouts =
+              f->GetAttr<Map<Buffer, Layout>>(attr::kGlobalLayoutMap))
+        substituter.global_layout_map_ = layouts.value();
+    }
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = substituter.VisitStmt(f->body);
     fptr->body =
@@ -162,6 +169,8 @@ private:
     for (auto buffer : op->alloc_buffers) {
       buffer_data_to_buffer_.Set(buffer->data, buffer);
     }
+    auto enclosing_layouts = layout_map_;
+    auto enclosing_global_layouts = global_layout_map_;
     Map<Var, Layout> vmap;
     if (op->annotations.count(attr::kLayoutMap)) {
       auto layout_map = op->annotations.at(attr::kLayoutMap)
@@ -186,9 +195,15 @@ private:
     // Read global layout map separately — these are read-only metadata
     // and must NOT be processed through makeBufferWithLayout/Forward.
     if (op->annotations.count(attr::kGlobalLayoutMap)) {
-      global_layout_map_ = op->annotations.at(attr::kGlobalLayoutMap)
-                               .as<Map<Buffer, Layout>>()
-                               .value();
+      auto layouts = op->annotations.at(attr::kGlobalLayoutMap)
+                         .as<Map<Buffer, Layout>>()
+                         .value();
+      if (TargetIsSunmmio(target_)) {
+        for (const auto &[buffer, layout] : layouts)
+          global_layout_map_.Set(buffer, layout);
+      } else {
+        global_layout_map_ = layouts;
+      }
     }
     // Begin a new workspace collection frame for this block scope
     workspace_stack_.emplace_back();
@@ -207,6 +222,10 @@ private:
         block_ptr->alloc_buffers.push_back(buffer);
       }
       workspace_stack_.pop_back();
+    }
+    if (TargetIsSunmmio(target_)) {
+      layout_map_ = enclosing_layouts;
+      global_layout_map_ = enclosing_global_layouts;
     }
     return block;
   }

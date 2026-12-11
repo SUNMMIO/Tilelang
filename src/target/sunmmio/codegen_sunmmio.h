@@ -413,6 +413,9 @@ private:
   void MarkVisitedNodeType(const std::string &type_key);
   void MarkVisitedCallOpFromExpr(const tvm::PrimExpr &expr);
   void MarkVisitedExprRoot(const tvm::PrimExpr &expr);
+  SunMMIOValue EmitSlideBlock(const SunMMIOValue &current,
+                              const std::optional<SunMMIOValue> &next,
+                              int64_t lanes);
   void MarkVisitedExprTree(const tvm::PrimExpr &expr);
   tir::BufferRegion NormalizeRegionTracked(const tvm::PrimExpr &expr);
   bool TryConsumeSunmmioOdmaUnit(const tvm::PrimExpr &expr,
