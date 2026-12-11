@@ -263,7 +263,10 @@ if(USE_SUNMMIO)
     endif()
 
     add_subdirectory(3rdparty/NPU-IR "${TILELANG_NPUIR_BINARY_DIR}" EXCLUDE_FROM_ALL)
-    list(APPEND TILE_LANG_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/NPU-IR/include)
+    list(APPEND TILE_LANG_INCLUDES
+      ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/NPU-IR/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/NPU-IR/third_party/sucomm/include
+    )
     # Generated headers (e.g., from TableGen) will be in the binary directory
     list(APPEND TILE_LANG_INCLUDES ${TILELANG_NPUIR_BINARY_DIR}/include)
     list(APPEND TILE_LANG_INCLUDES ${MLIR_INCLUDE_DIRS})
@@ -292,7 +295,7 @@ endforeach()
 list(INSERT TILE_LANG_INCLUDES 0 ${TVM_INCLUDES})
 
 # Collect source files
-file(GLOB TILE_LANG_SRCS
+file(GLOB TILE_LANG_SRCS CONFIGURE_DEPENDS
   src/*.cc
   src/analysis/*.cc
   src/layout/*.cc
@@ -367,6 +370,7 @@ if(USE_SUNMMIO)
 
   file(GLOB TILE_LANG_SUNMMIO_SRCS
     src/target/sunmmio/codegen_sunmmio.cc
+    src/target/sunmmio/codegen_sunmmio_dist.cc
     src/target/sunmmio/sunmmio_codegen_tiles_loop.cc
     src/target/sunmmio/sunmmio_mlir_builder.cc
     src/target/sunmmio/sunmmio_mlir_context.cc
@@ -376,6 +380,8 @@ if(USE_SUNMMIO)
     src/target/sunmmio/sunmmio_mlir_memory.cc
     src/target/sunmmio/sunmmio_mlir_tile_op.cc
     src/target/sunmmio/sunmmio_mlir_call.cc
+    src/target/sunmmio/sunmmio_mlir_dist.cc
+    src/target/sunmmio/sunmmio_sucomm.cc
     src/target/sunmmio/rt_mod_sunmmio.cc
     src/target/sunmmio/resolve_sunmmio_unit.cc
   )
@@ -621,6 +627,20 @@ if(USE_SUNMMIO)
     list(APPEND TILELANG_NPUIR_TOOL_TARGETS ${_tilelang_npuir_tool})
   endforeach()
   unset(_tilelang_npuir_tool)
+  if(SUNMMIO_TOOLCHAIN AND TARGET npuir-device-lib)
+    get_target_property(_suvm_device_ir npuir-device-lib NPUIR_DEVICE_LIB)
+    set(_suvm_device_product "${CMAKE_BINARY_DIR}/bin/suvm_device.ll")
+    add_custom_command(
+      OUTPUT "${_suvm_device_product}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_suvm_device_ir}" "${_suvm_device_product}"
+      DEPENDS npuir-device-lib "${_suvm_device_ir}"
+      VERBATIM
+    )
+    add_custom_target(tilelang-suvm-device-lib DEPENDS "${_suvm_device_product}")
+    add_dependencies(tilelang tilelang-suvm-device-lib)
+    install(FILES "${_suvm_device_product}" DESTINATION tilelang/bin)
+  endif()
 endif()
 
 if(TARGET MLIRIR)
@@ -632,6 +652,7 @@ if(TARGET MLIRIR)
     MLIRSCFDialect
     MLIRMemRefDialect
     MLIRControlFlowDialect
+    MLIRLLVMDialect
     MLIRAffineDialect
     MLIRVectorDialect
     MLIRLLVMDialect

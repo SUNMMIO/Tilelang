@@ -1,0 +1,142 @@
+"""Multi-rank JIT launch through Sunsim CommGroup.
+
+Compile one kernel for two ranks and submit one argument tuple per chip. The
+tuple at index r supplies the arguments for group[r]. TileLang inserts r at
+the parameter annotated with T.dist.RankId, wherever it appears in the kernel
+signature. Tensor placement describes sharding within each chip's 4x4 mesh.
+
+With the SunMMIO toolchain and Sunsim configured, run the launch example with:
+    python -m pytest -c testing/pytest.ini -q testing/python/sunmmio/jit/test_multi_chip.py -m sunmmio_sunsim
+"""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import tilelang
+import tilelang.language as T
+from tilelang.jit.adapter.sunmmio import SunmmioSunsimKernelAdapter, SunmmioSunsimLibraryGenerator
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def fill_by_rank(world_size: int = 2):
+    @T.prim_func
+    def main(dst: T.MeshTensor((256,), T.placement.replicated(), T.int32), rank_id: T.dist.RankId, bias: T.int32):
+        with T.Kernel():
+            local = T.alloc_shared((256,), T.int32)
+            T.fill(local, rank_id + bias)
+            T.copy(local, dst)
+
+    return main
+
+
+class _GlobalTensor:
+    def __init__(self, device):
+        self.device = device
+
+
+class _CommGroup:
+    def __init__(self, devices=2):
+        self.launches = []
+        self.devices = [SimpleNamespace(compute=SimpleNamespace(launch=self._launcher(rank))) for rank in range(devices)]
+
+    def _launcher(self, rank):
+        def launch(elf, name, *, args):
+            self.launches.append((rank, elf, name, args))
+
+        return launch
+
+    def __len__(self):
+        return len(self.devices)
+
+    def __getitem__(self, rank):
+        return self.devices[rank]
+
+    def run(self, **kwargs):
+        return self.launches, kwargs
+
+
+@pytest.fixture
+def mock_compiled_kernel(monkeypatch):
+    def compile_lib(self):
+        self.artifact = SimpleNamespace(elf_path=Path("kernel.elf"), runtime_kernel_name=self.runtime_kernel_name)
+
+    monkeypatch.setattr(tilelang.env, "TILELANG_DISABLE_CACHE", "1")
+    monkeypatch.setattr(SunmmioSunsimLibraryGenerator, "compile_lib", compile_lib)
+    monkeypatch.setattr(SunmmioSunsimLibraryGenerator, "load_lib", lambda self: None)
+    sunsim = SimpleNamespace(CommGroup=_CommGroup, commgroup=SimpleNamespace(GlobalTensor=_GlobalTensor))
+    monkeypatch.setattr(SunmmioSunsimKernelAdapter, "_import_sunsim", staticmethod(lambda: sunsim))
+    return fill_by_rank.compile(world_size=2)
+
+
+def test_jit_launches_each_chip_in_one_group(mock_compiled_kernel, tmp_path):
+    group = _CommGroup()
+    outputs = [_GlobalTensor(rank) for rank in range(2)]
+    rank_args = [(outputs[0], 10), (outputs[1], 20)]
+    launches, options = mock_compiled_kernel(group=group, rank_args=rank_args, timeout=7, working_dir=str(tmp_path))
+
+    abi = mock_compiled_kernel.adapter.abi
+    assert abi.public_param_names == ("dst", "rank_id", "bias")
+    assert abi.rank_id_index == 1
+    assert [rank for rank, *_ in launches] == [0, 1]
+    for rank, elf, name, args in launches:
+        assert elf == Path("kernel.elf") and name == abi.kernel_name
+        assert dict(zip(abi.device_param_names, args, strict=True)) == {"rank_id": rank, "dst": outputs[rank], "bias": 10 * (rank + 1)}
+    assert options == {"timeout": 7, "working_dir": tmp_path}
+
+
+def test_invalid_multi_chip_arguments_do_not_register_partial_launches(mock_compiled_kernel):
+    group = _CommGroup()
+    output = _GlobalTensor(0)
+    with pytest.raises(ValueError, match="world_size=2"):
+        mock_compiled_kernel(group=group, rank_args=[(output, 10)])
+    with pytest.raises(TypeError, match="chip 1"):
+        mock_compiled_kernel(group=group, rank_args=[(output, 10), (output, 20)])
+    assert group.launches == []
+
+
+@pytest.fixture(params=["fresh", "disk-cache"])
+def sunsim_runtime(request, tmp_path, monkeypatch):
+    from tilelang.cache import _dispatch_map
+    from tilelang.env import CacheState
+
+    sunsim = pytest.importorskip("sunsim")
+    if not hasattr(sunsim, "CommGroup"):
+        pytest.skip("requires sunsim.CommGroup")
+    if request.param == "fresh":
+        monkeypatch.setattr(tilelang.env, "TILELANG_DISABLE_CACHE", "1")
+        return sunsim
+
+    monkeypatch.setattr(tilelang.env, "TILELANG_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(tilelang.env, "TILELANG_DISABLE_CACHE", "0")
+    monkeypatch.setattr(CacheState, "_enabled", True)
+    monkeypatch.setattr(_dispatch_map["sunmmio_sunsim"], "_memory_cache", {})
+    fill_by_rank.compile(world_size=2)
+    _dispatch_map["sunmmio_sunsim"]._memory_cache.clear()
+
+    def fail_compile(self):
+        pytest.fail("multi-chip launch should reuse the cached ELF")
+
+    monkeypatch.setattr(SunmmioSunsimLibraryGenerator, "compile_lib", fail_compile)
+    return sunsim
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+def test_sunsim_launches_two_ranks(sunsim_runtime, tmp_path):
+    kernel = fill_by_rank.compile(world_size=2)
+    group = sunsim_runtime.CommGroup(devices=2)
+    dst0 = group[0].global_tensor((256,), np.int32)
+    dst1 = group[1].global_tensor((256,), np.int32)
+
+    rank_args = [
+        (dst0, 10),  # Chip 0 receives (dst0, rank_id=0, bias=10).
+        (dst1, 20),  # Chip 1 receives (dst1, rank_id=1, bias=20).
+    ]
+    result = kernel(group=group, rank_args=rank_args, timeout=120, working_dir=tmp_path / "gem5")
+
+    assert result.exit_code == 0
+    np.testing.assert_array_equal(dst0.result, np.full((256,), 10, dtype=np.int32))
+    np.testing.assert_array_equal(dst1.result, np.full((256,), 21, dtype=np.int32))

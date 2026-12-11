@@ -12,6 +12,7 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Verifier.h"
 #include "npuir/Dialect/SUVM/IR/Attributes.h"
+#include "npuir/Dialect/SUVM/IR/Dialect.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
 #include "npuir/Dialect/SUVM/IR/Types.h"
 
@@ -82,6 +83,7 @@ SunMMIOType ConvertMemTensorType(mlir::suvm::MemTensorType memtensor_type,
   type.memory_scope =
       MapMemoryScopeName(memtensor_type.getMemorySpace().getValue());
   type.byte_offset = memtensor_type.getByteOffset();
+  type.peer_writable = memtensor_type.getPeerWritable();
   return type;
 }
 
@@ -114,8 +116,8 @@ SunMMIOValue SunmmioMlirCall::RegionCall(
     int64_t shifted_offset = memtensor_ty.getByteOffset() + byte_offset;
     auto shifted_ty = mlir::suvm::MemTensorType::get(
         memtensor_ty.getShape(), memtensor_ty.getElementType(),
-        memtensor_ty.getLayout(), memtensor_ty.getMemorySpace(),
-        shifted_offset);
+        memtensor_ty.getLayout(), memtensor_ty.getMemorySpace(), shifted_offset,
+        memtensor_ty.getPeerWritable());
     auto shift_op = mlir::suvm::ShiftMemTensorOp::create(
         ctx_.builder, type.MakeDebugLoc("shift_memtensor"), shifted_ty, source,
         static_cast<uint64_t>(byte_offset));

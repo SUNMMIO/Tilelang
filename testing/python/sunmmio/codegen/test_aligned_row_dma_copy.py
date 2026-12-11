@@ -374,10 +374,10 @@ def test_aligned_row_vector_copy_uses_1024_byte_carrier(direction, rsram_rank, t
             direction,
             20,
             500,
-            7,
+            10,
             5,
             T.bfloat16,
-            "!suvm.tile_view<512xbf16>",
+            "!suvm.tile_view<5x512xbf16>",
             id=f"row-subset-bf16-{direction}",
         )
         for direction in ("load", "store")
@@ -456,6 +456,17 @@ def test_aligned_row_effective_rank3_uses_direct_dma(direction, tmp_path):
     )
     assert src.count("suvm.copy_async") == 1
     assert "suvm.transform_layout_async" not in src
+
+
+@pytest.mark.parametrize("direction", ["load", "store"])
+def test_unaligned_row_subset_uses_aligned_dma_chunks(direction, tmp_path):
+    source = validate_sunmmio_codegen_with_npuir_opt(
+        aligned_row_matrix_copy_kernel(direction=direction, rows=20, cols=500, row_start=7, copy_rows=5),
+        tmp_path,
+        expected_tokens=("suvm.copy_async", "!suvm.tile_view<512xbf16>"),
+        opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
+    )
+    assert "suvm.transform_layout_async" not in source
 
 
 @pytest.mark.parametrize(

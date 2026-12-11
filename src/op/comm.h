@@ -36,6 +36,11 @@ constexpr const char *kAttrAllowRank3Multicast =
 // Positional argument layout of the broadcast_() leaf intrinsic. Producers
 // (comm.cc, via AppendBroadcastArgs) and consumers (the broadcast-barrier
 // analysis in InjectSunmmioSync) must index it through these constants.
+inline constexpr const char *kCommDistLocalRouteAttr =
+    "tl.dist.local_put_route";
+inline constexpr int kCommDistPairBarrier = 1;
+inline constexpr int kCommDistLineBarrier = 2;
+
 enum BroadcastArg : int {
   kBroadcastArgSrc = 0,             // source region
   kBroadcastArgDst = 1,             // destination region
@@ -102,6 +107,7 @@ public:
   PrimExpr validated_recv_mask;
   IntImm size;
   int validated_direction = -1;
+  int dist_local_route = 0;
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.comm_put", PutOpNode, TileOperatorNode);
 
@@ -117,7 +123,8 @@ public:
         .def_ro("validated_barrier_mask", &PutOpNode::validated_barrier_mask)
         .def_ro("validated_recv_mask", &PutOpNode::validated_recv_mask)
         .def_ro("size", &PutOpNode::size)
-        .def_ro("validated_direction", &PutOpNode::validated_direction);
+        .def_ro("validated_direction", &PutOpNode::validated_direction)
+        .def_ro("dist_local_route", &PutOpNode::dist_local_route);
   }
 
   TileOperator Clone() const override;

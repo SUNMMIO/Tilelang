@@ -171,14 +171,33 @@ Stmt MakeBroadcastLeaf(PrimExpr src_region, PrimExpr dst_region, int direction,
  *
  * Propagates layout between src and dst via dtype-aware derivation.
  * MX weights share the copy constraint rule and do not propagate defaults.
+ * An established layout outranks a default, and a partial target region
+ * cannot determine the layout of the whole buffer.
  *
  * TryAssign handles priority and conflict detection. MX weight edges are
  * also validated after propagation, including conflicts with immutable
  * annotations and DRAM metadata that kCommon proposals cannot overwrite.
  */
+static bool RegionCoversWholeBuffer(const Buffer &buffer,
+                                    const Array<Range> &region,
+                                    arith::Analyzer *analyzer) {
+  if (region.size() != buffer->shape.size()) {
+    return false;
+  }
+  for (size_t dim = 0; dim < region.size(); ++dim) {
+    if (!analyzer->CanProveEqual(region[dim]->min, 0) ||
+        !analyzer->CanProveEqual(region[dim]->extent, buffer->shape[dim])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static LayoutMap SunmmioCommInferLayout(const LayoutInferArgs &T,
                                         const Buffer &src, const Buffer &dst,
-                                        InferLevel level) {
+                                        InferLevel level,
+                                        bool src_region_is_full = true,
+                                        bool dst_region_is_full = true) {
   // Comm ops are propagation-only — no hard constraints at kStrict.
   if (level >= InferLevel::kStrict)
     return {};
@@ -190,16 +209,21 @@ static LayoutMap SunmmioCommInferLayout(const LayoutInferArgs &T,
   LayoutMap result;
   bool src_has = T.layout_map.count(src);
   bool dst_has = T.layout_map.count(dst);
+  auto get_layout_level = [&](const Buffer &buffer) {
+    if (T.layout_levels.count(buffer)) {
+      return static_cast<InferLevel>(T.layout_levels[buffer].IntValue());
+    }
+    // Layout inference implementations without provenance predate kFree
+    // defaults. Treat their known layouts as established.
+    return T.layout_map.count(buffer) ? InferLevel::kCommon : InferLevel::kFree;
+  };
+  InferLevel src_level = get_layout_level(src);
+  InferLevel dst_level = get_layout_level(dst);
+
+  // Do not promote an MX default to a propagated constraint.
   if (sunmmio::IsMXDType(src->dtype) || sunmmio::IsMXDType(dst->dtype)) {
-    // A default is not a requirement. Promoting it to kCommon would block
-    // a later MXZNZ requirement arriving through a neighboring copy.
-    auto established = [&](const Buffer &buffer) {
-      return !T.layout_levels.count(buffer) ||
-             T.layout_levels[buffer].IntValue() >
-                 static_cast<int>(InferLevel::kFree);
-    };
-    src_has = src_has && established(src);
-    dst_has = dst_has && established(dst);
+    src_has = src_has && src_level > InferLevel::kFree;
+    dst_has = dst_has && dst_level > InferLevel::kFree;
   }
 
   // NZ/MXNNZ WSRAM dst: its src is staged as ZZ/MXZNZ (the transfer does
@@ -221,14 +245,16 @@ static LayoutMap SunmmioCommInferLayout(const LayoutInferArgs &T,
   }
 
   // Propagate: derive layout for each side from the other.
-  if (src_has && IsSunmmioSramScope(dst.scope())) {
+  if (src_has && dst_region_is_full && IsSunmmioSramScope(dst.scope()) &&
+      src_level >= dst_level) {
     auto derived =
         DeriveLayoutLikeForDType(T.layout_map[src], dst->shape, dst->dtype);
     if (derived.defined()) {
       result.Set(dst, derived.value());
     }
   }
-  if (dst_has && IsSunmmioSramScope(src.scope())) {
+  if (dst_has && src_region_is_full && IsSunmmioSramScope(src.scope()) &&
+      dst_level >= src_level) {
     auto derived =
         DeriveLayoutLikeForDType(T.layout_map[dst], src->shape, src->dtype);
     if (derived.defined()) {
@@ -428,6 +454,9 @@ PutOp::PutOp(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
   if (auto recv_mask = annotations.Get(kCommPutRecvMaskAttr)) {
     node->validated_recv_mask = Downcast<PrimExpr>(recv_mask.value());
   }
+  if (auto route = annotations.Get(kCommDistLocalRouteAttr)) {
+    node->dist_local_route = Downcast<Integer>(route.value()).IntValue();
+  }
   data_ = std::move(node);
 }
 
@@ -439,7 +468,10 @@ TileOperator PutOpNode::Clone() const {
 LayoutMap PutOpNode::InferLayout(const LayoutInferArgs &T,
                                  InferLevel level) const {
   CheckSunmmioCommBuffers("T.comm.put", src, dst);
-  return SunmmioCommInferLayout(T, src, dst, level);
+  bool src_region_is_full = RegionCoversWholeBuffer(src, src_range, T.analyzer);
+  bool dst_region_is_full = RegionCoversWholeBuffer(dst, dst_range, T.analyzer);
+  return SunmmioCommInferLayout(T, src, dst, level, src_region_is_full,
+                                dst_region_is_full);
 }
 
 Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
@@ -527,8 +559,10 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
           PhysicalLaneIndex(bcast_src_core, direction, mesh_ncol)));
     }
     Array<PrimExpr> args;
-    PrimExpr barrier_peers = direction == 0 ? MakeHorizontalMask(mesh_ncol)
-                                            : MakeVerticalMask(mesh_nrow);
+    PrimExpr barrier_peers = dist_local_route == kCommDistPairBarrier
+                                 ? local_bit(bcast_dst_core)
+                             : direction == 0 ? MakeHorizontalMask(mesh_ncol)
+                                              : MakeVerticalMask(mesh_nrow);
     AppendBroadcastArgs(&args, src_region, dst_region, direction, masks,
                         barrier_peers, I32Imm(0),
                         analyzer->Simplify(bcast_src_core));
@@ -537,6 +571,22 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     if (validated_barrier_mask.defined()) {
       annotations.Set(kCommBarrierMaskAttr,
                       analyzer->Simplify(validated_barrier_mask));
+    } else if (dist_local_route == kCommDistLineBarrier) {
+      // Cross-row staging executes uniformly on each participating line.
+      // Use the same full-line barrier for every hop in that line rather than
+      // allocate a separate barrier for every source/destination pair.
+      PrimExpr columns = I64Imm(mesh_ncol);
+      PrimExpr line_start = direction == 0
+                                ? floordiv(current_core, columns) * columns
+                                : floormod(current_core, columns);
+      uint64_t line_mask = 0;
+      int size = direction == 0 ? mesh_ncol : mesh_nrow;
+      int stride = direction == 0 ? 1 : mesh_ncol;
+      for (int i = 0; i < size; ++i) {
+        line_mask |= uint64_t{1} << (i * stride);
+      }
+      annotations.Set(kCommBarrierMaskAttr,
+                      analyzer->Simplify(I64Imm(line_mask) << line_start));
     }
     return Evaluate(Call(DataType::Handle(), broadcast_(), args, annotations));
   };
@@ -549,6 +599,34 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
 
   const auto *src_core_imm = src_core.as<IntImmNode>();
   const auto *dst_core_imm = dst_core.as<IntImmNode>();
+  if ((!src_core_imm || !dst_core_imm) && dist_local_route) {
+    // LowerDistRouting enumerates origin rows before producing these puts.
+    // Every core on the same line evaluates the same routed endpoints.
+    PrimExpr cols = I32Imm(mesh_ncol);
+    PrimExpr src_row = analyzer->Simplify(floordiv(AsI32(src_core), cols));
+    PrimExpr dst_row = analyzer->Simplify(floordiv(AsI32(dst_core), cols));
+    PrimExpr src_col = analyzer->Simplify(floormod(AsI32(src_core), cols));
+    PrimExpr dst_col = analyzer->Simplify(floormod(AsI32(dst_core), cols));
+    PrimExpr src_view = MakeRegionExpr(src, src_range, /*access_mask=*/1);
+    PrimExpr dst_view = MakeRegionExpr(dst, dst_range, /*access_mask=*/2);
+    if (analyzer->CanProve(src_row == dst_row)) {
+      return make_put_broadcast(src_view, dst_view, 0, src_core, dst_core);
+    }
+    if (analyzer->CanProve(src_col == dst_col)) {
+      return make_put_broadcast(src_view, dst_view, 1, src_core, dst_core);
+    }
+    PrimExpr intermediate = analyzer->Simplify(dst_row * cols + src_col);
+    Stmt horizontal =
+        make_put_broadcast(src_view, dst_view, 0, src_core, dst_core);
+    Stmt vertical =
+        make_put_broadcast(src_view, dst_view, 1, src_core, dst_core);
+    Stmt diagonal = SeqStmt::Flatten(Array<Stmt>{
+        make_put_broadcast(src_view, dst_view, 1, src_core, intermediate),
+        make_put_broadcast(MakeRegionExpr(dst, dst_range, /*access_mask=*/1),
+                           dst_view, 0, intermediate, dst_core)});
+    return IfThenElse(src_row == dst_row, horizontal,
+                      IfThenElse(src_col == dst_col, vertical, diagonal));
+  }
   ICHECK(src_core_imm && dst_core_imm)
       << "Dynamic T.comm.put requires ValidateDynamicCommPutRoutes before "
          "LowerTileOp";

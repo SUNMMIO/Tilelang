@@ -1,8 +1,10 @@
 from __future__ import annotations
 from contextlib import contextmanager, AbstractContextManager
 from dataclasses import dataclass
+import functools
 import inspect
 import sys
+from types import CodeType, MethodWrapperType
 
 from tilelang.language.kernel import KernelLaunchFrame
 from tvm_ffi.container import Map
@@ -35,6 +37,9 @@ import threading
 import logging
 
 logger = logging.getLogger(__name__)
+
+# Python 3.14 added positional holes in functools.partial.
+_partial_placeholder = getattr(functools, "Placeholder", object())
 
 
 def unwrap_expr(expr) -> PrimExpr | int | float:
@@ -95,6 +100,9 @@ class ExitedMacroFrame(Frame): ...
 
 
 class BoolOpFrame(Frame): ...
+
+
+class LazyOperandFrame(Frame): ...
 
 
 class ContinueFrame(Frame): ...
@@ -190,6 +198,13 @@ class Builder(BaseBuilder):
         # Metadata collected during prim_func_arg processing
         self._metadata: dict[str, dict] = {}
         self._sunmmio_mesh_symbols_used = False
+        from tilelang.language.dist import _current_world_size
+
+        self._dist_world_size = _current_world_size(allow_none=True)
+        self._dist_rank_id_var: Var | None = None
+        self._dist_signal_decl_count = 0
+        self._kernel_body_code: CodeType | None = None
+        self._dsl_body_codes: set[CodeType] = set()
 
     def attach_metadata(self, prim_func):
         """Attach collected Metadata to a PrimFunc as 'tensor_meta' attribute.
@@ -210,7 +225,8 @@ class Builder(BaseBuilder):
                 return value
 
             prim_func = prim_func.with_attr("tensor_meta", _convert_to_tir(self._metadata))
-        return self.attach_sunmmio_mesh_symbols(prim_func)
+        prim_func = self.attach_sunmmio_mesh_symbols(prim_func)
+        return self.attach_dist_metadata(prim_func)
 
     def attach_sunmmio_mesh_symbols(self, prim_func):
         if not self._sunmmio_mesh_symbols_used:
@@ -227,6 +243,49 @@ class Builder(BaseBuilder):
 
     def mark_sunmmio_mesh_symbols_used(self):
         self._sunmmio_mesh_symbols_used = True
+
+    def mark_dist_world_size(self, world_size: int):
+        if self._dist_world_size is not None and self._dist_world_size != world_size:
+            raise ValueError(f"Conflicting world_size values: {self._dist_world_size} and {world_size}")
+        self._dist_world_size = world_size
+
+    def mark_dist_rank_id(self, rank_id_var: Var):
+        if self._dist_rank_id_var is not None:
+            raise ValueError("A PrimFunc can have at most one T.dist.RankId parameter")
+        self._dist_rank_id_var = rank_id_var
+
+    def attach_dist_metadata(self, prim_func):
+        from tilelang.language.dist import _RANK_ID_PARAM_INDEX_ATTR, _WORLD_SIZE_ATTR
+
+        if self._dist_world_size is not None:
+            prim_func = prim_func.with_attr(
+                _WORLD_SIZE_ATTR,
+                tvm.tir.IntImm("int32", self._dist_world_size),
+            )
+        if self._dist_rank_id_var is not None:
+            rank_id_indices = [index for index, param in enumerate(prim_func.params) if param.same_as(self._dist_rank_id_var)]
+            if len(rank_id_indices) != 1:
+                raise RuntimeError("Failed to locate the T.dist.RankId parameter in the constructed PrimFunc")
+            prim_func = prim_func.with_attr(_RANK_ID_PARAM_INDEX_ATTR, rank_id_indices[0])
+        return prim_func
+
+    def allocate_dist_signal_decl(self) -> int:
+        kernel_frame_index = next(
+            (index for index in range(len(self.frames) - 1, -1, -1) if isinstance(self.frames[index], KernelLaunchFrame)),
+            None,
+        )
+        if kernel_frame_index is None:
+            raise RuntimeError("T.dist.signal must be called inside T.Kernel()")
+        nested_control_frames = (
+            tir.frame.ForFrame,
+            tir.frame.IfFrame,
+            tir.frame.WhileFrame,
+        )
+        if any(isinstance(frame, nested_control_frames) for frame in self.frames[kernel_frame_index + 1 :]):
+            raise RuntimeError("T.dist.signal must be declared directly in T.Kernel(), outside loops and conditionals")
+        logical_id = self._dist_signal_decl_count
+        self._dist_signal_decl_count += 1
+        return logical_id
 
     @classmethod
     def current(cls) -> Self:
@@ -366,30 +425,12 @@ class Builder(BaseBuilder):
         self.check_continue_break()
         it = unwrap_expr(it)
         if isinstance(it, (SerialForWithStep, UnrollForWithStep)):
-            # Validate and compute the trip count before constructing the frame
-            if isinstance(it.step, (int, IntImm)):
-                step_value = it.step if isinstance(it.step, int) else it.step.value
-                if step_value == 0:
-                    raise ValueError("Invalid stepped serial: step must be non-zero")
-                if step_value > 0:
-                    real_stop = tir.ceildiv(it.stop - it.start, step_value)
-                else:
-                    real_stop = tir.ceildiv(it.start - it.stop, -step_value)
-            else:
-                logger.warning(f"Using a non-constant step `{it.step}` in stepped serial may lead to undefined behavior in tilelang")
-                real_stop = tir.ceildiv(it.stop - it.start, it.step)
-            if isinstance(it, UnrollForWithStep):
-                real_frame = tir.unroll(real_stop, annotations=it.annotations)
-            elif isinstance(it, SerialForWithStep):
-                real_frame = tir.serial(real_stop, annotations=it.annotations)
-            else:
-                raise TypeError(
-                    f"Invalid for loop, got {it}({type(it)}), expect one of the following: "
-                    "range, T.serial, T.unroll, T.grid, T.parallel, T.vectorized, T.thread_binding"
-                )
-            with self.with_frame(real_frame) as v:
+            from tilelang.language.loop import _normalized_for
+
+            frame = _normalized_for(it.start, it.stop, it.step, isinstance(it, UnrollForWithStep), True, it.annotations)
+            with self.with_frame(frame) as v:
                 IRBuilder.name("_tmp", v)
-                yield it.start + v * it.step
+                yield v
         else:
             if not isinstance(it, tir.frame.ForFrame):
                 raise TypeError(
@@ -543,6 +584,11 @@ class Builder(BaseBuilder):
         if name == "_":
             # use _tmp to make the generated tir more readable
             name = "_tmp"
+        from tilelang.language.dist import Signal
+
+        if isinstance(value, Signal):
+            IRBuilder.name(name, value.handle)
+            return value
         if isinstance(value, tir.meta_var):
             return value.value
         elif isinstance(value, tir.frame.IRBuilderFrame):
@@ -636,6 +682,51 @@ class Builder(BaseBuilder):
         else:
             return super().aug_assign_slice(op, target, sl, aug_value)
 
+    def instantiate_body(self, generator):
+        body = generator.gen(self)
+        code = body.__code__
+        if self._kernel_body_code is None:
+            self._kernel_body_code = code
+        if code not in self._dsl_body_codes:
+            # Include generated operand thunks and comprehensions. Keep code
+            # objects only for this build, never live Python frames.
+            pending = [code]
+            while pending:
+                nested = pending.pop()
+                self._dsl_body_codes.add(nested)
+                pending.extend(value for value in nested.co_consts if isinstance(value, CodeType))
+        return body
+
+    def check_wait_any_placement(self):
+        if self.find_frame_idx((BoolOpFrame, LazyOperandFrame)) is not None:
+            raise ValueError("T.dist.wait_any must be consumed in a statement branch; use if/else")
+        # A macro can emit a Let or Evaluate before Python calls the function
+        # receiving its result. Only transformed callers have operand guards.
+        # Check the whole expansion chain, including callbacks into DSL code.
+        caller = sys._getframe(2)  # caller of T.dist.wait_any
+        # These builder routines invoke transformed thunks; runtime lazy
+        # operands have already been rejected by the frame check above.
+        bridges = (
+            Macro.__call__.__code__,
+            Builder.lazy_operand.__code__,
+            Builder.ctx_while.__code__,
+            Builder.ifexp.__code__,
+            BaseBuilder.ifexp.__code__,
+            Builder.boolop.__code__,
+            BaseBuilder.boolop.__code__,
+        )
+        while caller is not None:
+            code = caller.f_code
+            if code is self._kernel_body_code:
+                return
+            if code not in self._dsl_body_codes and code not in bridges:
+                break
+            caller = caller.f_back
+        raise ValueError(
+            "T.dist.wait_any called through an ordinary Python helper requires a verified statement branch; "
+            "use @T.macro on the helper and consume the member in an explicit if/else"
+        )
+
     def boolop(self, op, left, right=None):
         left = unwrap_cond(left)
         if isinstance(left, PrimExpr):
@@ -649,6 +740,58 @@ class Builder(BaseBuilder):
             raise RuntimeError(f"Unsupported boolean operator: {op}")
         else:
             return super().boolop(op, left, right)
+
+    def lazy_operand(self, operand, callee, position=None, unpack=None):
+        # Map this call's positional argument back to the intrinsic. Bound
+        # keywords do not shift positional slots; callers can override them.
+        while isinstance(callee, (functools.partial, MethodWrapperType)):
+            if isinstance(callee, MethodWrapperType):
+                if callee.__name__ != "__call__":
+                    return operand()
+                callee = callee.__self__
+                continue
+            if position is not None:
+                holes = [i for i, arg in enumerate(callee.args) if arg is _partial_placeholder]
+                position = holes[position] if position < len(holes) else len(callee.args) + position - len(holes)
+            callee = callee.func
+        if position is not None and position not in (1, 2):
+            return operand()
+        from tilelang.language.tir.ir import if_then_else
+
+        if (
+            callee is not if_then_else
+            and callee is not if_then_else.__wrapped__
+            and callee is not tvm.tir.if_then_else
+            and callee is not tir.if_then_else
+        ):
+            return operand()
+
+        # Collect statements locally. Only immutable read/pure bindings can be
+        # embedded in an expression. Their evaluation belongs to this branch.
+        capture = tvm.ir.make_node("script.ir_builder.tir.TIRFrame", stmts=[])
+        with self.with_frame(LazyOperandFrame()):
+            self.enter_frame(capture)
+            result = operand()
+            if unpack == "*":
+                result = tuple(result)
+            elif unpack == "**":
+                result = {**result}
+            tir.evaluate(0)
+        bindings = []
+        body = capture.stmts
+        if len(body) == 1:
+            stmt = body[0]
+            while isinstance(stmt, tvm.tir.LetStmt) and side_effect(stmt.value) <= CallEffectKind.ReadState.value:
+                bindings.append((stmt.var, stmt.value))
+                stmt = stmt.body
+            if isinstance(stmt, tvm.tir.Evaluate) and isinstance(stmt.value, IntImm) and stmt.value.value == 0:
+                if not bindings:
+                    return result
+                if unpack is None:
+                    for var, value in reversed(bindings):
+                        result = tvm.tir.Let(var, value, result)
+                    return result
+        raise ValueError("A lazy operand that emits statements must use a statement branch; use explicit if/else")
 
     def ifexp(self, cond, then, otherwise):
         cond = unwrap_cond(cond)
@@ -749,9 +892,18 @@ class Builder(BaseBuilder):
             return value
 
     def prim_func_arg(self, name, value):
+        from tilelang.language.dist import _is_rank_id_annotation
+
+        if _is_rank_id_annotation(value):
+            rank_id_var = Var(name, "int32")
+            self.mark_dist_rank_id(rank_id_var)
+            return tir.arg(name, rank_id_var)
         if isinstance(value, TensorWithMeta):
             self.mark_sunmmio_mesh_symbols_used()
             self._metadata[name] = value.meta_data
+            world_size = value.meta_data.get("world_size")
+            if world_size is not None:
+                self.mark_dist_world_size(world_size)
             return MeshTensorValue(tir.arg(name, value.buffer), value.meta_data)
         elif isinstance(value, (Buffer, Var)):
             return tir.arg(name, value)
@@ -832,7 +984,7 @@ class Macro(Generic[_P, _T]):
             raise JITNoBuilderError("T.macro can only be used inside @tilelang.jit")
 
         with builder.macro(self.name, self.annotations):
-            res = self.ir_gen.gen(builder)(*args, **kwargs)
+            res = builder.instantiate_body(self.ir_gen)(*args, **kwargs)
         return res
 
     def __hash__(self):
@@ -998,6 +1150,26 @@ def const(name: str, dtype: str = "int32") -> Var | tuple[Var, ...]:
             return builder.eager_jit_subs[name]
 
 
+@contextmanager
+def _dist_world_context_from_arguments(arguments):
+    if "world_size" not in arguments:
+        yield
+        return
+
+    from tilelang.language.dist import _world_context
+
+    with _world_context(arguments["world_size"]):
+        yield
+
+
+@contextmanager
+def _dist_world_context_for_call(func, args, kwargs):
+    bound = inspect.signature(func).bind(*args, **kwargs)
+    bound.apply_defaults()
+    with _dist_world_context_from_arguments(bound.arguments):
+        yield
+
+
 @dataclass
 class TirTemplate(Generic[_P, _T]):
     """
@@ -1079,8 +1251,8 @@ class TirTemplate(Generic[_P, _T]):
         builder = Builder()
         builder.eager_jit = "phase2"
         builder.eager_jit_subs = subs
-        with builder.prim_func(self.name):
-            self.ir_gen.gen(builder)(**tensor_args, **kwargs)
+        with _dist_world_context_from_arguments(kwargs), builder.prim_func(self.name):
+            builder.instantiate_body(self.ir_gen)(**tensor_args, **kwargs)
         pf = builder.get()
         pf = builder.attach_metadata(pf)
         if builder.out_idx:
@@ -1153,7 +1325,8 @@ class JITFunc(Generic[_P, _T]):
         except TypeError:
             return False
         try:
-            prim_func = self.orig_func(*args, **kwargs)
+            with _dist_world_context_for_call(self.orig_func, args, kwargs):
+                prim_func = self.orig_func(*args, **kwargs)
             # lazy jit must return PrimFunc
             if isinstance(prim_func, PrimFunc):
                 p1_key, _, _ = self._parse_phase1_key(*args, **kwargs)
@@ -1170,23 +1343,24 @@ class JITFunc(Generic[_P, _T]):
 
     def _build_tir_template(self, *args, **kwargs) -> TirTemplate[_P, _T]:
         """Build TIR template based on the execution mode."""
-        if self.mode == "lazy":
-            # lazy: function returns PrimFunc directly
-            return TirTemplate.from_lazy_style(self.orig_func.__name__, self.orig_func(*args, **kwargs))
-        elif self.mode == "eager":
-            # eager: trace function body through Builder to construct TIR
-            builder = Builder()
-            builder.eager_jit = "phase1"
-            with builder.prim_func(self.orig_func.__name__):
-                self.ir_gen.gen(builder)(**self.tensor_args, **kwargs)
-            pf = builder.get()
-            pf = builder.attach_metadata(pf)
-            pf.orig_func = self.orig_func
-            if builder.out_idx:
-                pf.out_idx_override = builder.out_idx
-            return TirTemplate.create(self.orig_func.__name__, pf, builder.constexpr_var, self.ir_gen)
-        else:
-            raise ValueError(f"Invalid jit mode: {self.mode}, expected 'lazy' or 'eager'")
+        with _dist_world_context_for_call(self.orig_func, args, kwargs):
+            if self.mode == "lazy":
+                # lazy: function returns PrimFunc directly
+                return TirTemplate.from_lazy_style(self.orig_func.__name__, self.orig_func(*args, **kwargs))
+            elif self.mode == "eager":
+                # eager: trace function body through Builder to construct TIR
+                builder = Builder()
+                builder.eager_jit = "phase1"
+                with builder.prim_func(self.orig_func.__name__):
+                    builder.instantiate_body(self.ir_gen)(**self.tensor_args, **kwargs)
+                pf = builder.get()
+                pf = builder.attach_metadata(pf)
+                pf.orig_func = self.orig_func
+                if builder.out_idx:
+                    pf.out_idx_override = builder.out_idx
+                return TirTemplate.create(self.orig_func.__name__, pf, builder.constexpr_var, self.ir_gen)
+            else:
+                raise ValueError(f"Invalid jit mode: {self.mode}, expected 'lazy' or 'eager'")
 
     def parse_args(self, *args, **kwargs):
         """Parse arguments and return cache key and tensor args."""
@@ -1282,7 +1456,7 @@ def prim_func(func: Callable[_P, _T] = None, *, eager_jit: bool = False) -> Prim
         else:
             try:
                 with builder.prim_func(func.__name__):
-                    ir_gen.gen(builder)(**annot)
+                    builder.instantiate_body(ir_gen)(**annot)
                 prim_func = builder.get()
                 prim_func = builder.attach_metadata(prim_func)
                 prim_func.orig_func = func

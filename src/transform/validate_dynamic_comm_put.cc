@@ -139,7 +139,8 @@ private:
     PrimExpr visited = StmtExprMutator::VisitExpr_(op);
     const auto *call = visited.as<CallNode>();
     ICHECK(call);
-    if (!call->op.same_as(PutOp::Get())) {
+    if (!call->op.same_as(PutOp::Get()) ||
+        call->annotations.count(kCommDistLocalRouteAttr)) {
       return visited;
     }
     ICHECK_EQ(call->args.size(), 5U);

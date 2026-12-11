@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from pathlib import Path
 
 from tilelang.cache.kernel_cache import KernelCache
@@ -23,6 +24,13 @@ class SunmmioKernelCache(KernelCache):
     kernel_lib_path = SUNMMIO_KERNEL_ELF_FILE
     device_tir_path = SUNMMIO_KERNEL_TIR_FILE
     abi_metadata_path = SUNMMIO_ABI_METADATA_FILE
+
+    def _generate_key(self, func, out_idx, execution_backend="tvm_ffi", *args, **kwargs) -> str:
+        key = super()._generate_key(func, out_idx, execution_backend, *args, **kwargs)
+        if execution_backend == "sunmmio_sunsim":
+            # Older ELFs do not have the staging symbol and relocations used by CommGroup.
+            return sha256(f"sunsim-elf-v3:{key}".encode()).hexdigest()
+        return key
 
     def _save_kernel_source_code_to_disk(self, kernel: JITKernel, cache_path: str, verbose: bool = False):
         return

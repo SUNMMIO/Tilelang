@@ -116,6 +116,11 @@ def LegalizeSunmmioDataPath():
     return _ffi_api.LegalizeSunmmioDataPath()  # type: ignore
 
 
+def LegalizeSunmmioIntegerCasts():
+    """Preserve integer conversions in multi-rank SunMMIO kernels."""
+    return _ffi_api.LegalizeSunmmioIntegerCasts()
+
+
 def ResolveSunmmioMeshSymbols():
     """Resolve symbolic Sunmmio mesh dimensions from the bound target.
 
@@ -657,6 +662,31 @@ def HoistNonRestrictParams():
 
 def HoistBlockAnnotationsToFuncAttrs():
     return _ffi_api.HoistBlockAnnotationsToFuncAttrs()  # type: ignore
+
+
+def LowerDistCollectives():
+    """Lower high-level Rank collectives to logical P2P operations."""
+    return _ffi_api.LowerDistCollectives()  # type: ignore
+
+
+def PlanDistSignals():
+    """Infer, allocate, and validate Rank communication signal resources."""
+    return _ffi_api.PlanDistSignals()  # type: ignore
+
+
+def LowerDistRouting():
+    """Validate, plan, and lower logical Rank routes."""
+    return _ffi_api.LowerDistRouting()  # type: ignore
+
+
+def LowerDistCommunication():
+    """Plan expectations and lower Rank communication to device TIR leaves."""
+    return _ffi_api.LowerDistCommunication()  # type: ignore
+
+
+def LowerDistSync():
+    """Lower Rank synchronization state, validate send queues, and insert waits."""
+    return _ffi_api.LowerDistSync()  # type: ignore
 
 
 def StorageRewrite():
