@@ -67,8 +67,8 @@ def memory_integer_delta_kernel(base=127, mode="cast", group=False, through_arra
 
 
 @pytest.mark.parametrize("group", [False, True])
-@pytest.mark.parametrize("value,extra", [(2**31 + 1, 0), (2**32 - 1, 0), (2**32 - 2, 1), (2**32 - 1, 1), (2**32, 0)])
-def test_memory_software_representation_has_no_cumulative_limit(group, value, extra):
+@pytest.mark.parametrize("value,extra", [(2**31 + 1, 0), (2**32 - 1, 0), (2**32 - 2, 1)])
+def test_memory_software_representation_preserves_uint32_values(group, value, extra):
     func = memory_wait_kernel.get_tir(value, extra, group, world_size=2)
     result = lower_to_device_tir(func)
     waits = collect_calls(result.device_mod, "tl.dist_wait_signal_")
@@ -77,6 +77,71 @@ def test_memory_software_representation_has_no_cumulative_limit(group, value, ex
         state = strip_casts(wait.args[2])
         assert state.dtype == "uint32"
         assert state.buffer.scope() == ("shared.rsram" if group else "local.var")
+
+
+@pytest.mark.parametrize("group", [False, True])
+def test_memory_wait_proves_cumulative_expected(group):
+    value = 2**32 - 2
+    result = lower_to_device_tir(memory_wait_kernel.get_tir(value, 1, group, world_size=2))
+    assert not collect_calls(result.device_mod, "tl.dist_check_expected")
+    source = codegen_sunmmio_suvm_mlir(result.device_mod)
+    _, events = trace_suvm_control_flow(result, source, rank_id=0)
+    assert [event[1] for event in events if event[0] == "wait"] == [value, value + 1]
+    with pytest.raises(tvm.error.InternalError, match="MEMORY cumulative expected exceeds 4294967295"):
+        lower_to_device_tir(memory_wait_kernel.get_tir(value + 1, 1, group, world_size=2))
+
+
+@pytest.mark.parametrize("value", [2**32, 2**64 - 1])
+def test_memory_wait_rejects_oversized_constant_delta(value):
+    with pytest.raises(tvm.error.InternalError, match="MEMORY cumulative expected exceeds 4294967295"):
+        lower_to_device_tir(memory_wait_kernel.get_tir(value, world_size=2))
+
+
+@tilelang.jit(target="sunmmio")
+def memory_unroll_kernel(delta, world_size: int = 2):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId):
+        with T.Kernel():
+            signal = T.dist.signal(kind=T.dist.SignalKind.SRAM_MEMORY, expect="manual")
+            for _ in T.unroll(3, explicit=True):
+                T.dist.wait_signal(signal, expected_delta=T.uint64(delta))
+
+    return main
+
+
+def test_memory_proof_counts_each_unrolled_wait_once():
+    delta = (2**32 - 1) // 3
+    result = lower_to_device_tir(memory_unroll_kernel.get_tir(delta))
+    assert not collect_calls(result.device_mod, "tl.dist_check_expected")
+    with pytest.raises(tvm.error.InternalError, match="MEMORY cumulative expected exceeds 4294967295"):
+        lower_to_device_tir(memory_unroll_kernel.get_tir(delta + 1))
+
+
+@tilelang.jit(target="sunmmio")
+def memory_dynamic_loop_kernel(world_size: int = 1):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId, rounds: T.int32):
+        with T.Kernel():
+            signal = T.dist.signal(kind=T.dist.SignalKind.SRAM_MEMORY, expect="manual")
+            T.dist.wait_signal(signal, expected_delta=T.uint64(2**32 - 2))
+            i = T.alloc_var(T.int32, init=0)
+            while i < rounds:
+                T.dist.wait_signal(signal, expected_delta=1)
+                i += 1
+
+    return main
+
+
+def test_memory_unproven_loop_keeps_only_its_guard():
+    result = lower_to_device_tir(memory_dynamic_loop_kernel.get_tir(world_size=2))
+    assert len(collect_calls(result.device_mod, "tl.dist_check_expected")) == 1
+    loop = collect_nodes(result.device_mod, tvm.tir.While)[0]
+    assert collect_calls(single_prim_func(result.device_mod).with_body(loop.body), "tl.dist_check_expected")
+    source = codegen_sunmmio_suvm_mlir(result.device_mod)
+    _, events = trace_suvm_control_flow(result, source, rank_id=0, rounds=1)
+    assert [e[1] for e in events if e[0] == "wait"] == [2**32 - 2, 2**32 - 1]
+    with pytest.raises(OverflowError, match="signal expected value overflow"):
+        trace_suvm_control_flow(result, source, rank_id=0, rounds=2)
 
 
 @pytest.mark.parametrize("group", [False, True])
@@ -103,13 +168,15 @@ def test_memory_unsigned_extension_generates_extui(group, tmp_path):
 
 
 @tilelang.jit(target="sunmmio")
-def memory_completion_kernel(world_size: int = 1):
+def memory_completion_kernel(initial=0, delta=2**31 + 7, world_size: int = 1):
     @T.prim_func
     def main(rank_id: T.dist.RankId):
         with T.Kernel():
             signals = T.dist.signals(2, kind=T.dist.SignalKind.SRAM_MEMORY, expect="manual")
+            if initial:
+                T.dist.wait_signal(signals[0], expected_delta=T.uint64(initial))
             deltas = T.alloc_shared((16,), T.uint32)
-            deltas[0] = T.uint32(2**31 + 7)
+            deltas[0] = T.uint32(delta)
             deltas[1] = T.uint32(0)
             done = T.dist.completion(signals, expected_deltas=deltas[0:2])
             T.dist.wait_all(done)
@@ -129,6 +196,17 @@ def test_memory_completion_snapshot_and_update_use_unsigned_u32():
     snapshot = wait_any.args[3].args[0].buffer
     stores = collect_nodes(result.device_mod, tvm.tir.BufferStore, lambda node: node.buffer.data.same_as(snapshot.data))
     assert stores and all(node.value.dtype == "uint32" for node in stores)
+
+
+def test_memory_completion_proves_expected_before_snapshot():
+    initial = 2**32 - 2
+    result = lower_to_device_tir(memory_completion_kernel.get_tir(initial=initial, delta=1, world_size=2))
+    assert not collect_calls(result.device_mod, "tl.dist_check_expected")
+    source = codegen_sunmmio_suvm_mlir(result.device_mod)
+    _, events = trace_suvm_control_flow(result, source, signal_values={0: [initial, initial + 1]}, rank_id=0)
+    assert [event[-1] for event in events if event[0] == "fetch"] == [initial, initial + 1]
+    with pytest.raises(tvm.error.InternalError, match="MEMORY cumulative expected exceeds 4294967295"):
+        lower_to_device_tir(memory_completion_kernel.get_tir(initial=initial + 1, delta=1, world_size=2))
 
 
 @pytest.mark.parametrize(

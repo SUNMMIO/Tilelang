@@ -7,6 +7,9 @@
 #include "sunmmio_mlir_memory.h"
 #include "sunmmio_mlir_tile_op.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -75,6 +78,24 @@ void SuvmSunmmioBuilder::DistSignalWait(const SunMMIOValue &signal,
   dist_->SignalWait(signal, index, expected);
 }
 void SuvmSunmmioBuilder::DistFlush() { dist_->Flush(); }
+
+void SuvmSunmmioBuilder::DistCheckExpected(const SunMMIOValue &condition) {
+  // The NPU-IR kernel pipeline accepts llvm.intr.trap inside structured
+  // control flow. It rejects cf.assert in SUVM kernel input.
+  ctx_.mlir_ctx.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+  SunmmioMlirType type(ctx_);
+  mlir::Value ok =
+      type.EnsureI1(type.ResolveValue(condition, ctx_.builder.getI1Type()));
+  auto loc = mlir::NameLoc::get(
+      ctx_.builder.getStringAttr("T.dist MEMORY expected overflow"),
+      type.Loc());
+  auto truth = mlir::arith::ConstantIntOp::create(ctx_.builder, loc, 1, 1);
+  auto failed = mlir::arith::XOrIOp::create(ctx_.builder, loc, ok, truth);
+  auto guard = mlir::scf::IfOp::create(ctx_.builder, loc, failed, false);
+  mlir::OpBuilder::InsertionGuard restore(ctx_.builder);
+  ctx_.builder.setInsertionPointToStart(guard.thenBlock());
+  mlir::LLVM::Trap::create(ctx_.builder, loc);
+}
 
 SunMMIOValue SuvmSunmmioBuilder::DistSignalFetch(const std::string &name,
                                                  const SunMMIOValue &signal,

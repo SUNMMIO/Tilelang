@@ -241,6 +241,7 @@ public:
   ffi::Optional<tl::Layout> LookupLayout(const tir::Buffer &buffer) const final;
   void ApplyLayoutToType(const tir::Buffer &buffer,
                          SunMMIOType *type) const final;
+  void DistCheckExpected(const SunMMIOValue &condition) final;
 
   SunmmioMlirContext &Context() { return ctx_; }
   const SunmmioMlirContext &Context() const { return ctx_; }

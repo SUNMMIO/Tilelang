@@ -252,6 +252,8 @@ def trace_suvm_control_flow(result, source, *, signal_values=None, max_loop_iter
             elif op.startswith("cf.assert"):
                 assert args[0]
                 continue
+            elif op == "llvm.intr.trap":
+                raise OverflowError("SunMMIO signal expected value overflow")
             else:
                 raise AssertionError(f"Unsupported trace operation: {op}")
             if op.startswith("arith.") and not op.startswith("arith.cmpi"):

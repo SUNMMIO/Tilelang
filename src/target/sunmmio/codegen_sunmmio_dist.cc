@@ -1039,6 +1039,11 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistWaitAny(const CallNode *op) {
 
 SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
   SunMMIOValue result{DataType::Void(), "", {}};
+  if (op->op.same_as(tl::dist_check_expected())) {
+    ICHECK_EQ(op->args.size(), 1U);
+    builder_->DistCheckExpected(EvalExpr(op->args[0]));
+    return result;
+  }
   if (op->op.same_as(tl::dist_wait_send())) {
     builder_->DistFlush();
     return result;

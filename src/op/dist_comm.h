@@ -39,6 +39,7 @@ TVM_DLL const Op &dist_completion_init_();
 TVM_DLL const Op &dist_wait_all();
 TVM_DLL const Op &dist_wait_signals();
 TVM_DLL const Op &dist_wait_send();
+TVM_DLL const Op &dist_check_expected();
 TVM_DLL const Op &dist_expect();
 TVM_DLL const Op &dist_expect_();
 TVM_DLL const Op &dist_route();

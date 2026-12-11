@@ -126,6 +126,7 @@ def test_alltoallv_loop_offsets_keep_persistent_generation(signal_kind):
     generation = collect_nodes(lowered, tvm.tir.Allocate, lambda node: "generation" in node.buffer_var.name)
     assert [tuple(int(x) for x in node.extents) for node in generation] == [(4,)]
     assert collect_op_names(lowered).count("tl.dist_completion_init_") == 1
+    assert not collect_calls(result.device_mod, "tl.dist_check_expected")
 
 
 def test_alltoallv_loop_offsets_check_count_region_bounds():

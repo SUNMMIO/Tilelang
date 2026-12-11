@@ -9,6 +9,7 @@
 #include <tvm/tir/transform.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
@@ -844,10 +845,11 @@ private:
 // State contains numeric intervals/snapshots, not accumulated TIR expressions.
 class ExpectedFinalBounds {
 public:
-  explicit ExpectedFinalBounds(const PrimFunc &func)
+  explicit ExpectedFinalBounds(const PrimFunc &func, bool memory_proof = false)
       : source_(func->body),
         enabled_(func->attrs.defined() &&
-                 func->attrs->dict.count(kDistSignalCountsAttr)) {
+                 func->attrs->dict.count(kDistSignalCountsAttr)),
+        memory_proof_(memory_proof) {
     if (auto index = func->GetAttr<Integer>("tl.dist.rank_id_param_index")) {
       auto world = func->GetAttr<Integer>(kDistWorldSizeAttr);
       if (world)
@@ -870,8 +872,8 @@ public:
     if (!flag &&
         (delta.dtype().is_uint() ||
          (SideEffect(delta) == CallEffectKind::kPure && Eval(delta).lo >= 0)))
-      return; // No MEMORY cumulative bound; unsigned deltas are non-negative.
-    updates_[call].push_back({target, delta, flag});
+      return; // MEMORY overflow is analyzed separately from non-negativity.
+    updates_[call].push_back({target, delta, flag, {}});
     Collect(delta);
     if (flag) {
       Add(target->buffer);
@@ -879,6 +881,42 @@ public:
       for (const PrimExpr &index : target->indices)
         Collect(index);
     }
+  }
+
+  void RegisterGuard(const CallNode *call, const BufferLoad &target,
+                     const PrimExpr &delta, const Stmt &guard) {
+    if (!enabled_)
+      return;
+    const auto *data = target->buffer->data.get();
+    Add(target->buffer);
+    if (!memory_.count(data))
+      return;
+    counters_.insert(data);
+    auto &updates = updates_[call];
+    // Explicit unrolling can reuse a Call node across several statements.
+    // Summarize each member once per visit and share its proof with every copy.
+    for (Update &update : updates) {
+      if (update.target->buffer.same_as(target->buffer) &&
+          StructuralEqual()(update.target->indices, target->indices)) {
+        update.guards.push_back(guard.get());
+        return;
+      }
+    }
+    updates.push_back({target, delta, false, {guard.get()}});
+    Collect(delta);
+    for (const PrimExpr &index : target->indices)
+      Collect(index);
+  }
+
+  std::unordered_set<const StmtNode *> ProveMemoryGuards() {
+    try {
+      Check();
+    } catch (const ProofBudgetExceeded &) {
+      return {};
+    }
+    for (const StmtNode *guard : unproven_guards_)
+      proven_guards_.erase(guard);
+    return std::move(proven_guards_);
   }
 
   void Check() {
@@ -925,7 +963,9 @@ public:
 private:
   static constexpr int64_t kInf = arith::ConstIntBound::kPosInf;
   static constexpr int64_t kNegInf = arith::ConstIntBound::kNegInf;
+  static constexpr int64_t kMemoryLimit = UINT32_MAX;
   static constexpr size_t kWorkLimit = 1 << 20;
+  struct ProofBudgetExceeded {};
   struct Bounds {
     int64_t lo, hi;
   };
@@ -942,12 +982,15 @@ private:
     BufferLoad target;
     PrimExpr delta;
     bool flag;
+    std::vector<const StmtNode *> guards;
   };
   using State = std::unordered_map<const VarNode *, Memory>;
   using Effect = std::function<void()>;
 
   void Work(size_t count = 1) {
     work_ += count;
+    if (memory_proof_ && work_ > kWorkLimit)
+      throw ProofBudgetExceeded{};
     ICHECK(work_ <= kWorkLimit) << "T.dist cannot prove cumulative expected "
                                    "within final-bound analysis budget";
   }
@@ -1077,7 +1120,8 @@ private:
     else if (const auto *op = stmt.as<EvaluateNode>()) {
       if (const auto *call = op->value.as<CallNode>())
         found = updates_.count(call) || Writes(call);
-    }
+    } else
+      found = memory_proof_;
     if (found)
       relevant_.insert(stmt.get());
     return found;
@@ -1092,11 +1136,11 @@ private:
       if (!(value.dtype().is_int() || value.dtype().is_uint() ||
             value.dtype().is_bool()))
         return value;
-      if (!condition_)
+      if (!condition_ && !owner_->memory_proof_)
         return integers_.Normalize(value);
       auto model = integers_.Analyze(value);
-      // An unmodeled condition leaves both branches reachable. Delta and loop
-      // bound resolution remain strict; only branch facts are optional.
+      // A failed optional proof leaves the device guard in place. Mandatory
+      // FLAGREG and non-negativity checks still require a valid model.
       return model.valid ? model.expr : Var("dist_condition", value.dtype());
     }
     PrimExpr VisitExpr_(const VarNode *op) final {
@@ -1217,6 +1261,10 @@ private:
   }
   void Grow(const Update &update) {
     Bounds delta = Eval(update.delta);
+    if (!update.guards.empty()) {
+      GrowMemory(update, delta);
+      return;
+    }
     nonnegative_ &= delta.lo >= 0;
     if (!update.flag)
       return;
@@ -1240,6 +1288,103 @@ private:
     } else
       for (Cell &cell : entry.cells)
         grow(cell);
+  }
+
+  static int64_t MemoryGrowth(int64_t current, int64_t delta, int64_t count) {
+    delta = std::max<int64_t>(0, delta);
+    if (delta > 0 && count > (kMemoryLimit - current) / delta)
+      return kMemoryLimit + 1;
+    return current + count * delta;
+  }
+
+  Cell CheckedMemoryState(Bounds range, const Buffer &buffer) {
+    if (definite_)
+      ICHECK_LE(range.lo, kMemoryLimit)
+          << "T.dist MEMORY cumulative expected exceeds " << kMemoryLimit
+          << " for " << buffer->name;
+    // A retained guard guarantees the stored value on the continuing path.
+    return Snapshot({range.lo <= kMemoryLimit ? range.lo : 0,
+                     std::min(range.hi, kMemoryLimit)},
+                    buffer->dtype);
+  }
+
+  void GrowMemory(const Update &update, Bounds delta) {
+    auto &entry = memory_.at(update.target->buffer->data.get());
+    PrimExpr index = Index(update.target->buffer, update.target->indices);
+    auto grow = [&](Cell &cell, bool exact) {
+      int64_t upper = MemoryGrowth(cell.range.hi, delta.hi, 1);
+      auto &guards = upper > kMemoryLimit ? unproven_guards_ : proven_guards_;
+      guards.insert(update.guards.begin(), update.guards.end());
+      int64_t lower =
+          exact ? MemoryGrowth(cell.range.lo, delta.lo, 1) : cell.range.lo;
+      cell = CheckedMemoryState({lower, upper}, entry.buffer);
+    };
+    entry.reads.clear();
+    if (const auto *i = index.as<IntImmNode>()) {
+      if (i->value >= 0 && static_cast<size_t>(i->value) < entry.cells.size())
+        grow(entry.cells[i->value], true);
+      else
+        unproven_guards_.insert(update.guards.begin(), update.guards.end());
+    } else {
+      Work(entry.cells.size());
+      for (Cell &cell : entry.cells)
+        grow(cell, false);
+    }
+  }
+
+  void ForgetLoop(const Stmt &body) {
+    PostOrderVisit(body, [&](const ObjectRef &node) {
+      if (const auto *store = node.as<BufferStoreNode>())
+        Reset(store->buffer->data.get());
+      if (const auto *alloc = node.as<AllocateNode>())
+        Reset(alloc->buffer_var.get());
+      if (const auto *call = node.as<CallNode>()) {
+        if (auto it = updates_.find(call); it != updates_.end()) {
+          for (const Update &update : it->second) {
+            unproven_guards_.insert(update.guards.begin(), update.guards.end());
+            Reset(update.target->buffer->data.get());
+          }
+        }
+        for (const auto *data : LocalWrites(call))
+          Reset(data);
+      }
+    });
+  }
+
+  void SummarizeMemoryLoop(const ForNode *loop, const Effect &body,
+                           int64_t min_count, int64_t max_count) {
+    State incoming = memory_;
+    for (const auto *data : counters_)
+      Reset(data, Bounds{0, 0});
+    bool definite = definite_;
+    definite_ &= min_count > 0;
+    body();
+    definite_ = definite;
+    State increments = std::move(memory_);
+    memory_ = std::move(incoming);
+    std::unordered_set<const VarNode *> unproven;
+    for (const auto *data : counters_) {
+      auto &entry = memory_.at(data);
+      entry.reads.clear();
+      for (size_t i = 0; i < entry.cells.size(); ++i) {
+        auto &cell = entry.cells[i];
+        Bounds delta = increments.at(data).cells[i].range;
+        Bounds range{MemoryGrowth(cell.range.lo, delta.lo, min_count),
+                     MemoryGrowth(cell.range.hi, delta.hi, max_count)};
+        if (range.hi > kMemoryLimit)
+          unproven.insert(data);
+        cell = CheckedMemoryState(range, entry.buffer);
+      }
+    }
+    if (!unproven.empty())
+      PostOrderVisit(loop->body, [&](const ObjectRef &node) {
+        if (const auto *call = node.as<CallNode>()) {
+          if (auto it = updates_.find(call); it != updates_.end())
+            for (const auto &u : it->second)
+              if (unproven.count(u.target->buffer->data.get()))
+                unproven_guards_.insert(u.guards.begin(), u.guards.end());
+        }
+      });
   }
   void Join(const State &other) {
     for (auto &[data, entry] : memory_) {
@@ -1267,6 +1412,8 @@ private:
       return;
     }
     State incoming = memory_;
+    bool definite = definite_;
+    definite_ = false;
     {
       With<arith::ConstraintContext> constraint(&analyzer_, condition);
       yes();
@@ -1278,6 +1425,7 @@ private:
       no();
     }
     Join(left);
+    definite_ = definite;
   }
   bool InvariantGrowth(const ForNode *loop) {
     bool invariant = true;
@@ -1293,6 +1441,9 @@ private:
     PostOrderVisit(loop->body, [&](const ObjectRef &node) {
       if (const auto *store = node.as<BufferStoreNode>();
           store && memory_.count(store->buffer->data.get()))
+        invariant = false;
+      else if (const auto *alloc = node.as<AllocateNode>();
+               memory_proof_ && alloc && memory_.count(alloc->buffer_var.get()))
         invariant = false;
       else if (const auto *call = node.as<CallNode>()) {
         if (Writes(call))
@@ -1356,10 +1507,21 @@ private:
             Resolve(op->step.value_or(make_const(op->min.dtype(), 1)));
         Bounds min = Eval(entry_min), extent = Eval(entry_extent);
         Bounds step = Eval(entry_step);
-        ICHECK(step.lo == step.hi && step.lo > 0 && extent.hi != kInf)
+        bool bounded = step.lo == step.hi && step.lo > 0 && extent.hi != kInf;
+        if (memory_proof_ && !bounded) {
+          ForgetLoop(op->body);
+          return;
+        }
+        ICHECK(bounded)
             << "T.dist cannot prove cumulative expected for loop bounds";
         int64_t count = extent.hi > 0 ? (extent.hi - 1) / step.lo + 1 : 0;
         if (count > 4096 && InvariantGrowth(op)) {
+          if (memory_proof_) {
+            int64_t lower_count =
+                extent.lo > 0 ? (extent.lo - 1) / step.lo + 1 : 0;
+            SummarizeMemoryLoop(op, body, lower_count, count);
+            return;
+          }
           State incoming = memory_;
           auto peaks = peaks_;
           for (const auto *data : counters_)
@@ -1384,6 +1546,15 @@ private:
             }
           }
           return;
+        }
+        if (memory_proof_ && count > 0) {
+          Bounds iv = Unknown(op->loop_var.dtype()).range;
+          int64_t last_offset = (count - 1) * step.lo;
+          if (count > 4096 || min.lo == kNegInf || min.lo < iv.lo ||
+              min.hi == kInf || min.hi > iv.hi - last_offset) {
+            ForgetLoop(op->body);
+            return;
+          }
         }
         ICHECK(count <= 4096)
             << "T.dist cannot prove cumulative expected for loop extent "
@@ -1424,6 +1595,10 @@ private:
             PrimExpr condition = analyzer_.Simplify(Resolve(op->condition));
             if (is_zero(condition))
               return;
+            if (memory_proof_ && (!is_one(condition) || count == 4096)) {
+              ForgetLoop(op->body);
+              return;
+            }
             ICHECK(is_one(condition) && count < 4096)
                 << "T.dist cannot prove cumulative expected for a "
                    "data-dependent while";
@@ -1484,6 +1659,8 @@ private:
     if (const auto *op = stmt.as<BlockNode>()) {
       auto body = Build(op->body);
       return [this, op, body] {
+        if (memory_proof_ && op->init)
+          ForgetLoop(op->init.value());
         if (auto init = op->annotations.Get(tl::attr::kLocalVarInit)) {
           for (const auto &[data, value] :
                Downcast<Map<Var, PrimExpr>>(init.value()))
@@ -1493,6 +1670,8 @@ private:
       };
     }
     const auto *eval = stmt.as<EvaluateNode>();
+    if (memory_proof_ && !eval)
+      return [this, stmt] { ForgetLoop(stmt); };
     ICHECK(eval) << "Unsupported expected growth summary statement "
                  << stmt->GetTypeKey();
     const auto *call = eval->value.as<CallNode>();
@@ -1508,7 +1687,7 @@ private:
   }
 
   Stmt source_;
-  bool enabled_, nonnegative_{true};
+  bool enabled_, memory_proof_, nonnegative_{true}, definite_{true};
   size_t work_{0};
   arith::Analyzer analyzer_;
   State memory_;
@@ -1517,6 +1696,7 @@ private:
   std::unordered_set<const VarNode *> needed_vars_, counters_, remote_;
   std::unordered_set<const StmtNode *> relevant_;
   std::unordered_map<const VarNode *, int64_t> peaks_;
+  std::unordered_set<const StmtNode *> proven_guards_, unproven_guards_;
 };
 
 class InjectDistSignalAdvance : public StmtExprMutator {
@@ -1524,7 +1704,8 @@ public:
   explicit InjectDistSignalAdvance(
       const PrimFunc &func,
       std::unordered_set<const EvaluateNode *> empty_submits)
-      : empty_submits_(std::move(empty_submits)), bounds_(func) {}
+      : empty_submits_(std::move(empty_submits)), bounds_(func),
+        memory_bounds_(func, /*memory_proof=*/true) {}
 
   static PrimFunc
   Run(PrimFunc func,
@@ -1532,6 +1713,24 @@ public:
     InjectDistSignalAdvance injector(func, std::move(empty_submits));
     Stmt body = injector(func->body);
     injector.bounds_.Check();
+    auto proven = injector.memory_bounds_.ProveMemoryGuards();
+    if (!proven.empty()) {
+      class RemoveProvenGuards : public StmtExprMutator {
+      public:
+        explicit RemoveProvenGuards(
+            const std::unordered_set<const StmtNode *> &proven)
+            : proven_(proven) {}
+
+      private:
+        Stmt VisitStmt_(const EvaluateNode *op) final {
+          if (proven_.count(op))
+            return Evaluate(0);
+          return StmtExprMutator::VisitStmt_(op);
+        }
+        const std::unordered_set<const StmtNode *> &proven_;
+      };
+      body = RemoveProvenGuards(proven)(body);
+    }
     if (!body.same_as(func->body)) {
       func.CopyOnWrite()->body = std::move(body);
     }
@@ -1613,9 +1812,11 @@ private:
       // Preserve the original growth site before runtime storage casts. The
       // function's final mathematical flag bounds are checked after emission.
       bounds_.Register(call, expected, call->args[1]);
-      PrimExpr delta = CastDistStorage(expected->dtype, call->args[1]);
-      PrimExpr next = Cast(expected->dtype, expected + delta);
-      return BufferStore(expected->buffer, next, expected->indices);
+      return UpdateExpected(call, expected, call->args[1], const_true(),
+                            [&](const PrimExpr &next) {
+                              return BufferStore(expected->buffer, next,
+                                                 expected->indices);
+                            });
     }
     if (call->op.same_as(dist_completion_init_())) {
       return InitializeCompletion(call);
@@ -1653,6 +1854,46 @@ private:
                     pending_count->indices),
         body,
     });
+  }
+
+  template <typename Store>
+  Stmt UpdateExpected(const CallNode *call, const BufferLoad &current,
+                      const PrimExpr &delta, const PrimExpr &advance,
+                      Store store) {
+    DataType dtype = current.dtype();
+    auto next = [&](const PrimExpr &value) {
+      PrimExpr typed_delta = CastDistStorage(dtype, value);
+      return Cast(dtype,
+                  current + (is_one(advance) ? typed_delta
+                                             : Select(advance, typed_delta,
+                                                      make_zero(dtype))));
+    };
+    if (dtype != DataType::UInt(32) || is_zero(delta) || is_zero(advance))
+      return store(next(delta));
+
+    constexpr const char *message =
+        "T.dist MEMORY cumulative expected exceeds 4294967295";
+    auto literal = FiniteWidthInteger::Literal(delta);
+    if (literal && is_one(advance))
+      ICHECK(*literal <= UINT32_MAX) << message;
+
+    // Check the original delta against the remaining headroom. A widened sum
+    // could still overflow if the delta is an arbitrary uint64 value.
+    PrimExpr remaining = make_const(dtype, UINT32_MAX) - current;
+    auto checked_store = [&](const PrimExpr &value) {
+      PrimExpr fits = Cast(DataType::UInt(64), value) <=
+                      Cast(DataType::UInt(64), remaining);
+      Stmt guard = Evaluate(
+          Call(DataType::Handle(), dist_check_expected(), {!advance || fits}));
+      memory_bounds_.RegisterGuard(
+          call, current, Select(advance, delta, make_zero(delta.dtype())),
+          guard);
+      return SeqStmt::Flatten(Array<Stmt>{guard, store(next(value))});
+    };
+    if (literal || delta.as<VarNode>())
+      return checked_store(delta);
+    Var checked_delta("signal_delta", delta.dtype());
+    return LetStmt(checked_delta, delta, checked_store(checked_delta));
   }
 
   Stmt InitializeCompletion(const CallNode *call) {
@@ -1693,21 +1934,19 @@ private:
           completion_expect->region[0]->min + IntImm(DataType::Int(32), index);
       PrimExpr pending_index =
           pending->region[0]->min + IntImm(DataType::Int(32), index);
-      PrimExpr current = BufferLoad(signal_expect->buffer, {signal_index});
+      BufferLoad current(signal_expect->buffer, {signal_index});
       if (!is_zero(advance_expected))
         bounds_.Register(
-            call, Downcast<BufferLoad>(current),
+            call, current,
             Select(advance_expected, delta, make_zero(delta.dtype())));
-      PrimExpr typed_delta =
-          CastDistStorage(signal_expect->buffer->dtype, delta);
-      PrimExpr next =
-          Cast(signal_expect->buffer->dtype,
-               current + Select(advance_expected, typed_delta,
-                                make_zero(signal_expect->buffer->dtype)));
-      statements.push_back(
-          BufferStore(completion_expect->buffer, next, {completion_index}));
-      statements.push_back(
-          BufferStore(signal_expect->buffer, next, {signal_index}));
+      statements.push_back(UpdateExpected(
+          call, current, delta, advance_expected, [&](const PrimExpr &next) {
+            return SeqStmt({
+                BufferStore(completion_expect->buffer, next,
+                            {completion_index}),
+                BufferStore(signal_expect->buffer, next, {signal_index}),
+            });
+          }));
       statements.push_back(BufferStore(pending->buffer,
                                        Cast(pending->buffer->dtype, active),
                                        {pending_index}));
@@ -1732,6 +1971,7 @@ private:
 
   std::unordered_set<const EvaluateNode *> empty_submits_;
   ExpectedFinalBounds bounds_;
+  ExpectedFinalBounds memory_bounds_;
 };
 
 PrimFunc Run(PrimFunc func) {

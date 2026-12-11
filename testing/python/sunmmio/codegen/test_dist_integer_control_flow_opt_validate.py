@@ -217,8 +217,13 @@ def test_uint8_loop_keeps_unsigned_trip_count(tmp_path):
 def test_unsigned_loop_min_and_iv_keep_tir_dtype(tmp_path, width):
     result, source = generate(integer_loop_kernel, tmp_path, width=width, mode="window")
     for n in (0, (1 << (width - 1)) - 1, 1 << (width - 1), (1 << width) - 3):
-        _, events = trace_suvm_control_flow(result, source, rank_id=0, n=n)
-        assert [e[1] for e in events if e[0] == "wait"] == [n, (2 * n + 1) & 0xFFFFFFFF]
+        total = 2 * n + 1
+        if total >= 1 << 32:
+            with pytest.raises(OverflowError, match="signal expected value overflow"):
+                trace_suvm_control_flow(result, source, rank_id=0, n=n)
+        else:
+            _, events = trace_suvm_control_flow(result, source, rank_id=0, n=n)
+            assert [e[1] for e in events if e[0] == "wait"] == [n, total]
 
 
 def test_signed_loop_keeps_negative_start(tmp_path):
@@ -350,13 +355,17 @@ def test_signed_window_checks_endpoint_before_using_known_count(tmp_path, stride
 
 def test_uint64_window_restores_full_width_iv(tmp_path):
     result, source = generate(wide_window_kernel, tmp_path, span=5, stride=2, mode="high")
-    for n in (0, (1 << 63) - 1, 1 << 63, (1 << 64) - 6):
-        _, events = trace_suvm_control_flow(result, source, rank_id=0, n=n)
+    for n in (0, 1 << 62, (1 << 63) - 1, 1 << 63, (1 << 64) - 6):
         total, expected = 0, []
         for offset in (0, 2, 4):
-            total = (total + ((n + offset) >> 32)) & 0xFFFFFFFF
+            total += (n + offset) >> 32
             expected.append(total)
-        assert [e[1] for e in events if e[0] == "wait"] == expected
+        if total >= 1 << 32:
+            with pytest.raises(OverflowError, match="signal expected value overflow"):
+                trace_suvm_control_flow(result, source, rank_id=0, n=n)
+        else:
+            _, events = trace_suvm_control_flow(result, source, rank_id=0, n=n)
+            assert [e[1] for e in events if e[0] == "wait"] == expected
 
 
 @pytest.mark.parametrize("stride,span,mode", [(2, 5, "offset"), (1 << 63, (1 << 63) + 1, "high")])
@@ -364,13 +373,17 @@ def test_public_uint64_for_step_is_applied_to_logical_iv(tmp_path, stride, span,
     result, source = generate(wide_window_kernel, tmp_path, span=span, stride=stride, mode=mode)
     positions = (0, (1 << 63) - 2) if mode == "high" else (0, (1 << 63) - 1, (1 << 64) - 6)
     for n in positions:
-        _, events = trace_suvm_control_flow(result, source, rank_id=0, n=n)
         total, expected = 0, []
         for offset in range(0, span, stride):
             delta = (n + offset) >> 32 if mode == "high" else offset
-            total = (total + delta) & 0xFFFFFFFF
+            total += delta
             expected.append(total)
-        assert [e[1] for e in events if e[0] == "wait"] == expected
+        if total >= 1 << 32:
+            with pytest.raises(OverflowError, match="signal expected value overflow"):
+                trace_suvm_control_flow(result, source, rank_id=0, n=n)
+        else:
+            _, events = trace_suvm_control_flow(result, source, rank_id=0, n=n)
+            assert [e[1] for e in events if e[0] == "wait"] == expected
 
 
 @pytest.mark.parametrize("signed", [False, True])

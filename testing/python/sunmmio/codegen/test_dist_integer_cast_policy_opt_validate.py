@@ -240,11 +240,16 @@ def test_finite_width_conversions_at_boundaries(tmp_path, source_type, dest_type
         assert [event[1] for event in events if event[0] == "wait"] == [expected]
 
 
-def test_memory_delta_generated_storage_cast(tmp_path):
+def test_memory_delta_is_checked_before_generated_storage_cast(tmp_path):
     result, source = generate(storage_cast_kernel, tmp_path)
-    for n in (0, 1 << 32, (1 << 32) + 3, (1 << 64) - 1):
+    lowered = validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--suvm-to-llvm-pipeline",))
+    assert "llvm.intr.trap" in lowered.stdout
+    for n in (0, 1, (1 << 32) - 2):
         _, events = trace_suvm_control_flow(result, source, n=n, rank_id=0)
-        assert [event[1] for event in events if event[0] == "wait"] == [n % (1 << 32), (n + 1) % (1 << 32)]
+        assert [event[1] for event in events if event[0] == "wait"] == [n, n + 1]
+    for n in ((1 << 32) - 1, 1 << 32, (1 << 64) - 1):
+        with pytest.raises(OverflowError, match="signal expected value overflow"):
+            trace_suvm_control_flow(result, source, n=n, rank_id=0)
 
 
 def test_unsupported_cast_fails_before_simplification():

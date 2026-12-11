@@ -316,6 +316,7 @@ public:
     (void)buffer;
     (void)type;
   }
+  virtual void DistCheckExpected(const SunMMIOValue &condition) = 0;
 };
 
 class CodeGenTileLangSunMMIO final

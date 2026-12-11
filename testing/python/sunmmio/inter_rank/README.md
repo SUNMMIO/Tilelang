@@ -14,7 +14,7 @@ SUVM MLIR 生成和 A4E 编译约束由[点对点 codegen 测试](../codegen/tes
 | `test_dist_signal_planning.py` | signal/SignalList 声明、kind/scope、容量分配与 sender 约束 |
 | `test_dist_signal_state.py` | expected/generation 状态推进、多目的端、重复 wait 与循环复用 |
 | `test_dist_state_storage.py` | 普通软件状态的 RSRAM/i32 存储、padding、布局传递及信号边界转换 |
-| `test_dist_memory_state.py` | MEMORY uint32 软件存储、不检查累计上界及 i64 接口零扩展 |
+| `test_dist_memory_state.py` | MEMORY uint32 软件存储、累计上界检查及 i64 接口零扩展 |
 | `test_dist_expected*.py` | 逻辑 u8 expected 最终峰值、分支合并和数值摘要的边界回归 |
 | `test_dist_auxiliary_scope.py` | 通信辅助数组的 RSRAM 准入、显式 copy、非零 region 和标量 delta 边界 |
 | `test_dist_region_validation.py` | dist 通用 region 检查接入、完整尾 tile、covered extent 与检查开关边界 |
@@ -37,7 +37,7 @@ kernel factory 留在所属功能文件中，测试文件之间不相互导入�
 多 rank kernel 在 DSL 检查 copy 区域、分配形状和 signal 数量时，以及在绑定 SunMMIO target 后的首次 TIR 化简前，使用同一套定宽规则。可证明保值的整数转换沿用原表达式。
 标量窄化显式保留目标宽度的低位。8、16、32、64 位的同宽符号转换保留位模式，扩宽同时改变符号时先按源类型扩展。
 需要回绕的动态向量窄化或无法证明为静态分配大小的回绕形状会在编译时诊断。
-在 `T.Tiles` 内，局部值按实际标量或 tile 操作数转换，地址仍按标量索引处理。信号写入软件存储时复用相同规则，FLAGREG 的峰值检查使用原始 delta。
+在 `T.Tiles` 内，局部值按实际标量或 tile 操作数转换，地址仍按标量索引处理。FLAGREG 的接收期望值在编译期检查上限 255。MEMORY 的接收期望值上限为 `2**32 - 1`。可证明安全的更新直接写回，编译期已知超限时报错，其余更新在写回前检查。
 [整数转换 codegen 测试](../codegen/test_dist_integer_cast_policy_opt_validate.py)
 
 普通 `put` 的本地 copy、跨 row 搬运和远端发送共用拓扑规划确认的源。嵌套 signed 64 位循环的次数证明使用可验证的外层逻辑 IV 范围。

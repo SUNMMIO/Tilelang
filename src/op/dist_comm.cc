@@ -84,6 +84,8 @@ TIR_DEFINE_DIST_BUILTIN(dist_wait_signals, "tl.dist_wait_signals",
                         "dist_wait_signals", 2, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_wait_send, "tl.dist_wait_send", "dist_wait_send",
                         0, kOpaque);
+TIR_DEFINE_DIST_BUILTIN(dist_check_expected, "tl.dist_check_expected",
+                        "dist_check_expected", 1, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_expect, "tl.dist_expect", "dist_expect", 2,
                         kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_expect_, "tl.dist_expect_", "dist_expect_", 2,
