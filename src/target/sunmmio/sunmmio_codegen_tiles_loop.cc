@@ -19,6 +19,7 @@
 #include <tvm/arith/pattern.h>
 #include <tvm/ir/op.h>
 #include <tvm/node/structural_equal.h>
+#include <tvm/node/structural_hash.h>
 #include <tvm/runtime/logging.h>
 
 namespace tvm {
@@ -43,6 +44,33 @@ bool IsSunmmioLocalVarBuffer(const tir::Buffer &buffer) {
   }
   return buffer.scope() == "local.var";
 }
+
+// An FP32 consumer outside a foldable multiply still materializes the
+// promotion. Compare expressions structurally: two uses of a[i,j] need
+// not share a TIR node.
+class RequiredPromotions : public StmtExprVisitor {
+public:
+  std::unordered_set<PrimExpr, StructuralHash, StructuralEqual> casts;
+
+private:
+  void VisitExpr_(const CastNode *op) final {
+    if (op->dtype == DataType::Float(32) &&
+        op->value.dtype() == DataType::BFloat(16))
+      casts.insert(ffi::GetRef<PrimExpr>(op));
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const MulNode *op) final {
+    for (const PrimExpr &arg : {op->a, op->b}) {
+      const auto *cast = arg.as<CastNode>();
+      if (op->dtype == DataType::Float(32) && cast &&
+          cast->value.dtype() == DataType::BFloat(16))
+        VisitExpr(cast->value);
+      else
+        VisitExpr(arg);
+    }
+  }
+};
 
 struct TilesScopeInfo {
   const ForNode *root{nullptr};
@@ -634,6 +662,8 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     return false;
   }
 
+  RequiredPromotions required_promotions;
+  required_promotions(op->body);
   TilesScopeInfo scope;
   scope.root = op;
   scope.domain_shape =
@@ -1481,7 +1511,11 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       return DataType::Int(16);
     }
     if ((dtype.is_float() && dtype.bits() == 32) ||
-        (dtype.is_int() && dtype.bits() == 32)) {
+        ((dtype.is_int() || dtype.is_uint()) && dtype.bits() == 32)) {
+      return DataType::Int(32);
+    }
+    if (dtype.is_float8_e4m3fn() || dtype.is_float8_e8m0fnu() ||
+        dtype.is_float4_e2m1fn()) {
       return DataType::Int(32);
     }
     LOG(FATAL) << "Unsupported masked tile dtype for SunMMIO mask index "
@@ -1908,15 +1942,11 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     if (loop_it == scope.domain_loops.end()) {
       return std::nullopt;
     }
-    size_t loop_axis =
-        static_cast<size_t>(std::distance(scope.domain_loops.begin(), loop_it));
-    ICHECK_LT(loop_axis, scope.domain_values.size());
     auto execution_axis = GetExecutionAxisAnnotation(loop);
     if (!execution_axis.has_value()) {
-      // Tiles lowering replaces the complete source extent with the
-      // materialized domain value instead of recursively lowering it.
-      MarkVisitedExprTree(loop->extent);
-      return scope.domain_values[loop_axis];
+      // Reduction lowering can reorder non-tiled axes. Lexical loop position
+      // therefore does not identify the corresponding logical domain axis.
+      return EnsureIndex(EvalExpr(loop->extent));
     }
     ICHECK_GE(execution_axis.value(), 0);
     ICHECK_LT(static_cast<size_t>(execution_axis.value()),
@@ -2052,6 +2082,23 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       if (outer_strides_are_aligned) {
         SunMMIOValue tile_partition = EnsureIndex(
             access.partition_indices[static_cast<size_t>(tiled_dim)]);
+        int64_t storage_word_elems = 32 / access.buffer->dtype.bits();
+        if (access.buffer->dtype.bits() < 16 &&
+            access.tile_shape[0] % storage_word_elems == 0 &&
+            access.aligned_load_elems % storage_word_elems == 0) {
+          // Keep word alignment explicit for low-bit slice lowering.
+          auto word_base =
+              mul_index(tile_partition, make_index_const(access.tile_shape[0] /
+                                                         storage_word_elems));
+          auto carrier_words =
+              make_index_const(access.aligned_load_elems / storage_word_elems);
+          auto indices = access.partition_indices;
+          indices[static_cast<size_t>(tiled_dim)] =
+              div_index(word_base, carrier_words);
+          auto offset = mul_index(mod_index(word_base, carrier_words),
+                                  make_index_const(storage_word_elems));
+          return Aligned1DAddressInfo{offset, indices};
+        }
         SunMMIOValue tile_base_elem =
             mul_index(tile_partition, make_index_const(access.tile_shape[0]));
         SunMMIOValue aligned_elems =
@@ -2083,15 +2130,14 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       linear_elem = add_index(linear_elem, dim_offset);
     }
 
-    int64_t dtype_bytes = static_cast<int64_t>(
-        CanonicalizeSuvmDType(access.buffer->dtype).bytes());
-    SunMMIOValue elem_size = make_index_const(dtype_bytes);
-    SunMMIOValue aligned_bytes = make_index_const(access.aligned_load_bytes);
+    int64_t dtype_bits = CanonicalizeSuvmDType(access.buffer->dtype).bits();
+    SunMMIOValue elem_size = make_index_const(dtype_bits);
+    SunMMIOValue aligned_bits = make_index_const(access.aligned_load_bytes * 8);
     SunMMIOValue aligned_elems = make_index_const(access.aligned_load_elems);
-    SunMMIOValue base_bytes = mul_index(linear_elem, elem_size);
-    SunMMIOValue region_index = div_index(base_bytes, aligned_bytes);
-    SunMMIOValue offset_bytes = mod_index(base_bytes, aligned_bytes);
-    SunMMIOValue offset_elems = div_index(offset_bytes, elem_size);
+    SunMMIOValue base_bits = mul_index(linear_elem, elem_size);
+    SunMMIOValue region_index = div_index(base_bits, aligned_bits);
+    SunMMIOValue offset_bits = mod_index(base_bits, aligned_bits);
+    SunMMIOValue offset_elems = div_index(offset_bits, elem_size);
 
     std::vector<SunMMIOValue> aligned_partition_indices(memtensor_shape.size(),
                                                         make_index_const(0));
@@ -3600,17 +3646,37 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     }
     auto emit_binary = [&](BinaryOp op, const PrimExpr &lhs_expr,
                            const PrimExpr &rhs_expr, DataType dtype) {
+      bool is_bitwise =
+          op == BinaryOp::kAnd || op == BinaryOp::kOr || op == BinaryOp::kXor;
       bool supports_mixed_precision = supports_mixed_precision_binary(op);
       std::optional<DataType> integer_preferred =
           canonical_integer_preferred_dtype(preferred_dtype);
       DataType expr_result_dtype = CanonicalizeSuvmDType(dtype).with_lanes(1);
+      // Narrowing a uniform numerator or divisor before division can change
+      // the quotient even when the consumer only needs a narrow result.
       bool use_integer_preferred =
-          integer_preferred.has_value() && expr_result_dtype.is_int();
+          integer_preferred.has_value() && expr_result_dtype.is_int() &&
+          op != BinaryOp::kFloorDiv && op != BinaryOp::kFloorMod;
       std::optional<DataType> operand_preferred_dtype =
           (supports_mixed_precision || use_integer_preferred) ? preferred_dtype
                                                               : std::nullopt;
-      SunMMIOValue lhs = lower_expr(lhs_expr, state, operand_preferred_dtype);
-      SunMMIOValue rhs = lower_expr(rhs_expr, state, operand_preferred_dtype);
+      auto lower_operand = [&](const PrimExpr &operand) {
+        // TIR promotes BF16 inputs to the common FP32 multiply dtype. The
+        // hardware accepts BF16 directly. Evaluate the original operand at
+        // its own dtype so any earlier BF16 rounding still takes place.
+        if (op == BinaryOp::kMul && dtype == DataType::Float(32)) {
+          const auto *cast = operand.as<CastNode>();
+          if (cast && cast->dtype == dtype &&
+              cast->value.dtype() == DataType::BFloat(16) &&
+              !required_promotions.casts.count(operand)) {
+            MarkVisitedExprRoot(operand);
+            return lower_expr(cast->value, state, std::nullopt);
+          }
+        }
+        return lower_expr(operand, state, operand_preferred_dtype);
+      };
+      SunMMIOValue lhs = lower_operand(lhs_expr);
+      SunMMIOValue rhs = lower_operand(rhs_expr);
       DataType result_dtype =
           use_integer_preferred
               ? integer_preferred.value()
@@ -3625,6 +3691,40 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         return builder_->Binary(NewValueName(), op,
                                 arithmetic_flavor_for_dtype(result_dtype), lhs,
                                 rhs, result_type, result_dtype);
+      }
+      if (is_bitwise) {
+        auto is_supported_integer_dtype = [](DataType value_dtype) {
+          value_dtype = CanonicalizeSuvmDType(value_dtype);
+          return (value_dtype.is_int() || value_dtype.is_uint()) &&
+                 value_dtype.bits() == 32 && value_dtype.lanes() == 1;
+        };
+        if (result_dtype.is_bool()) {
+          bool has_mask_operands = IsTileLike(lhs) && IsTileLike(rhs) &&
+                                   lhs.dtype.is_bool() && rhs.dtype.is_bool();
+          if (!has_mask_operands) {
+            UnsupportedExpr(
+                expr.get(),
+                "SunMMIO i1 tile bitwise operations require two mask tile "
+                "operands");
+          }
+        } else {
+          std::optional<DataType> unsupported_dtype;
+          if (IsTileLike(lhs) && !is_supported_integer_dtype(lhs.dtype)) {
+            unsupported_dtype = lhs.dtype;
+          } else if (IsTileLike(rhs) &&
+                     !is_supported_integer_dtype(rhs.dtype)) {
+            unsupported_dtype = rhs.dtype;
+          } else if (!is_supported_integer_dtype(result_dtype)) {
+            unsupported_dtype = result_dtype;
+          }
+          if (unsupported_dtype.has_value()) {
+            std::ostringstream detail;
+            detail << "SunMMIO tile bitwise operations require int32 or "
+                      "uint32 elements, got "
+                   << unsupported_dtype.value();
+            UnsupportedExpr(expr.get(), detail.str());
+          }
+        }
       }
       std::vector<int64_t> result_shape = tile_result_shape(lhs, rhs);
       lhs = orient_expr_tile_operand(lhs, lhs_expr, result_shape);
@@ -3651,14 +3751,22 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         lhs = cast_value_to_dtype(lhs, result_dtype);
         rhs = cast_value_to_dtype(rhs, result_dtype);
       }
-      return builder_->Binary(NewValueName(), op,
-                              arithmetic_flavor_for_dtype(result_dtype), lhs,
-                              rhs, tile_type, result_dtype);
+      ArithmeticFlavor flavor = is_bitwise && result_dtype.is_bool()
+                                    ? ArithmeticFlavor::kBool
+                                    : arithmetic_flavor_for_dtype(result_dtype);
+      return builder_->Binary(NewValueName(), op, flavor, lhs, rhs, tile_type,
+                              result_dtype);
     };
     auto emit_compare_to_shape =
         [&](CompareOp op, const PrimExpr &lhs_expr, const PrimExpr &rhs_expr,
             const std::optional<std::vector<int64_t>> &forced_shape,
             std::optional<DataType> operand_preferred_dtype) {
+          // A uniform predicate produces a scalar i1. Its operands have
+          // no mask lane width constraint, even for a BF16 select.
+          if (operand_preferred_dtype &&
+              !infer_tile_expr_shape(lhs_expr, state) &&
+              !infer_tile_expr_shape(rhs_expr, state))
+            operand_preferred_dtype.reset();
           SunMMIOValue lhs =
               lower_expr(lhs_expr, state, operand_preferred_dtype);
           SunMMIOValue rhs =
@@ -4082,17 +4190,17 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
               tile_type,
               CanonicalizeSuvmDType(load->buffer->dtype).with_lanes(1));
         }
-        if (access.tile_rank == 1 && scope.tile_shape.size() == 2) {
-          std::vector<int64_t> unit_shape =
-              access.unsqueeze_axis == 1
-                  ? std::vector<int64_t>{access.tile_shape[0], 1}
-                  : std::vector<int64_t>{1, access.tile_shape[0]};
-          tile = checked_tile_unsqueeze(
-              tile, MakeTileType(load->buffer->dtype, unit_shape),
-              access.unsqueeze_axis,
-              CanonicalizeSuvmDType(load->buffer->dtype).with_lanes(1),
-              "rank-1 tile load orientation");
-        }
+      }
+      if (access.tile_rank == 1 && scope.tile_shape.size() == 2) {
+        std::vector<int64_t> unit_shape =
+            access.unsqueeze_axis == 1
+                ? std::vector<int64_t>{access.tile_shape[0], 1}
+                : std::vector<int64_t>{1, access.tile_shape[0]};
+        tile = checked_tile_unsqueeze(
+            tile, MakeTileType(load->buffer->dtype, unit_shape),
+            access.unsqueeze_axis,
+            CanonicalizeSuvmDType(load->buffer->dtype).with_lanes(1),
+            "rank-1 tile load orientation");
       }
       if (!access.promoted_unit_tile_view && !access.requires_aligned_1d_load &&
           !access.requires_aligned_2d_carrier) {
@@ -4118,13 +4226,17 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       return emit_binary(BinaryOp::kDiv, div->a, div->b, div->dtype);
     }
     if (const auto *div = expr.as<FloorDivNode>()) {
-      return emit_binary(BinaryOp::kDiv, div->a, div->b, div->dtype);
+      return emit_binary(div->dtype.is_int() ? BinaryOp::kFloorDiv
+                                             : BinaryOp::kDiv,
+                         div->a, div->b, div->dtype);
     }
     if (const auto *mod = expr.as<ModNode>()) {
       return emit_binary(BinaryOp::kMod, mod->a, mod->b, mod->dtype);
     }
     if (const auto *mod = expr.as<FloorModNode>()) {
-      return emit_binary(BinaryOp::kMod, mod->a, mod->b, mod->dtype);
+      return emit_binary(mod->dtype.is_int() ? BinaryOp::kFloorMod
+                                             : BinaryOp::kMod,
+                         mod->a, mod->b, mod->dtype);
     }
     if (const auto *min = expr.as<MinNode>()) {
       return emit_binary(BinaryOp::kMin, min->a, min->b, min->dtype);
@@ -4193,6 +4305,28 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     }
     if (const auto *call = expr.as<CallNode>()) {
       const auto *op_node = call->op.as<OpNode>();
+      if (op_node && op_node->name == "tl.sunmmio_slide_block") {
+        int64_t lanes = Downcast<IntImm>(call->args.back())->value;
+        auto complete_row = [&](SunMMIOValue value) {
+          // Full-row forwarding can bind a constant/scalar producer, including
+          // one folded to a scalar after fusion. Materialize its lane values;
+          // do not treat a partial vector as a scalar broadcast.
+          if (value.type.kind == SunMMIOType::Kind::kScalar) {
+            return builder_->TileFill(NewValueName(), value,
+                                      MakeTileType(value.dtype, {lanes}),
+                                      value.dtype);
+          }
+          ICHECK(ExtractStaticShape(value.type) == std::vector<int64_t>{lanes})
+              << "slide block must lower to its complete column interval";
+          return value;
+        };
+        auto current =
+            complete_row(lower_expr(call->args[0], state, std::nullopt));
+        std::optional<SunMMIOValue> next;
+        if (call->args.size() == 3)
+          next = complete_row(lower_expr(call->args[1], state, std::nullopt));
+        return EmitSlideBlock(current, next, lanes);
+      }
       if (op_node && op_node->name == "tl.infinity") {
         ICHECK_EQ(call->args.size(), 1U)
             << "tl.infinity expects one dtype argument";
@@ -4259,6 +4393,21 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         return emit_binary(BinaryOp::kMod, call->args[0], call->args[1],
                            call->dtype);
       }
+      if (op_node && call->args.size() == 2 &&
+          op_node->name == "tir.bitwise_and") {
+        return emit_binary(BinaryOp::kAnd, call->args[0], call->args[1],
+                           call->dtype);
+      }
+      if (op_node && call->args.size() == 2 &&
+          op_node->name == "tir.bitwise_or") {
+        return emit_binary(BinaryOp::kOr, call->args[0], call->args[1],
+                           call->dtype);
+      }
+      if (op_node && call->args.size() == 2 &&
+          op_node->name == "tir.bitwise_xor") {
+        return emit_binary(BinaryOp::kXor, call->args[0], call->args[1],
+                           call->dtype);
+      }
       if (op_node && op_node->name == "tl.ieee_frcp") {
         ICHECK_EQ(call->args.size(), 2U)
             << "tl.ieee_frcp expects value and rounding mode";
@@ -4274,8 +4423,8 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     }
     UnsupportedExpr(expr.get(),
                     "Clean v4 tiles lowering currently supports only "
-                    "BufferLoad/add/sub/mul/div/mod/min/max/compare/select/"
-                    "cast/constants and selected unary math calls");
+                    "BufferLoad/add/sub/mul/div/mod/min/max/bitwise/compare/"
+                    "select/cast/constants and selected unary math calls");
   };
 
   lower_stmt = [&](const Stmt &stmt, TileBlockState *state) {
@@ -5079,7 +5228,7 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
             DataType::Int(32));
         std::vector<SunMMIOValue> live_out_values =
             collect_tile_live_out_values(state);
-        std::string iv = "%" + loop->loop_var->name_hint;
+        std::string iv = NewValueName();
         builder_->BeginFor(iv, min, upper, step, loop->annotations,
                            live_out_values);
         EnterScope();
@@ -5319,7 +5468,7 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         NewValueName(), BinaryOp::kAdd, ArithmeticFlavor::kIndex, min, extent,
         SunMMIOType{SunMMIOType::Kind::kIndex, DataType::Int(32), 1, {}},
         DataType::Int(32));
-    std::string iv = "%" + loop->loop_var->name_hint;
+    std::string iv = NewValueName();
     std::vector<SunMMIOValue> live_out_values =
         collect_tile_live_out_values(state);
     if (!live_out_values.empty()) {

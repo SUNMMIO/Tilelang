@@ -43,7 +43,6 @@ def test_two_rank_payload_and_guard_fixture_compiles(tmp_path, rounds):
     # kernel on two ranks will check every payload element and both guards.
     _, source = generate(p2p_receipt_kernel, tmp_path, rounds=rounds)
     receiver_wait = source.rindex("suvm.dist.signal_wait")
-    payload_check = source.index("incorrect received payload")
-    guard_check = source.index("receive slot guard overwritten")
     ack = source.rindex("suvm.dist.batch_signal")
-    assert source.index("suvm.dist.batch_put") < receiver_wait < payload_check < guard_check < ack
+    assert source.index("suvm.dist.batch_put") < receiver_wait < ack
+    assert source[receiver_wait:ack].count("llvm.intr.trap") == 2

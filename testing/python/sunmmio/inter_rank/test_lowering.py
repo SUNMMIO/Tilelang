@@ -12,21 +12,25 @@ from testing.python.sunmmio.inter_rank.tir_test_utils import (
 
 
 def test_lowering_captures_passes_and_extracts_device_kernel():
-    @T.prim_func
-    def main(
-        A: T.Tensor((32, 32), T.bfloat16),
-        B: T.Tensor((32, 32), T.bfloat16),
-    ):
-        with T.Kernel():
-            src = T.alloc_shared((32, 32), T.bfloat16, scope="shared.rsram")
-            dst = T.alloc_shared((32, 32), T.bfloat16, scope="shared.rsram")
+    @tilelang.jit(target="sunmmio")
+    def make_kernel():
+        @T.prim_func
+        def main(
+            A: T.Tensor((32, 32), T.bfloat16),
+            B: T.Tensor((32, 32), T.bfloat16),
+        ):
+            with T.Kernel():
+                src = T.alloc_shared((32, 32), T.bfloat16, scope="shared.rsram")
+                dst = T.alloc_shared((32, 32), T.bfloat16, scope="shared.rsram")
 
-            T.copy(A, src)
-            T.comm.broadcast(src, dst, (0, 0), direction="h")
-            T.copy(dst, B)
+                T.copy(A, src)
+                T.comm.broadcast(src, dst, (0, 0), direction="h")
+                T.copy(dst, B)
+
+        return main
 
     result = lower_to_device_tir(
-        main,
+        make_kernel.get_tir(),
         capture_passes=("tl.LowerTileOp", "tl.InjectSunmmioSync"),
     )
     device_mod = result.device_mod
@@ -48,14 +52,14 @@ def test_lowering_captures_passes_and_extracts_device_kernel():
     inject_sync_snapshot = result.pass_snapshot("tl.InjectSunmmioSync")
     assert inject_sync_snapshot.execution.phase == "OptimizeForTarget"
     inject_sync_op_names = collect_op_names(inject_sync_snapshot.mod)
-    assert "tl.barrier_arrive_and_wait" in inject_sync_op_names
+    assert "tl.barrier_init" in inject_sync_op_names
     assert "tl.sunmmio_sync" in inject_sync_op_names
     assert "tl.sync_token_id" not in inject_sync_op_names
     assert "tl.wait_token" not in inject_sync_op_names
 
     device_op_names = collect_op_names(device_func)
     assert device_op_names.count("tl.broadcast_") == 1
-    assert "tl.barrier_arrive_and_wait" in device_op_names
+    assert "tl.barrier_init" in device_op_names
     assert "tl.sunmmio_sync" in device_op_names
     assert "tl.sync_token_id" not in device_op_names
     assert "tl.wait_token" not in device_op_names

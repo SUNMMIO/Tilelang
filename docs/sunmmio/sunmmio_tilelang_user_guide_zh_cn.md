@@ -2,6 +2,9 @@
 
 [English](sunmmio_tilelang_user_guide.md) | [快速入门](sunmmio_tilelang_getting_started_zh_cn.md)
 
+BF16 偶数/奇数位置抽取接口 `T.pack_even` / `T.pack_odd`、布局限制及 lowering 见 [lane packing](lane_packing.md)。
+`T.slide_up` / `T.slide_down` 的移动距离、跨向量块语义和前缀和用法见[逻辑 buffer slide](buffer_slides.md)。
+
 本文面向已经熟悉基础 TileLang、但需要在 SunMMIO 目标上编写、迁移或调试 kernel 的用户。重点说明用户在前端编程时需要理解的硬件结构、编程模型、前端函数和常见写法。
 
 文档里的硬件名称使用 `SunMMIO`，TileLang target 使用规范的小写字符串 `sunmmio`；target 解析器仍兼容 `Sunmmio`。
@@ -257,13 +260,17 @@ Layout 描述 tensor 或 buffer 在内存中的组织方式。它和 sharding �
 from tilelang.layout import (
     make_row_major,
     make_zz_layout,
-    make_zn_layout,
+    make_nz_layout,
     make_zzz_layout,
-    make_nzz_layout,
+    make_zzn_layout,
 )
 ```
 
 如果 `MeshTensor` 不显式传 `layout`，当前实现会按 rank 和 dtype 分别为 global shape 与 shard shape 构造默认 layout：普通 dtype 的 rank 1 使用 1024-byte 对齐的 row-major，rank >= 2 使用最后两维为 32x32 分块的 ZZ；MX dtype 的 rank >= 2 使用 MXZZ，rank 1 不受支持。GEMM、块级搬运和核间 gather 等场景下，用户通常不需要手动声明 layout。
+
+mesh 维度解析后，对于普通、按字节存储 dtype 的静态连续 rank-1 DRAM shard，若本地有效数据不足 1024 字节，编译器会使其物理覆盖至少达到 1024 字节；全局 tensor 显式指定 compact row-major 时也适用。逻辑 shape 和有效元素数不变。如果因此调整了用户显式声明后派生的 shard 布局，编译器会输出包含 buffer 名称、逻辑长度及调整前后覆盖字节数的 warning；host 必须提供对应的每核 padding。例如 BF16 `[1536]` 沿四个 mesh 列分片，每核仍有 384 个有效元素，但使用 512 元素（1024 字节）的物理覆盖。更大的显式布局、带 stride 的 view，以及非 MeshTensor 的原始 buffer 不由此规则改写。
+
+对相同 shape 的完整 DRAM↔RSRAM buffer copy，布局推导会将带 padding 的 rank-1 row-major 覆盖传播到没有冲突约束的 RSRAM buffer，避免仅因 padding 不一致触发布局转换。普通 RSRAM 对齐要求仍为 64 字节；采用更强的 1024 字节覆盖是为了配合 DRAM 搬运。归约输出与写回等非 strict 的一维 row-major 布局请求若仅覆盖长度不同，可保留更大的覆盖范围。显式或 strict 的 SRAM 布局不被覆盖；padding 也不会成为有效计算或归约输入。同一个 RSRAM buffer 用于输入和输出拷贝时，两端 DRAM shard 需要兼容的物理覆盖。例如，144 个 FP32 元素的输入覆盖 1024 字节、输出覆盖 2048 字节时，当前后端无法生成所需的一维布局转换。
 
 显式 layout 主要用于高级场景，例如需要与外部固定数据格式对接、复现已有 layout、或调试 layout 相关问题。此时可以手动构造 layout：
 
@@ -374,7 +381,7 @@ core 可以用线性 id，也可以用 `(row, col)` 坐标表示。一般来说�
 T.comm.broadcast(A_shared, B_shared, src_core=(0, 0), direction="horizontal")
 T.comm.put(A_shared, B_shared, src_core=(1, 2), dst_core=(2, 3))
 T.comm.all_gather(A_local, A_gathered, direction="horizontal", axis=-1)
-T.comm.all_reduce(A_shared, Out_shared, "sum", direction="all", dim=-1)
+T.comm.all_reduce(A_shared, Out_shared, "sum", direction="all")
 ```
 
 选择接口时可以按语义判断：
@@ -382,7 +389,7 @@ T.comm.all_reduce(A_shared, Out_shared, "sum", direction="all", dim=-1)
 - `broadcast`：一个源 core 向某个方向上的多个 core 发送相同数据。
 - `put`：一个源 core 向一个目标 core 发送数据。
 - `all_gather`：多个 core 各自贡献一段数据，并在接收 buffer 中拼接。
-- `all_reduce`：多个 core 的数据做 reduce，并得到 reduce 结果。
+- `all_reduce`：对多个 core 上相同位置的元素做 reduce。它保留完整的本地 shape，不会归约本地 tensor 的某个维度。
 
 `all_gather` 的 recv shape 需要与 direction 和 axis 匹配：
 
@@ -464,21 +471,21 @@ def kernel_factory(*args, **kwargs):
 - `target`：目标后端。SunMMIO kernel 建议显式写 `target="sunmmio"`。
 - 被装饰的函数：通常返回一个 `@T.prim_func` 或内部 `main` 函数。
 
-**`driver.get_sunmmio_device_mesh_config`**
+**`get_sunmmio_target_mesh_config`**
 
 ```python
-from tilelang.carver.arch import driver
+from tilelang.utils.target import get_sunmmio_target_mesh_config
 
-nrows, ncols = driver.get_sunmmio_device_mesh_config()
+nrows, ncols = get_sunmmio_target_mesh_config("sunmmio")
 ```
 
-`get_sunmmio_device_mesh_config()` 当前返回具体的默认 device mesh 形状 `(4, 4)`。
+`get_sunmmio_target_mesh_config()` 返回指定编译 target 中编码的具体 mesh 形状。简写 target `"sunmmio"` 当前解析为默认的 `(4, 4)`。
 
-- 参数：无。
+- `target`：可选 target 字符串或 `tvm.target.Target`。省略时优先读取当前 target context；如果没有当前 target，则使用默认 SunMMIO target。
 - 返回值：`(nrows, ncols)`。
 - `nrows`：mesh 的行数，对应纵向 core 数。
 - `ncols`：mesh 的列数，对应横向 core 数。
-- 常见用途：host 侧检查和诊断。kernel 类型、启动 extent 和 buffer shape 通常应使用 `T.mesh_nrows()`、`T.mesh_ncols()`、`T.mesh_ncores()`，由编译 target 负责解析。
+- 常见用途：为 sunsim 等 host 侧调用提供具体整数。kernel 类型、启动 extent 和 buffer shape 应使用 `T.mesh_nrows()`、`T.mesh_ncols()`、`T.mesh_ncores()`，它们由同一个编译 target 负责解析。
 
 **`driver.get_sunmmio_device_properties`**
 
@@ -486,10 +493,10 @@ nrows, ncols = driver.get_sunmmio_device_mesh_config()
 props = driver.get_sunmmio_device_properties()
 ```
 
-`get_sunmmio_device_properties()` 返回仓库当前静态定义的 A4E device 描述，尚不会查询 runtime device。
+`get_sunmmio_device_properties()` 返回仓库当前静态定义的 A4E 每 core 存储描述，尚不会查询 runtime device。mesh 不属于这个对象；mesh 统一由编译 target 描述。
 
 - `device_id`：可选 device 索引，当前未使用，默认值为 `0`。
-- 返回值：`SunmmioDeviceProperties`，包含 `mesh_config`、`RsramPerCore`、`WSRAMperCore` 和 `ASRAMPerCore` 字段。
+- 返回值：`SunmmioDeviceProperties`，包含 `RsramPerCore`、`WSRAMperCore` 和 `ASRAMPerCore` 字段。
 - 常见用途：host 侧检查；不要把这些值当作 runtime capability query。
 
 ### 3.2 MeshTensor、Placement 与 Layout
@@ -571,15 +578,15 @@ B_layout = make_zz_layout((K, N), [0, 1], (32, 32))
 C_layout = make_zz_layout((M, N), [0, 1], (32, 32))
 ```
 
-**`make_zn_layout`**
+**`make_nz_layout`**
 
 ```python
-from tilelang.layout import make_zn_layout
+from tilelang.layout import make_nz_layout
 
-layout = make_zn_layout(shape, axes, block_shape)
+layout = make_nz_layout(shape, axes, block_shape)
 ```
 
-`make_zn_layout` 构造 ZN layout。
+`make_nz_layout` 构造 NZ layout。
 
 - `shape`：tensor 的逻辑 shape。
 - `axes`：参与布局变换的维度。
@@ -603,21 +610,25 @@ layout = make_zzz_layout(shape, axes, block_shape, cluster_shape)
 - `cluster_shape`：cluster 级组织形状。
 - 返回值：layout 对象。
 
-**`make_nzz_layout`**
+**`make_zzn_layout`**
 
 ```python
-from tilelang.layout import make_nzz_layout
+from tilelang.layout import make_zzn_layout
 
-layout = make_nzz_layout(shape, axes, block_shape, cluster_shape)
+layout = make_zzn_layout(shape, axes, block_shape, cluster_shape)
 ```
 
-`make_nzz_layout` 构造带 cluster 组织的 NZZ layout。
+`make_zzn_layout` 构造带 cluster 组织的 ZZN layout。
 
 - `shape`：tensor 的逻辑 shape。
 - `axes`：参与布局变换的维度。
 - `block_shape`：每个 block 的形状。
 - `cluster_shape`：cluster 级组织形状。
 - 返回值：layout 对象。
+
+Layout 形式名称按照从最内层 block 向外层读取，与 NPU-IR 术语保持一致。
+`make_zn_layout` 和 `make_nzz_layout` 仍作为 `make_nz_layout` 和
+`make_zzn_layout` 的弃用兼容别名保留。
 
 **`T.annotate_layout`**
 
@@ -755,7 +766,7 @@ T.transpose(src, dst)
 - `src`：shape 为 `[M, N]` 的完整 rank-2 RSRAM buffer。
 - `dst`：shape 为 `[N, M]` 的完整 rank-2 RSRAM buffer，不能与 `src` 指向同一 buffer。
 - 源和目标的 dtype 必须一致，当前支持 `bfloat16` 和 `float32`。
-- shape 必须是静态值，且每一维都是 32 的倍数。两个 buffer 必须使用同一种两级 32x32 blockwise layout，即 ZZ 或 ZN。
+- shape 必须是静态值，且每一维都是 32 的倍数。两个 buffer 必须使用同一种两级 32x32 blockwise layout，即 ZZ 或 NZ。
 - 返回值：表达转置操作的语句。
 
 ODMA 转置是异步操作，编译器会在后续依赖访问之前插入同步。当前不支持 slice、局部 region 或 RSRAM 之外的 buffer。
@@ -765,7 +776,7 @@ ODMA 转置是异步操作，编译器会在后续依赖访问之前插入同步
 **`T.Tiles`**
 
 ```python
-for i, j in T.Tiles(domain, parallel=False):
+for i, j in T.Tiles(domain, parallel=False, unroll=None):
     ...
 ```
 
@@ -773,9 +784,11 @@ for i, j in T.Tiles(domain, parallel=False):
 
 - `domain`：循环逻辑域。推荐写显式 shape，例如 `[block_M, block_N]`；也可以传 buffer，表示使用 `buffer.shape`。
 - `parallel`：是否声明不同 tile 迭代之间无跨迭代依赖，默认 `False`。
+- `unroll`：可选的 best-effort 循环展开调优提示，支持 `1`、`2`、`4`、`8`、`16`，默认 `None` 表示不发出提示。只有 `T.Tiles` 成功合法化为原生 tile loop 时才会向后传递；若 TileView 规划回退为标量循环，编译器会删除该提示并输出诊断。多个 tile scope 融合时，未设置的提示被忽略，多个显式值取最小值。
 - 返回值：tile loop 迭代变量，变量个数由 `domain` rank 决定。
 
 当循环体中存在累加、归约或跨迭代依赖时，不要把 `parallel` 设为 `True`。
+`unroll` 不会启用 fast-math，也不保证最终后端一定展开循环。后续优化可以保留、修改或忽略该提示，因此优化后的 LLVM IR 和最终 ELF 可能完全不变。应把它作为 kernel 调优参数，并针对目标 workload 检查正确性、代码尺寸、寄存器/栈使用量和 cycle 数。
 
 ### 3.6 核间通讯
 
@@ -815,6 +828,15 @@ T.comm.put(src, dst, src_core, dst_core, size=-1)
 
 `put` 适合一对一数据交付。若同一份数据要发给一行、一列或整个 mesh，通常使用 `broadcast`。
 
+对于 Sunmmio 动态路由，`src_core` 必须是当前 `cid`；`dst_core(cid)` 必须能针对每个活动 core
+在编译期求值，并构成一个双射置换。每次传输必须是同一 row 或同一 column 内的单跳，且同一个
+调用产生的所有传输必须使用同一方向。编译器会将置换分解为若干 cycle，并为每个 cycle 使用一个
+participant barrier。
+
+动态 `put` 只有在显式 `if` 条件仅依赖 `cid` 和编译期常量、并且同一 cycle 的所有成员取值一致时
+才能被条件执行。当前会拒绝位于 `for` 或 `while` 循环中的动态 `put`。Sunmmio 不支持 `T.where`
+或其他非平凡 block predicate；请改用 cycle 内一致的显式 `if`。
+
 **`T.comm.all_gather`**
 
 ```python
@@ -847,20 +869,26 @@ T.comm.all_gather(
 **`T.comm.all_reduce`**
 
 ```python
-T.comm.all_reduce(buffer, out, reduce_type, direction, dim=-1, clear=True)
+T.comm.all_reduce(buffer, out, reduce_type, direction, clear=True)
 ```
 
-`all_reduce` 表达跨 core reduce。
+`all_reduce` 只表达跨 core reduce：对 `direction` 选中的各个 core 上相同位置的元素做归约，不会沿本地 buffer 的某个维度做归约。
 
 - `buffer`：参与 reduce 的输入 buffer 或 region。
 - `out`：保存 reduce 结果的输出 buffer 或 region。
 - `reduce_type`：reduce 类型，支持 `"sum"`、`"abssum"`、`"max"`、`"min"`、`"absmax"`、`"bitand"`、`"bitor"`、`"bitxor"`。
 - `direction`：参与 reduce 的方向，支持 `"horizontal"` / `"h"`、`"vertical"` / `"v"`、`"all"` / `"a"`。
-- `dim`：在本地 buffer 内 reduce 的维度，默认 `-1` 表示最后一维。
-- `clear`：是否在 reduce 前清空 `out`，默认 `True`。
+- `clear`：仅限关键字传入，用于控制是否以 reducer 的中性值初始化 `out`；为 `False` 时，跨 core 归约结果会与 `out` 的原值继续归约。默认值为 `True`。
 - 返回值：表达 all-reduce 的语句。
 
-`out` shape 需要等于删除 `dim` 后的 shape，或在 `dim` 上保留长度 1。
+输入和输出 region 必须具有相同的 rank 和各维 extent。若还需要归约本地 buffer 内的某个维度，应使用 `T.reduce`。
+
+当前 A4E lowering 支持 rank 1 到 3 的 payload，并要求每个 multicast tile 都具有满足 link 约束的连续数据段。对于静态 shape：
+
+- rank 1 要求 `extent * element_bytes` 是 1024 字节的正整数倍；
+- rank 2 或 rank 3 要求最内层 extent 能被 32 整除，并且 `gcd(倒数第二维 extent, 32) * 32 * element_bytes` 是 1024 字节的正整数倍。
+
+`"max"`、`"min"` 和 `"absmax"` 要求输入与输出为 BF16 或 FP32；`"bitand"`、`"bitor"` 和 `"bitxor"` 要求输入与输出均为 `int32` 或均为 `uint32`。
 
 ### 3.7 GEMM
 
@@ -963,6 +991,28 @@ T.reduce_bitxor(buffer, out, dim=-1, clear=True)
 - `clear`：是否在 reduce 前清空输出，默认 `True`。
 - 返回值：表达 reduce 的语句。
 
+#### 一维 FP32 前缀和：`T.cumsum`
+
+Sunmmio 路径支持完整、连续的一维 `shared.rsram` FP32 buffer 的正向
+inclusive scan。`dim=0`（或等价的 `-1`），静态长度须在 `[128, 4096]`
+且是 128 的倍数。省略 `dst` 可原地计算；独立输出须具有相同 shape/dtype。
+布局由编译器推导，不需要显式 layout annotation。
+
+```python
+# local 已从 DRAM 搬入；shape=[512]，FP32，连续 RSRAM。
+# 每核独立计算自己持有的一行，不包含核间扫描。
+T.cumsum(local, dim=0)  # local[i] = sum(input_local[0:i+1])
+```
+
+该路径通过现有 SUVM tile 切片、插入和加法生成 128 元素分段扫描；段间
+carry 保留 FP32，中间扫描阶段不写回 SRAM。同步 pass 处理输入搬运和
+输出写回的依赖。累加采用树形重结合，不保证与从左到右 FP32 累加逐位一致。
+需按应用的数值容差校验，尤其是高动态范围和抵消输入。
+
+暂不支持反向、BF16、多维 buffer、部分 region、显式 stride、非零
+`elem_offset`、不同的别名视图及非整段尾部；这些情况会报错。4096 是当前
+静态展开的实现限制，不是硬件容量限制。
+
 ### 3.9 Kernel 与循环
 
 **`T.Kernel`**
@@ -1033,6 +1083,77 @@ for k in T.Pipelined(loop_extent, num_stages=3):
 - 返回值：循环变量。
 
 循环体中通常包含 copy、核间通讯和 compute。用户需要保证数据依赖清晰，例如在使用某个 tile 计算前，相关输入已经搬运或核间通讯完成。
+
+### 3.10 MX 字段视图
+
+`data, scale = T.mx_view(mx)` 返回 MX payload 和 scale 的可读写 Buffer 视图。两个字段共享父 MX 的存储，创建视图不分配、不复制、不初始化，也不执行量化或反量化。写入字段会直接修改父 MX；通过合法搬运更新父 MX 后，已有视图读取更新后的内容。
+
+以下片段直接初始化 MX 字段，无需再调用 `mx_pack`：
+
+```python
+mx = T.alloc_shared((64, 64), T.mxfp8, scope="shared.rsram")
+data, scale = T.mx_view(mx)
+for i, j in T.Tiles(data.shape):
+    data[i, j] = T.Cast(T.float8_e4m3fn, T.bfloat16(1))
+for block, row in T.Tiles(scale.shape):
+    scale[block, row] = T.Cast(T.float8_e8m0fnu, T.bfloat16(1))
+```
+
+- 父 Buffer 必须是独立分配的完整静态二维 RSRAM MXFP4/MXFP8，采用合法的 MXZZ、MXZNZ 或 MX row-major 布局；允许合法的 padded layout。
+- payload 类型分别为 FP4 E2M1FN 或 FP8 E4M3FN；scale 类型为 E8M0。scale 的 shape 和坐标取决于父布局的物理覆盖及块顺序，不能把不同布局的 scale 坐标互换。
+- 父布局可由编译器推导。scale shape 在布局阶段解析，可用于 TIR 循环、Tiles、分配和切片，不能提前用于 Python `int()` 或 `range()`。
+- 支持合法的 Tiles 读写和同 dtype 的 RSRAM region copy，包括跨 MX 字段 copy。量化字段参与普通算术前须显式转换到 BF16/F32；F32 与量化类型之间使用 BF16 中转。
+- 不支持 Tiles 外的字段独立标量读写。copy 参数中仅用于描述 region 的索引仍可使用，实际访存须满足布局、对齐和有效范围约束。
+- 每个父 allocation 只允许一处 view 声明，字段可反复使用。不支持字段再派生存储别名、独立改变布局/scope、裸指针导出、直接全局 DMA 或 collective。
+- 涉及父 MX 或字段的自动 pipeline 会报错；不涉及这些存储的流水线可正常使用。
+- 含 `T.mx_view` 的函数当前不支持 `T.annotate_safe_value`，包括对同一函数内普通 Buffer 的该项注解。
+
+`T.mx_pack` 和 `T.mx_unpack` 保持原有复制语义。用户仍需保证读前初始化，并在消费完整 MX 前准备好对应 payload 和 scale。
+
+### 3.11 设备库操作
+
+NPU-IR 0.1.5 的设备库通过以下直接 `T.*` API 暴露：
+
+| TileLang API | SUVM 操作 | 数据类型 |
+| --- | --- | --- |
+| `T.topk(input, values, indices, k)` | `suvm.device_lib.topk` | FP32/BF16 数值，int32 索引 |
+| `T.exp_refined(input, output)` | `suvm.device_lib.exp_fast` | FP32 |
+| `T.log_refined(input, output)` | `suvm.device_lib.ln_fast` | FP32 |
+| `T.reciprocal_refined(input, output)` | `suvm.device_lib.recip_fast` | FP32 |
+| `T.rsqrt_refined(input, output)` | `suvm.device_lib.rsqrt_fast` | FP32 |
+
+所有操作数均为二维 RSRAM buffer 或 region。编译器推导局部布局并插入同步，
+无需在内核中添加布局标注。
+
+`topk` 对每个局部行选择最大的 `k` 个元素，按降序输出；相同数值优先选择较小列号。
+索引相对于输入 region。选中的输入元素被改写为负无穷，因此保留原始分数时应使用独立工作副本。
+输入、数值输出和索引输出不得共享存储。输入支持 row-major 和 ZZ；输出为稠密 row-major，
+行数与输入相同，物理列宽至少容纳 `k` 个元素并满足对齐要求。
+未使用的输出列填充负无穷 / -1。输入 padding 应初始化为负无穷，
+每行必须至少有 `k` 个大于负无穷的候选。支持动态 `k`，其运行时范围由调用方保证。
+该操作不会自动合并不同 core 上的候选。
+
+例如 decode 的一行含 64,000 个有效分数、选择 2,048 个时，工作 buffer 需要容纳整行及布局 padding，
+另外分别准备容纳 2,048 个结果的数值和 int32 索引 buffer。
+分布式或流式选择还需要后续归并，并将局部索引转换为全局索引。
+
+设备库视图保持显式请求的范围，不会自动扩展到布局 padding。
+ZZ region 必须覆盖完整硬件块（A4E 为 32×32）：逻辑形状为 `(16, 512)` 的 GEMM
+结果即使分配了 32 行存储，也会被拒绝。显式使用 `(32, 512)` region 时，
+输出也必须容纳全部 32 行，且每个处理行都必须满足候选数量条件。
+row-major topk 的显式列宽必须满足向量对齐要求，不能仅依赖分配时的 padding。
+
+region 的起点必须是对应 extent 的整数倍，以便分区视图精确寻址。
+例如两行区域 `x[2:4, :]` 可以表示，`x[1:3, :]` 则明确报错，不再静默读取第 0、1 行。
+该限制适用于五个操作的输入和输出 region。
+
+四个一元函数要求输入与输出 region 形状相同、布局同为 row-major 或同为 ZZ。
+允许完全原地操作，不允许部分重叠。BF16 调用方需显式转换为 FP32。
+`refined` 表示在硬件近似结果上增加精度修正，不承诺提速或正确舍入。
+执行环境必须初始化默认 PWL 系数表。已有数学 API 的语义保持不变。
+
+编译器契约截至生成合法 SUVM；后续集成负责 lowering、链接 NPU-IR 设备函数实现及运行时初始化。
+编译覆盖位于 `testing/python/sunmmio/codegen/test_device_lib.py`，数值集成测试放在 samples 仓库。
 
 ## 4. 示例
 

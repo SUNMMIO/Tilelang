@@ -12,8 +12,8 @@ template <typename Op> void VerifyDistOp(Op op) {
       << "Invalid SunMMIO dist operation";
   if (auto arch = mlir::dyn_cast<mlir::suvm::ArchVerifierOpInterface>(
           op.getOperation())) {
-    ICHECK(
-        mlir::succeeded(arch.verifyWithDeviceArch(mlir::suvm::DeviceArch::a4e)))
+    ICHECK(mlir::succeeded(arch.verifyWithDeviceArch(
+        mlir::suvm::symbolizeDeviceArch("a4e").value())))
         << "SunMMIO dist operation violates A4E constraints";
   }
 }

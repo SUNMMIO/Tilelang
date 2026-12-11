@@ -63,8 +63,10 @@ from .allocate import (
     empty,  # noqa: F401
 )
 from .copy_op import copy, c2d_im2col  # noqa: F401
-from .mx import mx_pack, mx_unpack  # noqa: F401
+from .mx import mx_pack, mx_unpack, mx_view  # noqa: F401
 from .transpose_op import transpose  # noqa: F401
+from .slide_op import slide_down, slide_up  # noqa: F401
+from .pack_op import pack_even, pack_odd  # noqa: F401
 from .dma import dma_load, dma_store  # noqa: F401
 from tilelang.tileop.base import GemmWarpPolicy  # noqa: F401
 from .gemm_op import gemm, gemm_v1, gemm_v2  # noqa: F401
@@ -139,6 +141,8 @@ from .pdl import (
     pdl_trigger,  # noqa: F401
     pdl_sync,  # noqa: F401
 )
+
+from .device_lib import _device_lib, _device_lib_call, topk, exp_refined, log_refined, reciprocal_refined, rsqrt_refined  # noqa: F401
 
 from tvm.script.ir_builder.tir import match_buffer as _tvm_match_buffer
 from . import dtypes as _dtypes

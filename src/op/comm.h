@@ -14,17 +14,44 @@ namespace tl {
 
 TVM_DLL const Op &broadcast_();
 
+// Internal proof attached by ValidateDynamicCommPutRoutes before LowerTileOp.
+constexpr const char *kCommPutDirectionAttr = "tl.comm_put_direction";
+constexpr const char *kCommBarrierMaskAttr = "tl.comm_barrier_mask";
+constexpr const char *kCommBarrierCandidateMasksAttr =
+    "tl.comm_barrier_candidate_masks";
+constexpr const char *kCommMcastBatchEndAttr = "tl.comm_mcast_batch_end";
+// Local unit waits that InjectSunmmioSync proved can follow this multicast.
+constexpr const char *kCommMcastDeferredSyncAttr =
+    "tl.comm_mcast_deferred_sync";
+// A preceding multicast shares this broadcast's pre-barrier. The value is
+// the other link in the preceding batch, or zero for a single-link batch.
+constexpr const char *kCommSharedMcastBarrierAttr =
+    "tl.comm_shared_mcast_barrier";
+constexpr const char *kCommPutRecvMaskAttr = "tl.comm_put_recv_mask";
+// A put broadcast completes its entire communication-line protocol inline.
+constexpr const char *kCommPutBroadcastAttr = "tl.comm_put_broadcast";
+constexpr const char *kAttrAllowRank3Multicast =
+    "tl.allow_rank3_allreduce_multicast";
+
 // Positional argument layout of the broadcast_() leaf intrinsic. Producers
 // (comm.cc, via AppendBroadcastArgs) and consumers (the broadcast-barrier
 // analysis in InjectSunmmioSync) must index it through these constants.
+inline constexpr const char *kCommDistLocalRouteAttr =
+    "tl.dist.local_put_route";
+inline constexpr int kCommDistPairBarrier = 1;
+inline constexpr int kCommDistLineBarrier = 2;
+
 enum BroadcastArg : int {
-  kBroadcastArgSrc = 0,           // source region
-  kBroadcastArgDst = 1,           // destination region
-  kBroadcastArgDirection = 2,     // 0 = horizontal/row, 1 = vertical/col
-  kBroadcastArgMask = 3,          // i64 direction-local receiver bitmask
-  kBroadcastArgSrcOffsetByte = 4, // source-pointer byte offset
-  kBroadcastArgCount = 5,   // fixed args before optional src_core/metadata
-  kBroadcastArgSrcCore = 5, // optional; before odma_unit
+  kBroadcastArgSrc = 0,             // source region
+  kBroadcastArgDst = 1,             // destination region
+  kBroadcastArgDirection = 2,       // 0 = horizontal/row, 1 = vertical/col
+  kBroadcastArgSendMask = 3,        // i64 direction-local destinations
+  kBroadcastArgRecvMask = 4,        // i64 direction-local sources
+  kBroadcastArgLaneMask = 5,        // i64 physical lines; -1 means all
+  kBroadcastArgBarrierPeerMask = 6, // direction-local barrier peers
+  kBroadcastArgSrcOffsetByte = 7,   // source-pointer byte offset
+  kBroadcastArgCount = 8,   // fixed args before optional src_core/metadata
+  kBroadcastArgSrcCore = 8, // optional; barrier-planning provenance
 };
 
 using namespace tir;
@@ -76,7 +103,11 @@ public:
   Array<Range> src_range, dst_range;
   PrimExpr src_expr, dst_expr;
   PrimExpr src_core, dst_core;
+  PrimExpr validated_barrier_mask;
+  PrimExpr validated_recv_mask;
   IntImm size;
+  int validated_direction = -1;
+  int dist_local_route = 0;
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.comm_put", PutOpNode, TileOperatorNode);
 
@@ -89,7 +120,11 @@ public:
         .def_ro("dst_range", &PutOpNode::dst_range)
         .def_ro("src_core", &PutOpNode::src_core)
         .def_ro("dst_core", &PutOpNode::dst_core)
-        .def_ro("size", &PutOpNode::size);
+        .def_ro("validated_barrier_mask", &PutOpNode::validated_barrier_mask)
+        .def_ro("validated_recv_mask", &PutOpNode::validated_recv_mask)
+        .def_ro("size", &PutOpNode::size)
+        .def_ro("validated_direction", &PutOpNode::validated_direction)
+        .def_ro("dist_local_route", &PutOpNode::dist_local_route);
   }
 
   TileOperator Clone() const override;
@@ -189,6 +224,15 @@ TVM_DLL bool IsCommunicationOp(const Call &call);
 TVM_DLL CommunicationDirections
 GetCommunicationSourceDirections(const Call &call, Target target);
 
+/** Validate the cross-core all-reduce shape, dtype, and temporary contract. */
+TVM_DLL void ValidateAllreduceContract(const PrimExpr &src, const PrimExpr &dst,
+                                       const PrimExpr &row_allgather,
+                                       const PrimExpr &col_allgather,
+                                       const PrimExpr &dst_copy,
+                                       const StringImm &type, int direction,
+                                       bool should_clear, Target target,
+                                       arith::Analyzer *analyzer);
+
 class AllreduceOpNode : public TileOperatorNode {
 public:
   PrimExpr src, dst;
@@ -196,7 +240,6 @@ public:
   PrimExpr dst_copy;
   StringImm type;
   int direction;
-  IntImm dim;
   IntImm clear;
   PrimExpr cid;
 
@@ -211,7 +254,6 @@ public:
         .def_ro("row_allgather", &AllreduceOpNode::row_allgather)
         .def_ro("col_allgather", &AllreduceOpNode::col_allgather)
         .def_ro("type", &AllreduceOpNode::type)
-        .def_ro("dim", &AllreduceOpNode::dim)
         .def_ro("clear", &AllreduceOpNode::clear)
         .def_ro("direction", &AllreduceOpNode::direction)
         .def_ro("dst_copy", &AllreduceOpNode::dst_copy)
@@ -220,7 +262,7 @@ public:
 
   TileOperator Clone() const override;
   LayoutMap ComputeLayout(const LayoutInferArgs &T, InferLevel level,
-                          Buffer src, Buffer dst, int dim) const;
+                          Buffer src, Buffer dst) const;
   LayoutMap InferLayout(const LayoutInferArgs &T,
                         InferLevel level) const override;
   Stmt Lower(const LowerArgs &T, arith::Analyzer *analyzer) const override;

@@ -21,6 +21,10 @@ namespace tvm {
  */
 namespace tl {
 
+TVM_DLL const Op &mx_field_handle();
+TVM_DLL const Op &mx_scale_extent();
+TVM_DLL const Op &mx_copy_operand();
+
 namespace attr {
 static constexpr const char *kSafeValueMap = "safe_value_map";
 static constexpr const char *kWarpSpecializationScope =
@@ -120,6 +124,9 @@ static constexpr const char *kDisableSunmmioPipeline =
     "tl.disable_sunmmio_pipeline";
 
 static constexpr const char *kSunmmioPipelineMode = "tl.sunmmio_pipeline_mode";
+
+static constexpr const char *kSunmmioGemmTwoCommunications =
+    "tl.sunmmio_gemm_two_communications";
 
 static constexpr const char *kSunmmioFaster = "tl.sunmmio_faster";
 
@@ -291,6 +298,9 @@ TVM_DLL const Op &dma_copy();
  */
 TVM_DLL const Op &mx_pack();
 
+/// Call a Sunmmio device library operation on RSRAM regions.
+TVM_DLL const Op &device_lib();
+
 /*!
  * \brief Physically copy data/scale buffers out of an MX packed buffer.
  *
@@ -326,6 +336,15 @@ TVM_DLL const Op &sunmmio_layout_transform();
  * tl.sunmmio_transpose(src_region, dst_region[, odma_unit])
  */
 TVM_DLL const Op &sunmmio_transpose();
+TVM_DLL const Op &sunmmio_slide_block();
+TVM_DLL const Op &sunmmio_slide_region();
+TVM_DLL const Op &sunmmio_slide_window();
+TVM_DLL const Op &sunmmio_pack_even();
+TVM_DLL const Op &sunmmio_pack_odd();
+
+// Forward FP32 scan of complete contiguous rank-1 RSRAM buffers.
+// Kept opaque until codegen so scan stages remain tile SSA values.
+TVM_DLL const Op &sunmmio_cumsum();
 
 /*!
  * \brief tvm intrinsic for mma operation of Sunmmio target.

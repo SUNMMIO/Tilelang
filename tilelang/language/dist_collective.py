@@ -218,7 +218,8 @@ def all_to_all(
         signal_resource = signals._as_group_handle()
     _begin_submit_sugar(submit)
 
-    from .comm import _compact_shape_equal, _const_int, _prepare_comm_region_compact, get_target_mesh_shape
+    from .comm import _compact_shape_equal, _const_int, _prepare_comm_region_compact
+    from tilelang.utils.target import get_sunmmio_target_mesh_config
 
     src_region = _prepare_comm_region_compact(src, "r")
     dst_region = _prepare_comm_region_compact(dst, "w")
@@ -237,7 +238,7 @@ def all_to_all(
     world_size = _current_world_size()
     prefix_extents = [world_size]
     if normalized_domain == CollectiveDomain.ROW:
-        prefix_extents.append(get_target_mesh_shape()["nrow"])
+        prefix_extents.append(get_sunmmio_target_mesh_config()[0])
     endpoint_count = 1
     for extent in prefix_extents:
         endpoint_count *= extent
@@ -354,7 +355,8 @@ def all_to_allv(
             _check_signal(item)
         signal_resource = signals._as_group_handle()
 
-    from .comm import _compact_shape_equal, _const_int, _prepare_comm_region_compact, get_target_mesh_shape
+    from .comm import _compact_shape_equal, _const_int, _prepare_comm_region_compact
+    from tilelang.utils.target import get_sunmmio_target_mesh_config
 
     src_region = _prepare_comm_region_compact(src, "r")
     dst_region = _prepare_comm_region_compact(dst, "w")
@@ -375,7 +377,7 @@ def all_to_allv(
     world_size = _current_world_size()
     endpoint_shape = [world_size]
     if normalized_domain == CollectiveDomain.ROW:
-        endpoint_shape.append(get_target_mesh_shape()["nrow"])
+        endpoint_shape.append(get_sunmmio_target_mesh_config()[0])
     if len(src_region.extents) < len(endpoint_shape) + 1:
         raise ValueError(
             f"T.dist.all_to_allv domain={normalized_domain.value!r} requires endpoint dimensions followed by a capacity dimension"

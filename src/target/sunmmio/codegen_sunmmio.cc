@@ -1,4 +1,5 @@
 #include "codegen_sunmmio.h"
+#include "../../transform/common/mx_view.h"
 #include "sunmmio_mlir_builder.h"
 
 #include "../../layout/cute_layout.h"
@@ -41,15 +42,246 @@ using namespace tir;
 
 namespace {
 
-class DeclBufferCollector final : public tir::StmtVisitor {
+class CopyRegionAlignmentVerifier final : public StmtExprVisitor {
+private:
+  // Analyzer simplification also persists bindings inside Let expressions.
+  // Freshen their local definitions for proofs only, leaving codegen TIR
+  // intact.
+  class ProofExprRenamer final : public ExprMutator {
+    std::unordered_map<const VarNode *, Var> vars_;
+
+    PrimExpr VisitExpr_(const VarNode *op) final {
+      auto it = vars_.find(op);
+      return it == vars_.end() ? ffi::GetRef<Var>(op) : it->second;
+    }
+
+    PrimExpr VisitExpr_(const LetNode *op) final {
+      PrimExpr value = VisitExpr(op->value);
+      ffi::Optional<Var> previous;
+      if (auto it = vars_.find(op->var.get()); it != vars_.end())
+        previous = it->second;
+      Var var = op->var.copy_with_suffix("_alignment");
+      vars_[op->var.get()] = var;
+      PrimExpr body = VisitExpr(op->body);
+      if (previous.defined())
+        vars_[op->var.get()] = previous.value();
+      else
+        vars_.erase(op->var.get());
+      return Let(var, value, body);
+    }
+  };
+
+  // A defined var records a value/range binding; otherwise this is a condition.
+  struct Fact {
+    ffi::Optional<Var> var;
+    PrimExpr value;
+    Range range;
+    bool is_assume{false};
+  };
+  std::vector<Fact> facts_;
+
+  struct FactScope {
+    explicit FactScope(std::vector<Fact> &facts)
+        : facts(facts), depth(facts.size()) {}
+    ~FactScope() { facts.resize(depth); }
+    std::vector<Fact> &facts;
+    size_t depth;
+  };
+
+  // Memory reads can change within a scope; only pure facts remain valid.
+  bool IsPure(const PrimExpr &expr) const {
+    return SideEffect(expr) <= CallEffectKind::kPure;
+  }
+
+  void PushBinding(const Var &var, const PrimExpr &value) {
+    if (!var.dtype().is_handle() && IsPure(value))
+      facts_.push_back({var, ProofExprRenamer()(value), Range()});
+  }
+
+  void PushRange(const Var &var, const Range &range) {
+    if (range.defined() && IsPure(range->min) && IsPure(range->extent))
+      facts_.push_back(
+          {var, PrimExpr(),
+           Range::FromMinExtent(ProofExprRenamer()(range->min),
+                                ProofExprRenamer()(range->extent))});
+  }
+
+  void PushCondition(const PrimExpr &condition, bool is_assume = false) {
+    if (IsPure(condition))
+      facts_.push_back({ffi::Optional<Var>(), ProofExprRenamer()(condition),
+                        Range(), is_assume});
+  }
+
+  void VisitStmt_(const LetStmtNode *op) final {
+    VisitExpr(op->value);
+    FactScope scope(facts_);
+    PushBinding(op->var, op->value);
+    VisitStmt(op->body);
+  }
+
+  void VisitExpr_(const LetNode *op) final {
+    VisitExpr(op->value);
+    FactScope scope(facts_);
+    PushBinding(op->var, op->value);
+    VisitExpr(op->body);
+  }
+
+  void VisitStmt_(const ForNode *op) final {
+    VisitExpr(op->min);
+    VisitExpr(op->extent);
+    if (op->step.has_value())
+      VisitExpr(op->step.value());
+    FactScope scope(facts_);
+    PushRange(op->loop_var, Range::FromMinExtent(op->min, op->extent));
+    VisitStmt(op->body);
+  }
+
+  void VisitStmt_(const BlockNode *op) final {
+    for (const IterVar &iv : op->iter_vars) {
+      if (iv->dom.defined()) {
+        VisitExpr(iv->dom->min);
+        VisitExpr(iv->dom->extent);
+      }
+    }
+    FactScope scope(facts_);
+    for (const IterVar &iv : op->iter_vars)
+      PushRange(iv->var, iv->dom);
+    auto visit_region = [this](const BufferRegion &region) {
+      for (const Range &range : region->region) {
+        VisitExpr(range->min);
+        VisitExpr(range->extent);
+      }
+    };
+    for (const BufferRegion &region : op->reads)
+      visit_region(region);
+    for (const BufferRegion &region : op->writes)
+      visit_region(region);
+    for (const MatchBufferRegion &match : op->match_buffers)
+      visit_region(match->source);
+    if (op->init.defined())
+      VisitStmt(op->init.value());
+    VisitStmt(op->body);
+  }
+
+  void VisitStmt_(const IfThenElseNode *op) final {
+    VisitExpr(op->condition);
+    PrimExpr condition = op->condition;
+    if (const auto *call = condition.as<CallNode>();
+        call && call->op.same_as(builtin::likely()))
+      condition = call->args[0];
+    {
+      FactScope scope(facts_);
+      PushCondition(condition);
+      VisitStmt(op->then_case);
+    }
+    if (op->else_case.defined()) {
+      FactScope scope(facts_);
+      PushCondition(Not(condition));
+      VisitStmt(op->else_case.value());
+    }
+  }
+
+  void VisitStmt_(const AttrStmtNode *op) final {
+    VisitExpr(op->value);
+    FactScope scope(facts_);
+    if (op->attr_key == tir::attr::tilelang_assume) {
+      PrimExpr condition = Downcast<PrimExpr>(op->node);
+      VisitExpr(condition);
+      PushCondition(condition, /*is_assume=*/true);
+    } else if (op->attr_key == tir::attr::thread_extent ||
+               op->attr_key == tir::attr::virtual_thread) {
+      IterVar iv = Downcast<IterVar>(op->node);
+      PushRange(iv->var,
+                Range::FromMinExtent(make_zero(op->value.dtype()), op->value));
+    }
+    VisitStmt(op->body);
+  }
+
+  void VisitStmt_(const AssertStmtNode *op) final {
+    VisitExpr(op->condition);
+    VisitExpr(op->message);
+    FactScope scope(facts_);
+    PushCondition(op->condition);
+    VisitStmt(op->body);
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    // Codegen evaluates expression operands eagerly, including Select operands.
+    StmtExprVisitor::VisitExpr_(op);
+    if (!op->op.same_as(tl::dma_copy()) &&
+        !op->op.same_as(tl::sunmmio_layout_transform()))
+      return;
+    // Analyzer::Bind is persistent. Replay only this copy's lexical path into
+    // a fresh analyzer, so sibling scopes and copies cannot retain bindings.
+    // Functions without these calls never create an analyzer or bind variables.
+    arith::Analyzer analyzer;
+    VerifyInContext(op, &analyzer, 0);
+  }
+
+  void VerifyInContext(const CallNode *op, arith::Analyzer *analyzer,
+                       size_t index) const {
+    if (index == facts_.size()) {
+      VerifyRegions(op, analyzer);
+      return;
+    }
+    const Fact &fact = facts_[index];
+    if (fact.var.defined()) {
+      if (fact.range.defined()) {
+        if (analyzer->CanProve(fact.range->extent <= 0))
+          return;
+        analyzer->Bind(fact.var.value(), fact.range);
+      } else {
+        analyzer->Bind(fact.var.value(), fact.value);
+      }
+      VerifyInContext(op, analyzer, index + 1);
+    } else {
+      PrimExpr condition = analyzer->rewrite_simplify(fact.value);
+      if (analyzer->CanProve(Not(condition)))
+        return;
+      With<arith::ConstraintContext> context(analyzer, condition,
+                                             fact.is_assume);
+      VerifyInContext(op, analyzer, index + 1);
+    }
+  }
+
+  void VerifyRegions(const CallNode *op, arith::Analyzer *analyzer) const {
+    ICHECK_GE(op->args.size(), 2U);
+    for (int side : {0, 1}) {
+      BufferRegion region = tl::NormalizeToBufferRegion(op->args[side]);
+      const char *operand = side == 0 ? "source" : "destination";
+      for (size_t dim = 0; dim < region->region.size(); ++dim) {
+        const Range &range = region->region[dim];
+        const auto *extent = range->extent.as<IntImmNode>();
+        ICHECK(extent) << "tl.tileop.region extent must be IntImm";
+        ICHECK_GT(extent->value, 0)
+            << "Sunmmio copy " << operand << " buffer " << region->buffer->name
+            << " has non-positive region extent at dim " << dim;
+        PrimExpr min = ProofExprRenamer()(range->min);
+        ICHECK(analyzer->CanProveEqual(floormod(min, range->extent), 0))
+            << "Sunmmio copy " << operand << " buffer " << region->buffer->name
+            << " region min at dim " << dim
+            << " must be provably aligned to region extent " << range->extent
+            << ", but got min=" << range->min;
+      }
+    }
+  }
+};
+
+class DeclBufferCollector final : public tir::StmtExprVisitor {
 public:
   std::unordered_map<const tir::VarNode *, tir::Buffer> buffer_data_to_buffer;
   std::unordered_map<const tir::VarNode *, int> reduce_register_temp_roles;
 
 private:
+  void VisitExpr_(const tir::CallNode *op) final {
+    if (op->op.same_as(tl::mx_field_handle()))
+      Record(Downcast<tir::Buffer>(op->annotations.at(tl::kMXParent)));
+    tir::StmtExprVisitor::VisitExpr_(op);
+  }
+
   void VisitStmt_(const tir::DeclBufferNode *op) final {
     Record(op->buffer);
-    tir::StmtVisitor::VisitStmt_(op);
+    tir::StmtExprVisitor::VisitStmt_(op);
   }
 
   void VisitStmt_(const tir::AllocateNode *op) final {
@@ -67,7 +299,7 @@ private:
       reduce_register_temp_roles[op->buffer_var.get()] =
           static_cast<int>(role->value);
     }
-    tir::StmtVisitor::VisitStmt_(op);
+    tir::StmtExprVisitor::VisitStmt_(op);
   }
 
   void Record(const tir::Buffer &buffer) {
@@ -79,7 +311,7 @@ private:
     if (it == buffer_data_to_buffer.end()) {
       buffer_data_to_buffer.emplace(data, buffer);
       // return;
-    } else {
+    } else if (!it->second.same_as(buffer)) {
       LOG(WARNING) << "Found duplicate DeclBuffer for data var " << data;
     }
   }
@@ -285,6 +517,7 @@ void CodeGenTileLangSunMMIO::Clear() {
   builder_.reset();
   ssa_counter_ = 0;
   var_table_.clear();
+  mx_fields_.clear();
   local_var_table_.clear();
   buffer_registry_.clear();
   buffer_data_to_buffer_.clear();
@@ -587,6 +820,7 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
     Init();
   }
   ICHECK(builder_) << "CodeGenTileLangSunMMIO builder is not initialized";
+  CopyRegionAlignmentVerifier()(f->body);
   CollectExpectedCoverage(f);
   CollectDeclBuffers(f->body);
   AnalyzeDistFunction(f);
@@ -600,6 +834,16 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
   if (auto opt = f->GetAttr<SunMMIOBuilder::TirLayoutMap>(
           tl::attr::kGlobalLayoutMap)) {
     global_layout_map = opt.value();
+  }
+  for (const auto &[handle, info] : tl::CollectMXViews(f->body)) {
+    layout_map.Set(info.parent,
+                   Downcast<tl::Layout>(
+                       info.binding->annotations.at(tl::kMXParentLayout)));
+    auto it = buffer_data_to_buffer_.find(handle);
+    if (it != buffer_data_to_buffer_.end())
+      layout_map.Set(it->second,
+                     Downcast<tl::Layout>(
+                         info.binding->annotations.at(tl::kMXFieldLayout)));
   }
   builder_->PushLayoutScope(layout_map, global_layout_map);
 
@@ -1140,7 +1384,7 @@ void CodeGenTileLangSunMMIO::EmitFor(const tir::ForNode *op) {
         SunMMIOType{SunMMIOType::Kind::kIndex, DataType::Int(32), 1, {}},
         DataType::Int(32));
   }
-  std::string iv = "%" + op->loop_var->name_hint;
+  std::string iv = NewValueName();
   AppendDistCaptureLiveOut(op, &local_live_out_values);
   PrepareDistFor(op, &local_live_out_values);
   builder_->BeginFor(iv, min, upper, step, op->annotations,
@@ -1226,6 +1470,55 @@ void CodeGenTileLangSunMMIO::EmitWhile(const tir::WhileNode *op) {
 }
 
 void CodeGenTileLangSunMMIO::VisitStmt_(const tir::LetStmtNode *op) {
+  if (tl::IsMXFieldHandle(op->value)) {
+    MarkVisitedExprTree(op->value);
+    auto call = Downcast<tir::Call>(op->value);
+    auto parent = Downcast<tir::Buffer>(call->annotations.at(tl::kMXParent));
+    auto key = parent->data.get();
+    bool created = !mx_fields_.count(key);
+    if (created) {
+      DataType data_dtype = parent->dtype.bits() == 8
+                                ? DataType::Float8E4M3FN()
+                                : DataType::Float4E2M1FN();
+      mx_fields_[key] =
+          builder_->MXUnpack(NewValueName(), NewValueName(), LookupVar(key),
+                             DataType::Float8E8M0FNU(), data_dtype);
+    }
+    int field = Downcast<IntImm>(call->args[1])->value;
+    SunMMIOValue value =
+        field == 0 ? mx_fields_.at(key).second : mx_fields_.at(key).first;
+    ICHECK_EQ(
+        value.type.byte_offset,
+        Downcast<Integer>(call->annotations.at(tl::kMXFieldOffset)).IntValue())
+        << "MX field byte offset disagrees with SUVM unpack";
+    auto it = buffer_data_to_buffer_.find(op->var.get());
+    if (it != buffer_data_to_buffer_.end()) {
+      SunMMIOType expected = MapBufferType(it->second);
+      ICHECK(expected.dtype == value.type.dtype &&
+             expected.layout_dim_levels == value.type.layout_dim_levels);
+      auto equal = [](const std::vector<PrimExpr> &a,
+                      const std::vector<PrimExpr> &b) {
+        if (a.size() != b.size())
+          return false;
+        arith::Analyzer analyzer;
+        for (size_t i = 0; i < a.size(); ++i)
+          if (!analyzer.CanProveEqual(a[i], b[i]))
+            return false;
+        return true;
+      };
+      ICHECK(equal(expected.shape, value.type.shape) &&
+             equal(expected.layout_hshape, value.type.layout_hshape) &&
+             equal(expected.layout_hstride, value.type.layout_hstride))
+          << "MX field descriptor disagrees with SUVM unpack";
+    }
+    EnterScope();
+    BindVar(op->var, value);
+    VisitStmtTracked(op->body);
+    ExitScope();
+    if (created)
+      mx_fields_.erase(key);
+    return;
+  }
   SunMMIOValue value = EvalExpr(op->value);
   EnterScope();
   BindVar(op->var, value);
@@ -1328,13 +1621,17 @@ void CodeGenTileLangSunMMIO::VisitStmt_(const tir::BufferRealizeNode *op) {
 }
 
 void CodeGenTileLangSunMMIO::VisitStmt_(const tir::AssertStmtNode *op) {
+  if (!is_dist_kernel_) {
+    UnsupportedStmt(
+        op, "NPU-IR SUVM kernel input does not support runtime assertions");
+  }
   SunMMIOValue cond = EnsureType(
       EvalExpr(op->condition),
       SunMMIOType{SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}},
       DataType::Bool());
   SunMMIOValue msg = EvalExpr(op->message);
   std::string text = msg.value.empty() ? "\"assertion failed\"" : msg.value;
-  builder_->EmitAssert(cond, text);
+  builder_->CheckCondition(cond, text);
   integer_constraints_.push_back(op->condition);
   VisitStmtTracked(op->body);
   integer_constraints_.pop_back();
@@ -1969,6 +2266,10 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitBinary(const char *op_name,
     bin_op = BinaryOp::kSub;
   else if (op == "mul")
     bin_op = BinaryOp::kMul;
+  else if (op == "floordiv" && dtype.is_int())
+    bin_op = BinaryOp::kFloorDiv;
+  else if (op == "floormod" && dtype.is_int())
+    bin_op = BinaryOp::kFloorMod;
   else if (op == "div" || op == "floordiv")
     bin_op = BinaryOp::kDiv;
   else if (op == "mod" || op == "floormod")
@@ -2109,94 +2410,132 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
     SunMMIOValue tile = load_tile(src_view, dtype, shape);
     builder_->TileStore(tile, dst_view, std::nullopt);
   };
-  auto emit_scale_copy = [&](const SunMMIOValue &src, const SunMMIOValue &dst,
-                             tl::sunmmio::MXLayoutKind layout_kind) {
-    constexpr int64_t kScaleValidElems = 32;
-    constexpr int64_t kScaleAccessElems = 64;
-    ICHECK(layout_kind != tl::sunmmio::MXLayoutKind::kRowMajor)
-        << "tl.mx_pack/unpack row-major scale copy is not implemented yet; "
-           "waiting for stable suvm.unpack scale alias layout";
-    std::vector<int64_t> scale_shape = ExtractStaticShape(src.type);
-    std::vector<int64_t> dst_scale_shape = ExtractStaticShape(dst.type);
-    std::vector<int64_t> src_physical = ExtractPhysicalExtents(src.type);
-    std::vector<int64_t> dst_physical = ExtractPhysicalExtents(dst.type);
-    ICHECK(scale_shape == dst_scale_shape)
-        << "MX scale source/destination logical shapes must match";
-    ICHECK_EQ(scale_shape.size(), 2U)
-        << "MX scale alias/user buffer must be rank-2";
-    ICHECK_EQ(scale_shape[1], kScaleValidElems)
-        << "MX scale logical width must be 32, got " << scale_shape[1];
-    ICHECK_EQ(src_physical.size(), 2U)
-        << "MX scale source physical extent must be rank-2";
-    ICHECK_EQ(dst_physical.size(), 2U)
-        << "MX scale destination physical extent must be rank-2";
-    ICHECK_GE(src_physical[1], kScaleValidElems)
-        << "MX scale source physical width must cover 32 logical elements";
-    ICHECK_GE(dst_physical[1], kScaleValidElems)
-        << "MX scale destination physical width must cover 32 logical elements";
-
-    ICHECK(src_physical[1] >= kScaleAccessElems &&
-           dst_physical[1] >= kScaleAccessElems)
-        << "MX scale copy requires source and destination physical width to "
-           "cover a 64B fp8 tile access; got source width "
-        << src_physical[1] << " and destination width " << dst_physical[1];
-
-    std::string row_name = NewValueName();
-    begin_for(row_name, scale_shape[0]);
-    SunMMIOValue row = make_loop_index(row_name);
-    std::vector<SunMMIOValue> indices{row, EmitConstIndex(0)};
-    std::vector<int64_t> tiled_dims{0, 1};
-    std::vector<int64_t> valid_shape{1, kScaleValidElems};
-
-    std::vector<int64_t> access_shape{1, kScaleAccessElems};
-    std::vector<SunMMIOValue> offsets{EmitConstIndex(0), EmitConstIndex(0)};
-
-    SunMMIOValue src_view = get_tile_view(src, ExpectedMXScaleDType(), indices,
-                                          tiled_dims, access_shape);
-    SunMMIOValue src64 =
-        load_tile(src_view, ExpectedMXScaleDType(), access_shape);
-    SunMMIOValue src32 =
-        builder_->TileSlice(NewValueName(), src64, offsets,
-                            MakeTileType(ExpectedMXScaleDType(), valid_shape),
-                            ExpectedMXScaleDType());
-
-    SunMMIOValue dst_view = get_tile_view(dst, ExpectedMXScaleDType(), indices,
-                                          tiled_dims, access_shape);
-    SunMMIOValue dst64 =
-        load_tile(dst_view, ExpectedMXScaleDType(), access_shape);
-    SunMMIOValue merged = builder_->TileInsertSlice(
-        NewValueName(), dst64, src32, offsets,
-        MakeTileType(ExpectedMXScaleDType(), access_shape),
-        ExpectedMXScaleDType());
-    builder_->TileStore(merged, dst_view, std::nullopt);
-    builder_->EndFor();
-  };
-  auto emit_row_major_data_copy = [&](const SunMMIOValue &src,
-                                      const SunMMIOValue &dst, DataType dtype) {
+  const auto config = tl::GetSunmmioTileProcessorConfig(target_);
+  auto emit_row_field_copy = [&](const SunMMIOValue &src,
+                                 const SunMMIOValue &dst, DataType dtype) {
     std::vector<int64_t> shape = ExtractStaticShape(src.type);
-    std::vector<int64_t> physical = ExtractPhysicalExtents(src.type);
+    ICHECK(shape == ExtractStaticShape(dst.type))
+        << "MX field source/destination logical shapes must match";
     ICHECK_EQ(shape.size(), 2U);
-    ICHECK_EQ(physical.size(), 2U);
-    int64_t access_elems = 64 * 8 / dtype.bits();
-    ICHECK_GT(access_elems, 0);
-    ICHECK_EQ(physical[1] % access_elems, 0)
-        << "MX row-major data physical width must be aligned to 64B, got "
-        << physical[1] << " elements for dtype " << dtype;
-    int64_t col_tiles = physical[1] / access_elems;
+    ICHECK_GT(shape[0], 0);
+    ICHECK_GT(shape[1], 0);
+    int64_t access_elems =
+        tl::GetSunmmioRsramAlignmentElems(config.rsram_align_bytes, dtype);
+    ICHECK_GT(config.rsram_align_bytes, 0);
+    int64_t full_tiles = shape[1] / access_elems;
+    int64_t tail_elems = shape[1] % access_elems;
+    int64_t covered_cols = (full_tiles + (tail_elems != 0)) * access_elems;
+    for (const SunMMIOValue *field : {&src, &dst}) {
+      auto physical = ExtractPhysicalExtents(field->type);
+      auto strides = ExtractStaticPrimExprs(field->type.layout_hstride,
+                                            "MX field layout strides");
+      ICHECK(field->type.layout_dim_levels == std::vector<uint8_t>({1, 1}) &&
+             physical.size() == 2 && strides.size() == 2)
+          << "MX field copy requires a flat rank-2 layout";
+      ICHECK_GE(physical[0], shape[0]);
+      ICHECK_GE(physical[1], covered_cols)
+          << "MX field physical width must cover its aligned accesses";
+      ICHECK_EQ(physical[1] % access_elems, 0);
+      ICHECK_EQ(strides[1], 1) << "MX fields must be contiguous within a row";
+      ICHECK_GE(strides[0], physical[1]);
+      ICHECK_EQ(strides[0] % access_elems, 0);
+      ICHECK_EQ(field->type.byte_offset % config.rsram_align_bytes, 0);
+    }
 
+    std::vector<int64_t> access_shape{1, access_elems};
+    std::vector<int64_t> tiled_dims{0, 1};
+    std::vector<SunMMIOValue> zero_offsets{EmitConstIndex(0),
+                                           EmitConstIndex(0)};
+    SunMMIOType access_type = MakeTileType(dtype, access_shape);
     std::string row_name = NewValueName();
     begin_for(row_name, shape[0]);
     SunMMIOValue row = make_loop_index(row_name);
-    std::string col_name = NewValueName();
-    begin_for(col_name, col_tiles);
-    SunMMIOValue col = make_loop_index(col_name);
-    copy_tile(src, dst, dtype, {row, col}, {0, 1}, {1, access_elems});
-    builder_->EndFor();
+    // Complete accesses never read the destination. Each field keeps its own
+    // physical row stride and byte offset through its memtensor type.
+    if (full_tiles > 0) {
+      std::string col_name = NewValueName();
+      begin_for(col_name, full_tiles);
+      copy_tile(src, dst, dtype, {row, make_loop_index(col_name)}, tiled_dims,
+                access_shape);
+      builder_->EndFor();
+    }
+    if (tail_elems != 0) {
+      std::vector<SunMMIOValue> indices{row, EmitConstIndex(full_tiles)};
+      SunMMIOValue src_view =
+          get_tile_view(src, dtype, indices, tiled_dims, access_shape);
+      SunMMIOValue dst_view =
+          get_tile_view(dst, dtype, indices, tiled_dims, access_shape);
+      SunMMIOValue source = load_tile(src_view, dtype, access_shape);
+      SunMMIOValue previous = load_tile(dst_view, dtype, access_shape);
+      SunMMIOValue merged;
+      int64_t valid_bits = tail_elems * dtype.bits();
+      if (valid_bits % 32 == 0) {
+        // This is also the existing blockwise scale path (32 valid FP8
+        // elements), and covers all payload tails when K is a multiple of 32.
+        SunMMIOValue slice =
+            builder_->TileSlice(NewValueName(), source, zero_offsets,
+                                MakeTileType(dtype, {1, tail_elems}), dtype);
+        merged = builder_->TileInsertSlice(NewValueName(), previous, slice,
+                                           zero_offsets, access_type, dtype);
+      } else {
+        // Low-bit slice lowering requires whole i32 lanes. Preserve the
+        // trailing padding bytes by merging the partial lane as raw bits.
+        ICHECK_EQ(config.rsram_align_bytes % 4, 0);
+        DataType word_dtype = DataType::Int(32);
+        SunMMIOType words_type =
+            MakeTileType(word_dtype, {1, config.rsram_align_bytes / 4});
+        SunMMIOType word_type = MakeTileType(word_dtype, {1, 1});
+        SunMMIOValue source_words = builder_->TileBitcast(
+            NewValueName(), source, words_type, word_dtype);
+        SunMMIOValue previous_words = builder_->TileBitcast(
+            NewValueName(), previous, words_type, word_dtype);
+        SunMMIOValue merged_words = previous_words;
+        int64_t full_words = valid_bits / 32;
+        if (full_words > 0) {
+          SunMMIOValue prefix = builder_->TileSlice(
+              NewValueName(), source_words, zero_offsets,
+              MakeTileType(word_dtype, {1, full_words}), word_dtype);
+          merged_words =
+              builder_->TileInsertSlice(NewValueName(), merged_words, prefix,
+                                        zero_offsets, words_type, word_dtype);
+        }
+        std::vector<SunMMIOValue> word_offsets{EmitConstIndex(0),
+                                               EmitConstIndex(full_words)};
+        SunMMIOValue source_word = builder_->TileSlice(
+            NewValueName(), source_words, word_offsets, word_type, word_dtype);
+        SunMMIOValue previous_word =
+            builder_->TileSlice(NewValueName(), previous_words, word_offsets,
+                                word_type, word_dtype);
+        uint32_t mask = (uint32_t{1} << (valid_bits % 32)) - 1;
+        SunMMIOType scalar_type{SunMMIOType::Kind::kScalar, word_dtype, 1, {}};
+        SunMMIOValue take_mask =
+            builder_->ConstantInt(NewValueName(), static_cast<int32_t>(mask),
+                                  scalar_type, word_dtype);
+        SunMMIOValue keep_mask =
+            builder_->ConstantInt(NewValueName(), static_cast<int32_t>(~mask),
+                                  scalar_type, word_dtype);
+        SunMMIOValue new_bits = builder_->Binary(
+            NewValueName(), BinaryOp::kAnd, ArithmeticFlavor::kSignedInt,
+            source_word, take_mask, word_type, word_dtype);
+        SunMMIOValue old_bits = builder_->Binary(
+            NewValueName(), BinaryOp::kAnd, ArithmeticFlavor::kSignedInt,
+            previous_word, keep_mask, word_type, word_dtype);
+        SunMMIOValue word = builder_->Binary(
+            NewValueName(), BinaryOp::kOr, ArithmeticFlavor::kSignedInt,
+            new_bits, old_bits, word_type, word_dtype);
+        merged_words =
+            builder_->TileInsertSlice(NewValueName(), merged_words, word,
+                                      word_offsets, words_type, word_dtype);
+        merged = builder_->TileBitcast(NewValueName(), merged_words,
+                                       access_type, dtype);
+      }
+      builder_->TileStore(merged, dst_view, std::nullopt);
+    }
     builder_->EndFor();
   };
   auto emit_blockwise_data_copy = [&](const SunMMIOValue &src,
                                       const SunMMIOValue &dst, DataType dtype,
-                                      bool zn_order) {
+                                      bool nz_order) {
     std::vector<int64_t> physical = ExtractPhysicalExtents(src.type);
     ICHECK_EQ(physical.size(), 2U);
     ICHECK_EQ(physical[0] % 32, 0);
@@ -2204,7 +2543,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
     int64_t block_m = physical[0] / 32;
     int64_t block_n = physical[1] / 32;
     std::vector<int64_t> tiled_dims =
-        zn_order ? std::vector<int64_t>{1, 0} : std::vector<int64_t>{0, 1};
+        nz_order ? std::vector<int64_t>{1, 0} : std::vector<int64_t>{0, 1};
 
     std::string bm_name = NewValueName();
     begin_for(bm_name, block_m);
@@ -2258,9 +2597,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
                                                mx_buffer->dtype, &analyzer);
   ICHECK(analysis.has_value())
       << "tl.mx_pack/unpack supports only MX row-major, MXZZ, and MXZNZ";
-  ICHECK(analysis->kind != tl::sunmmio::MXLayoutKind::kMXZNN)
-      << "tl.mx_pack/unpack does not accept MXZNN as a user mx buffer layout; "
-         "use MXZNZ for RSRAM data staged before WSRAM MXZNN";
+  ICHECK(analysis->kind != tl::sunmmio::MXLayoutKind::kMXNNZ)
+      << "tl.mx_pack/unpack does not accept MXNNZ as a user mx buffer layout; "
+         "use MXZNZ for RSRAM data staged before WSRAM MXNNZ";
 
   const BufferBinding &data_binding = LookupBuffer(data_buffer);
   const BufferBinding &scale_binding = LookupBuffer(scale_buffer);
@@ -2283,19 +2622,19 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
 
   switch (analysis->kind) {
   case tl::sunmmio::MXLayoutKind::kRowMajor:
-    emit_row_major_data_copy(data_src, data_dst, data_buffer->dtype);
+    emit_row_field_copy(data_src, data_dst, data_buffer->dtype);
     break;
   case tl::sunmmio::MXLayoutKind::kMXZZ:
   case tl::sunmmio::MXLayoutKind::kMXZNZ:
     emit_blockwise_data_copy(data_src, data_dst, data_buffer->dtype,
-                             /*zn_order=*/false);
+                             /*nz_order=*/false);
     break;
-  case tl::sunmmio::MXLayoutKind::kMXZNN:
-    LOG(FATAL) << "MXZNN is an internal WSRAM layout and is not accepted by "
+  case tl::sunmmio::MXLayoutKind::kMXNNZ:
+    LOG(FATAL) << "MXNNZ is an internal WSRAM layout and is not accepted by "
                   "tl.mx_pack/unpack";
     break;
   }
-  emit_scale_copy(scale_src, scale_dst, analysis->kind);
+  emit_row_field_copy(scale_src, scale_dst, scale_buffer->dtype);
 
   return SunMMIOValue{op->dtype, "", MapType(op->dtype)};
 }
@@ -2380,10 +2719,63 @@ const char *CodeGenTileLangSunMMIO::CallBucketName(CallBucket bucket) const {
 SunMMIOValue CodeGenTileLangSunMMIO::EmitRegionCall(
     const tvm::PrimExpr &region_expr, int64_t byte_offset,
     const char *copy_operand, bool use_layout_covered_shape,
-    bool preserve_unit_dims) {
+    bool preserve_region_rank, bool allow_rank3, bool exact_device_lib_region) {
   BufferRegion region = NormalizeRegionTracked(region_expr);
   const BufferBinding &binding = LookupBuffer(region->buffer);
   std::vector<int64_t> effective_extents;
+  auto read_int_array =
+      [&](const char *key) -> std::optional<std::vector<int64_t>> {
+    const auto *call = region_expr.as<CallNode>();
+    if (!call) {
+      return std::nullopt;
+    }
+
+    auto value = call->annotations.Get(key);
+    if (!value.has_value()) {
+      return std::nullopt;
+    }
+
+    Array<Integer> array = Downcast<Array<Integer>>(value.value());
+    std::vector<int64_t> result;
+    for (const Integer &item : array) {
+      result.push_back(item.IntValue());
+    }
+    return result;
+  };
+
+  auto planned_dims = read_int_array(tl::attr::kSunmmioRegionTiledDims);
+  auto planned_shape = read_int_array(tl::attr::kSunmmioRegionViewShape);
+
+  ICHECK_EQ(planned_dims.has_value(), planned_shape.has_value());
+  if (exact_device_lib_region) {
+    // Device libraries access every element of the view. Unlike MMA/DMA,
+    // they must not silently widen a logical region to its padded layout.
+    ICHECK_GE(region->region.size(), 2U);
+    planned_dims = std::vector<int64_t>{};
+    planned_shape = std::vector<int64_t>{};
+    for (size_t dim = 0; dim < region->region.size(); ++dim) {
+      const auto *extent = region->region[dim]->extent.as<IntImmNode>();
+      ICHECK(extent) << "Device library regions require static extents";
+      if (dim + 2 < region->region.size()) {
+        ICHECK_EQ(extent->value, 1)
+            << "Device library regions require rank-two matrix views";
+      } else {
+        planned_dims->push_back(dim);
+        planned_shape->push_back(extent->value);
+      }
+    }
+    auto layout = builder_->LookupLayout(region->buffer);
+    if (layout.defined()) {
+      if (auto block = tl::sunmmio::GetZZBlockShape(layout.value())) {
+        ICHECK((*planned_shape)[0] % block->height == 0 &&
+               (*planned_shape)[1] % block->width == 0)
+            << "Device library ZZ tile must be whole " << block->height << "x"
+            << block->width
+            << " blocks; explicitly pad the operand regions instead of "
+               "relying on implicit layout padding";
+      }
+    }
+  }
   if (use_layout_covered_shape) {
     std::vector<int64_t> logical_shape =
         ExtractStaticShape(binding.buffer_type);
@@ -2427,19 +2819,58 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitRegionCall(
                            << extents.size();
     }
     MarkVisitedExprRoot(range->extent);
+    if (exact_device_lib_region) {
+      ICHECK_GT(extent, 0);
+      arith::Analyzer analyzer;
+      BindIntegerContext(&analyzer);
+      ICHECK(analyzer.CanProve(floormod(range->min, Integer(extent)) == 0))
+          << "Device library region offset must be a multiple of its extent "
+          << "at dimension " << dim << ": offset=" << range->min
+          << ", extent=" << extent
+          << "; this slice cannot be represented exactly by a partitioned view";
+    }
     extents.push_back(extent);
-    std::string context;
-    if (copy_operand)
-      context = "Sunmmio copy " + std::string(copy_operand) + " buffer " +
-                std::string(region->buffer->name) + " region min at dim " +
-                std::to_string(extents.size() - 1);
-    mins.push_back(EmitRegionPartitionIndex(range->min, extent, context));
+    if (copy_operand) {
+      // CopyRegionAlignmentVerifier proves these offsets in their full
+      // lexical context before codegen. Use the same canonical quotient for
+      // implicitly and explicitly aligned copy expressions.
+      arith::Analyzer analyzer;
+      PrimExpr index =
+          floordiv(range->min, make_const(range->min.dtype(), extent));
+      MarkVisitedExprTree(range->min);
+      mins.push_back(EvalExpr(analyzer.Simplify(index)));
+    } else {
+      mins.push_back(EmitRegionPartitionIndex(range->min, extent));
+    }
   }
   SunMMIOType ret_ty = MapType(region_expr.dtype());
   std::string result_name = region_expr.dtype().is_void() ? "" : NewValueName();
   return builder_->RegionCall(result_name, binding.handle, mins, extents,
                               region_expr.dtype(), ret_ty, byte_offset,
-                              preserve_unit_dims);
+                              preserve_region_rank, allow_rank3, planned_dims,
+                              planned_shape);
+}
+
+SunMMIOValue
+CodeGenTileLangSunMMIO::EmitSlideBlock(const SunMMIOValue &current,
+                                       const std::optional<SunMMIOValue> &next,
+                                       int64_t lanes) {
+  auto dtype = current.dtype;
+  auto shifted =
+      builder_->TileSlice(NewValueName(), current, {EmitConstIndex(1)},
+                          MakeTileType(dtype, {lanes - 1}), dtype);
+  auto result = builder_->TileFill(NewValueName(), EvalExpr(make_zero(dtype)),
+                                   current.type, dtype);
+  result = builder_->TileInsertSlice(NewValueName(), result, shifted,
+                                     {EmitConstIndex(0)}, current.type, dtype);
+  if (next) {
+    auto head = builder_->TileSlice(NewValueName(), *next, {EmitConstIndex(0)},
+                                    MakeTileType(dtype, {1}), dtype);
+    result = builder_->TileInsertSlice(NewValueName(), result, head,
+                                       {EmitConstIndex(lanes - 1)},
+                                       current.type, dtype);
+  }
+  return result;
 }
 
 SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
@@ -2455,6 +2886,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
   }
   std::vector<SunMMIOValue> operands;
   SunMMIOCallAttrs attrs;
+  if (op->annotations.count(tl::kSunmmioCloseMcast) != 0) {
+    attrs[SunMMIOCallAttrKey::kCloseMcast] = true;
+  }
   if (op->op.same_as(tl::sunmmio_tile_integer_cast()) ||
       tl::FiniteWidthInteger::IsIntegerSignReinterpret(op)) {
     return EmitCast(EvalExpr(op->args[0]), op->dtype);
@@ -2485,8 +2919,221 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
         result.value, EnsureType(EvalExpr(op->args[2]), result.type, dtype));
     builder_->EndIf();
     return result;
+  } else if (callee == "tl.sunmmio_slide_region" ||
+             callee == "tl.sunmmio_pack_even" ||
+             callee == "tl.sunmmio_pack_odd" ||
+             callee == "tl.sunmmio_slide_window") {
+    auto view = [&](const PrimExpr &arg) {
+      auto region = NormalizeRegionTracked(arg);
+      auto &binding = LookupBuffer(region->buffer);
+      auto dtype = region->buffer->dtype;
+      auto dims = region->region.size();
+      auto lanes = Downcast<IntImm>(region->region.back()->extent)->value;
+      std::vector<SunMMIOValue> indices;
+      for (size_t i = 0; i < dims; ++i) {
+        auto range = region->region[i];
+        MarkVisitedExprTree(range->min);
+        MarkVisitedExprTree(range->extent);
+        PrimExpr offset = range->min;
+        if (i + 1 == dims)
+          offset = floordiv(offset, Integer(lanes));
+        indices.push_back(EnsureIndex(EvalExpr(offset)));
+      }
+      return builder_->GetPartitionedTileView(
+          NewValueName(), {dtype, binding.handle, binding.buffer_type}, indices,
+          {int(dims - 1)}, MakeTileViewType(dtype, {lanes}), dtype);
+    };
+    auto dst = view(op->args[0]);
+    auto dtype = dst.dtype;
+    auto lanes = ExtractStaticShape(dst.type).back();
+    if (callee == "tl.sunmmio_slide_window") {
+      ICHECK_EQ((op->args.size() - 1) % 4, 0U);
+      auto type = MakeTileType(dtype, {lanes});
+      auto result = builder_->TileFill(NewValueName(),
+                                       EvalExpr(make_zero(dtype)), type, dtype);
+      for (size_t i = 1; i < op->args.size(); i += 4) {
+        auto src = view(op->args[i]);
+        auto value = builder_->TileLoad(NewValueName(), src, type, std::nullopt,
+                                        std::nullopt, dtype);
+        for (size_t j = i + 1; j < i + 4; ++j)
+          MarkVisitedExprTree(op->args[j]);
+        int64_t begin = Downcast<IntImm>(op->args[i + 1])->value;
+        int64_t dest = Downcast<IntImm>(op->args[i + 2])->value;
+        int64_t count = Downcast<IntImm>(op->args[i + 3])->value;
+        ICHECK(begin >= 0 && dest >= 0 && count > 0 && begin + count <= lanes &&
+               dest + count <= lanes);
+        if (count == lanes) {
+          result = value;
+        } else {
+          auto part = builder_->TileSlice(NewValueName(), value,
+                                          {EmitConstIndex(begin)},
+                                          MakeTileType(dtype, {count}), dtype);
+          result =
+              builder_->TileInsertSlice(NewValueName(), result, part,
+                                        {EmitConstIndex(dest)}, type, dtype);
+        }
+      }
+      builder_->TileStore(result, dst, std::nullopt);
+      return SunMMIOValue{op->dtype, "", MapType(op->dtype)};
+    }
+    if (callee == "tl.sunmmio_pack_even" || callee == "tl.sunmmio_pack_odd") {
+      auto src = view(op->args[1]);
+      auto value = builder_->TileLoad(NewValueName(), src,
+                                      MakeTileType(dtype, {2 * lanes}),
+                                      std::nullopt, std::nullopt, dtype);
+      auto i32 = DataType::Int(32), i16 = DataType::Int(16);
+      auto pairs = builder_->TileBitcast(NewValueName(), value,
+                                         MakeTileType(i32, {lanes}), i32);
+      if (callee == "tl.sunmmio_pack_odd") {
+        pairs = builder_->Binary(
+            NewValueName(), BinaryOp::kShr, ArithmeticFlavor::kUnsignedInt,
+            pairs, EvalExpr(IntImm(i32, 16)), MakeTileType(i32, {lanes}), i32);
+      }
+      auto packed = builder_->Cast(NewValueName(), pairs,
+                                   MakeTileType(i16, {lanes}), i16);
+      auto result = builder_->TileBitcast(NewValueName(), packed,
+                                          MakeTileType(dtype, {lanes}), dtype);
+      builder_->TileStore(result, dst, std::nullopt);
+      return SunMMIOValue{op->dtype, "", MapType(op->dtype)};
+    }
+    auto tile = MakeTileType(dtype, {lanes});
+    auto load = [&](int i) {
+      return builder_->TileLoad(NewValueName(), view(op->args[i]), tile,
+                                std::nullopt, std::nullopt, dtype);
+    };
+    auto current = load(1);
+    std::optional<SunMMIOValue> next;
+    if (op->args.size() == 3)
+      next = load(2);
+    builder_->TileStore(EmitSlideBlock(current, next, lanes), dst,
+                        std::nullopt);
+    return SunMMIOValue{op->dtype, "", MapType(op->dtype)};
   } else if (callee == "tl.tileop.region") {
     return EmitRegionCall(tvm::ffi::GetRef<PrimExpr>(op));
+  } else if (callee == "tl.sunmmio_cumsum") {
+    ICHECK_EQ(op->args.size(), 2U);
+    BufferRegion source = NormalizeRegionTracked(op->args[0]);
+    BufferRegion destination = NormalizeRegionTracked(op->args[1]);
+    arith::Analyzer analyzer;
+    auto validate = [&](const BufferRegion &region) {
+      const Buffer &buffer = region->buffer;
+      ICHECK_EQ(buffer.scope(), "shared.rsram");
+      ICHECK_EQ(buffer->dtype, DataType::Float(32));
+      // Pipeline injection can prepend a version slot to the original row.
+      size_t rank = buffer->shape.size();
+      ICHECK(rank == 1 || rank == 2);
+      ICHECK_EQ(region->region.size(), rank);
+      if (rank == 2) {
+        ICHECK(analyzer.CanProveEqual(region->region[0]->extent, 1));
+        MarkVisitedExprTree(region->region[0]->extent);
+        MarkVisitedExprTree(buffer->shape[0]);
+      }
+      const auto &row = region->region.back();
+      const auto *length = buffer->shape.back().as<IntImmNode>();
+      ICHECK(length && length->value > 0 && length->value <= 4096 &&
+             length->value % 128 == 0);
+      ICHECK(analyzer.CanProveEqual(row->min, 0) &&
+             analyzer.CanProveEqual(row->extent, buffer->shape.back()));
+      ICHECK(buffer->strides.empty() && is_zero(buffer->elem_offset));
+      MarkVisitedExprTree(row->min);
+      MarkVisitedExprTree(row->extent);
+      MarkVisitedExprTree(buffer->shape.back());
+      const BufferBinding &binding = LookupBuffer(buffer);
+      const auto &type = binding.buffer_type;
+      ICHECK_EQ(type.layout_dim_levels.size(), rank);
+      const size_t row_modes = type.layout_dim_levels.back();
+      ICHECK_GT(row_modes, 0U);
+      ICHECK_LE(row_modes, type.layout_hstride.size());
+      ICHECK_EQ(type.layout_hshape.size(), type.layout_hstride.size());
+      PrimExpr stride = Integer(1);
+      for (size_t i = type.layout_hstride.size() - row_modes;
+           i < type.layout_hstride.size(); ++i) {
+        ICHECK(analyzer.CanProveEqual(type.layout_hstride[i], stride) ||
+               analyzer.CanProveEqual(type.layout_hshape[i], 1))
+            << "Sunmmio cumsum requires a contiguous row";
+        stride = stride * type.layout_hshape[i];
+      }
+      return length->value;
+    };
+    int64_t length = validate(source);
+    ICHECK_EQ(length, validate(destination));
+    ICHECK(!source->buffer->data.same_as(destination->buffer->data) ||
+           source->buffer.same_as(destination->buffer));
+    const DataType dtype = DataType::Float(32);
+    const SunMMIOType tile_type = MakeTileType(dtype, {128});
+    const SunMMIOType view_type = MakeTileViewType(dtype, {128});
+    auto view = [&](const BufferRegion &region, int64_t segment) {
+      const BufferBinding &binding = LookupBuffer(region->buffer);
+      SunMMIOValue mem{dtype, binding.handle, binding.buffer_type};
+      std::vector<SunMMIOValue> indices;
+      if (region->region.size() == 2)
+        indices.push_back(EvalExpr(region->region[0]->min));
+      int64_t row_axis = indices.size();
+      indices.push_back(EmitConstIndex(segment));
+      return builder_->GetPartitionedTileView(NewValueName(), mem, indices,
+                                              {row_axis}, view_type, dtype);
+    };
+    SunMMIOValue carry = EvalExpr(make_const(dtype, 0.0f));
+    SunMMIOValue zero =
+        builder_->TileFill(NewValueName(), carry, tile_type, dtype);
+    // Bounded static scan. Each segment is loaded once and stored once; all
+    // seven stages remain tile SSA. Carry is FP32 and never round-trips SRAM.
+    for (int64_t segment = 0; segment < length / 128; ++segment) {
+      SunMMIOValue input_view = view(source, segment);
+      SunMMIOValue x = builder_->TileLoad(NewValueName(), input_view, tile_type,
+                                          std::nullopt, std::nullopt, dtype);
+      for (int64_t distance : {1, 2, 4, 8, 16, 32, 64}) {
+        SunMMIOValue part =
+            builder_->TileSlice(NewValueName(), x, {EmitConstIndex(0)},
+                                MakeTileType(dtype, {128 - distance}), dtype);
+        SunMMIOValue shifted = builder_->TileInsertSlice(
+            NewValueName(), zero, part, {EmitConstIndex(distance)}, tile_type,
+            dtype);
+        x = builder_->Binary(NewValueName(), BinaryOp::kAdd,
+                             GetArithmeticFlavor(dtype), x, shifted, tile_type,
+                             dtype);
+      }
+      SunMMIOValue broadcast =
+          builder_->TileFill(NewValueName(), carry, tile_type, dtype);
+      SunMMIOValue out = builder_->Binary(NewValueName(), BinaryOp::kAdd,
+                                          GetArithmeticFlavor(dtype), x,
+                                          broadcast, tile_type, dtype);
+      carry = builder_->TilePick(NewValueName(), out, {EmitConstIndex(127)},
+                                 MapType(dtype), dtype);
+      builder_->TileStore(out, view(destination, segment), std::nullopt);
+    }
+    return SunMMIOValue{op->dtype, "", MapType(op->dtype)};
+  } else if (callee == "tl.device_lib") {
+    const auto *name = op->args[0].as<StringImmNode>();
+    ICHECK(name);
+    MarkVisitedNodeType(name->GetTypeKey());
+    callee = "tl.device_lib." + std::string(name->value);
+    size_t region_end = name->value == "topk" ? 4 : 3;
+    for (size_t i = 1; i < region_end; ++i) {
+      if (name->value == "topk") {
+        auto region = NormalizeRegionTracked(op->args[i]);
+        auto layout = builder_->LookupLayout(region->buffer);
+        bool zz = layout.defined() &&
+                  tl::sunmmio::GetZZBlockShape(layout.value()).has_value();
+        if (!zz) {
+          int lanes = tl::GetSunmmioTileProcessorConfig(target_).register_bits /
+                      region->buffer->dtype.bits();
+          const auto *cols = region->region.back()->extent.as<IntImmNode>();
+          ICHECK(cols && cols->value % lanes == 0)
+              << "T.topk row-major region width must be vector aligned ("
+              << lanes << " elements)";
+        }
+      }
+      operands.push_back(EmitRegionCall(op->args[i], /*byte_offset=*/0,
+                                        /*copy_operand=*/nullptr,
+                                        /*use_layout_covered_shape=*/false,
+                                        /*preserve_region_rank=*/true,
+                                        /*allow_rank3=*/false,
+                                        /*exact_device_lib_region=*/true));
+    }
+    if (name->value == "topk") {
+      operands.push_back(EvalExpr(op->args[4]));
+    }
   } else if (callee == "tl.mx_pack") {
     return EmitMXPackOrUnpack(op, /*is_pack=*/true);
   } else if (callee == "tl.mx_unpack") {
@@ -2622,11 +3269,11 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     operands.push_back(
         EmitRegionCall(op->args[0], /*byte_offset=*/0, "source",
                        /*use_layout_covered_shape=*/is_unit_axis_2d_transform,
-                       /*preserve_unit_dims=*/is_unit_axis_2d_transform));
+                       /*preserve_region_rank=*/is_unit_axis_2d_transform));
     operands.push_back(
         EmitRegionCall(op->args[1], /*byte_offset=*/0, "destination",
                        /*use_layout_covered_shape=*/is_unit_axis_2d_transform,
-                       /*preserve_unit_dims=*/is_unit_axis_2d_transform));
+                       /*preserve_region_rank=*/is_unit_axis_2d_transform));
 
     ICHECK(TryConsumeSunmmioOdmaUnit(op->args[2], &attrs))
         << "tl.sunmmio_layout_transform expects third argument to be "
@@ -2682,8 +3329,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
                static_cast<size_t>(tl::kBroadcastArgCount) ||
            fixed_and_source_args ==
                static_cast<size_t>(tl::kBroadcastArgCount + 1))
-        << "tl.broadcast_ expects src region, dst region, direction, mask, "
-           "src_offset_byte, optional src_core, and odma_unit";
+        << "tl.broadcast_ expects src region, dst region, direction, "
+           "send/recv/lane masks, barrier peer mask, src_offset_byte, "
+           "optional src_core, and odma_unit";
 
     const auto *direction_imm =
         op->args[tl::kBroadcastArgDirection].as<IntImmNode>();
@@ -2705,14 +3353,70 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
         << "tl.broadcast_ src_offset_byte must be non-negative";
     MarkVisitedNodeType(src_offset_imm->GetTypeKey());
 
-    operands.reserve(4);
+    bool allow_rank3 = false;
+    if (auto value = op->annotations.Get(tl::kAttrAllowRank3Multicast)) {
+      const auto *allow_rank3_imm = value->as<IntImmNode>();
+      ICHECK(allow_rank3_imm)
+          << tl::kAttrAllowRank3Multicast << " must be an IntImm";
+      allow_rank3 = allow_rank3_imm->value != 0;
+    }
+
+    operands.reserve(5);
     operands.push_back(
-        EmitRegionCall(op->args[tl::kBroadcastArgSrc], src_offset_byte));
-    operands.push_back(EmitRegionCall(op->args[tl::kBroadcastArgDst]));
-    operands.push_back(EvalExpr(op->args[tl::kBroadcastArgMask]));
-    if (fixed_and_source_args ==
-        static_cast<size_t>(tl::kBroadcastArgCount + 1)) {
-      operands.push_back(EvalExpr(op->args[tl::kBroadcastArgSrcCore]));
+        EmitRegionCall(op->args[tl::kBroadcastArgSrc], src_offset_byte,
+                       /*copy_operand=*/nullptr,
+                       /*use_layout_covered_shape=*/false,
+                       /*preserve_region_rank=*/false, allow_rank3));
+    operands.push_back(
+        EmitRegionCall(op->args[tl::kBroadcastArgDst], /*byte_offset=*/0,
+                       /*copy_operand=*/nullptr,
+                       /*use_layout_covered_shape=*/false,
+                       /*preserve_region_rank=*/false, allow_rank3));
+    operands.push_back(EvalExpr(op->args[tl::kBroadcastArgSendMask]));
+    operands.push_back(EvalExpr(op->args[tl::kBroadcastArgRecvMask]));
+    const PrimExpr &lane_mask = op->args[tl::kBroadcastArgLaneMask];
+    const auto *lane_mask_imm = lane_mask.as<IntImmNode>();
+    bool has_lane_mask = !lane_mask_imm || lane_mask_imm->value != -1;
+    attrs[SunMMIOCallAttrKey::kHasLaneMask] = has_lane_mask;
+    if (has_lane_mask) {
+      operands.push_back(EvalExpr(lane_mask));
+    }
+
+    auto barrier_mask = op->annotations.Get(tl::kCommBarrierMaskAttr);
+    ICHECK(barrier_mask) << "tl.broadcast_ is missing its planned barrier mask";
+    PrimExpr participant_mask = Downcast<PrimExpr>(barrier_mask.value());
+    attrs[SunMMIOCallAttrKey::kBarrierMaskKey] =
+        TVMScriptPrinter::Script(participant_mask, std::nullopt);
+    if (const auto *imm = participant_mask.as<IntImmNode>()) {
+      MarkVisitedNodeType(imm->GetTypeKey());
+      ICHECK_GE(imm->value, 0);
+      attrs[SunMMIOCallAttrKey::kParticipantMask] =
+          static_cast<int64_t>(imm->value);
+      attrs[SunMMIOCallAttrKey::kHasDynamicParticipantMask] = false;
+    } else {
+      operands.push_back(EvalExpr(participant_mask));
+      attrs[SunMMIOCallAttrKey::kHasDynamicParticipantMask] = true;
+    }
+    if (auto candidates =
+            op->annotations.Get(tl::kCommBarrierCandidateMasksAttr)) {
+      std::vector<int64_t> values;
+      for (const Integer &candidate :
+           Downcast<Array<Integer>>(candidates.value())) {
+        values.push_back(candidate.IntValue());
+      }
+      attrs[SunMMIOCallAttrKey::kCandidateMasks] = std::move(values);
+    }
+    attrs[SunMMIOCallAttrKey::kMcastBatchEnd] =
+        op->annotations.count(tl::kCommMcastBatchEndAttr) != 0;
+    attrs[SunMMIOCallAttrKey::kPutBroadcast] =
+        op->annotations.count(tl::kCommPutBroadcastAttr) != 0;
+    if (auto deferred = op->annotations.Get(tl::kCommMcastDeferredSyncAttr)) {
+      attrs[SunMMIOCallAttrKey::kMcastDeferredSync] =
+          Downcast<Integer>(*deferred).IntValue();
+    }
+    if (auto shared = op->annotations.Get(tl::kCommSharedMcastBarrierAttr)) {
+      attrs[SunMMIOCallAttrKey::kSharedMcastBarrier] =
+          Downcast<Integer>(*shared).IntValue();
     }
 
     attrs[SunMMIOCallAttrKey::kDirection] =
@@ -2738,9 +3442,18 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     MarkVisitedNodeType(acc_offset_imm->GetTypeKey());
 
     operands.reserve(4);
-    operands.push_back(EmitRegionCall(op->args[0]));
-    operands.push_back(EmitRegionCall(op->args[1]));
-    operands.push_back(EmitRegionCall(op->args[2], acc_offset_byte));
+    operands.push_back(EmitRegionCall(op->args[0], /*byte_offset=*/0,
+                                      /*copy_operand=*/nullptr,
+                                      /*use_layout_covered_shape=*/false,
+                                      /*preserve_region_rank=*/true));
+    operands.push_back(EmitRegionCall(op->args[1], /*byte_offset=*/0,
+                                      /*copy_operand=*/nullptr,
+                                      /*use_layout_covered_shape=*/false,
+                                      /*preserve_region_rank=*/true));
+    operands.push_back(EmitRegionCall(op->args[2], acc_offset_byte,
+                                      /*copy_operand=*/nullptr,
+                                      /*use_layout_covered_shape=*/false,
+                                      /*preserve_region_rank=*/true));
 
     MarkVisitedNodeType(op->args[5]->GetTypeKey());
     arith::Analyzer analyzer;

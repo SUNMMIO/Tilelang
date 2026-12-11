@@ -46,6 +46,10 @@ void CodeGenTileLangSunMMIO::ClearDistFunctionState() {
 
 void CodeGenTileLangSunMMIO::AnalyzeDistFunction(const PrimFunc &func) {
   ClearDistFunctionState();
+  is_dist_kernel_ =
+      func->GetAttr<Integer>(kDistWorldSizeAttr).defined() ||
+      func->GetAttr<ffi::Map<ffi::String, Integer>>(kDistSignalCountsAttr)
+          .defined();
   if (auto index = func->GetAttr<Integer>("tl.dist.rank_id_param_index")) {
     if (auto world = func->GetAttr<Integer>(kDistWorldSizeAttr)) {
       ICHECK_GE(index.value()->value, 0);
@@ -1041,7 +1045,8 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
   SunMMIOValue result{DataType::Void(), "", {}};
   if (op->op.same_as(tl::dist_check_expected())) {
     ICHECK_EQ(op->args.size(), 1U);
-    builder_->DistCheckExpected(EvalExpr(op->args[0]));
+    builder_->CheckCondition(EvalExpr(op->args[0]),
+                             "T.dist MEMORY expected overflow");
     return result;
   }
   if (op->op.same_as(tl::dist_wait_send())) {

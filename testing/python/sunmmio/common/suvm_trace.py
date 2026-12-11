@@ -7,6 +7,10 @@ completion, DMA execution, and device timing are outside this test helper.
 import re
 
 
+class SuvmGuardFailure(AssertionError, OverflowError):
+    """A trap does not distinguish failed assertions from arithmetic overflow."""
+
+
 def trace_suvm_control_flow(result, source, *, signal_values=None, max_loop_iterations=100, trace_memory=False, **arguments):
     """Trace SSA/control flow and descriptor values, without simulating completion.
 
@@ -253,7 +257,7 @@ def trace_suvm_control_flow(result, source, *, signal_values=None, max_loop_iter
                 assert args[0]
                 continue
             elif op == "llvm.intr.trap":
-                raise OverflowError("SunMMIO signal expected value overflow")
+                raise SuvmGuardFailure("SunMMIO runtime guard failed (invalid input or signal expected value overflow)")
             else:
                 raise AssertionError(f"Unsupported trace operation: {op}")
             if op.startswith("arith.") and not op.startswith("arith.cmpi"):

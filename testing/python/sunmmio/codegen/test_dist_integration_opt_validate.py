@@ -325,7 +325,7 @@ def test_real_collective_expansions_validate(tmp_path, operation, row):
         assert not leaves
         assert "suvm.dist.barrier" not in source
     if row:
-        assert "suvm.mcast_async" in source and "suvm.barrier.arrive_and_wait" in source
+        assert "suvm.mcast.config" in source and "suvm.mcast.submit" in source and "suvm.barrier.arrive_and_wait" in source
         # A4E link writes require 1024B even though scalar tile accesses need
         # only 64B. Transport the dedicated predicate buffer, including padding.
         assert "!suvm.tile_view<256xi32>" in source
@@ -351,7 +351,7 @@ def test_alltoallv_transfers_complete_capacity(tmp_path, row):
 @pytest.mark.parametrize("src_dram,dst_dram", [(False, False), (True, False), (False, True), (True, True)])
 def test_cross_row_staging_connects_local_and_remote_engines(tmp_path, src_dram, dst_dram):
     _, source = generate(cross_row_kernel, tmp_path, src_dram=src_dram, dst_dram=dst_dram)
-    assert "suvm.mcast_async" in source and "suvm.dist.batch_put" in source
+    assert "suvm.mcast.config" in source and "suvm.mcast.submit" in source and "suvm.dist.batch_put" in source
     assert "suvm.barrier.arrive_and_wait" in source
 
 
@@ -359,7 +359,7 @@ def test_cross_row_staging_connects_local_and_remote_engines(tmp_path, src_dram,
 def test_local_rank_cross_row_path_has_no_remote_notifications(tmp_path, dst_dram):
     result, source = generate(cross_row_kernel, tmp_path, local=True, dst_dram=dst_dram)
     assert not collect_calls(result.device_mod, "tl.dist_put_")
-    assert "suvm.mcast_async" in source and "suvm.dist.batch_signal" not in source
+    assert "suvm.mcast.config" in source and "suvm.mcast.submit" in source and "suvm.dist.batch_signal" not in source
 
 
 @pytest.mark.parametrize(

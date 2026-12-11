@@ -12,7 +12,7 @@ import pytest
 import tilelang
 import tilelang.testing
 import tilelang.language as T
-from tilelang.carver.arch import driver
+from tilelang.utils.target import get_sunmmio_target_mesh_config
 
 from testing.python.sunmmio.common.codegen_validation import (
     codegen_sunmmio_suvm_mlir,
@@ -30,7 +30,7 @@ _BLOCK_M = 32
 _BLOCK_N = 32
 _BLOCK_K = 32
 _VALUE_SIGNAL_CAPACITY = 32
-_MESH_ROWS, _MESH_COLS = driver.get_sunmmio_device_mesh_config()
+_MESH_ROWS, _MESH_COLS = get_sunmmio_target_mesh_config()
 
 
 @tilelang.jit(target="sunmmio")

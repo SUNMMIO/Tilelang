@@ -2,17 +2,20 @@
 #include <unordered_map>
 
 #include <tvm/arith/analyzer.h>
+#include <tvm/arith/iter_affine_map.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/tir/stmt_functor.h>
 #include <tvm/tir/transform.h>
 
 #include "../layout/layout.h"
+#include "../op/pack_even.h"
 #include "../support/ffi_aliases.h"
 #include "../tileview/tileview.h"
 #include "../tileview/tileview_planner.h"
 #include "common/attr.h"
 #include "common/constr_visitor.h"
+#include "sunmmio_full_row_slide.h"
 
 namespace tvm {
 namespace tl {
@@ -93,6 +96,36 @@ public:
   }
 
 private:
+  // Cancel shared address offsets before proving equality. This also exposes
+  // i == i' to the ordinary analyzer when both indices contain a serial offset.
+  PrimExpr IndexEquality(const PrimExpr &lhs, const PrimExpr &rhs,
+                         arith::Analyzer *analyzer) const {
+    return analyzer->Simplify(lhs - rhs) == 0;
+  }
+
+  bool HasInjectiveDestination(const BufferStoreNode *op,
+                               arith::Analyzer *analyzer) const {
+    Map<Var, Range> ranges;
+    for (const Var &var : parallel_tile_loop_vars_) {
+      for (const auto &constr : constr_stack_) {
+        if (constr.kind == Constr::kBindRange && constr.var.same_as(var)) {
+          ranges.Set(var, constr.range);
+          break;
+        }
+      }
+    }
+    ICHECK_EQ(ranges.size(), parallel_tile_loop_vars_.size());
+    Array<PrimExpr> indices;
+    for (const PrimExpr &index : op->indices)
+      indices.push_back(analyzer->Simplify(index));
+    // A bijective iter map proves uniqueness even for packed indices such as
+    // base + i * H + j, where boolean rewriting alone may be insufficient.
+    // Prove it over the full iteration domain, without restricting predicates.
+    return arith::DetectIterMap(indices, ranges, Bool(true),
+                                arith::IterMapLevel::Bijective, analyzer)
+        ->errors.empty();
+  }
+
   bool CanProveExprEqual(const PrimExpr &lhs, const PrimExpr &rhs,
                          arith::Analyzer *analyzer) const {
     PrimExpr lhs_simpl = analyzer->Simplify(lhs);
@@ -120,7 +153,8 @@ private:
         return false;
       }
       for (size_t i = 0; i < lhs_load->indices.size(); ++i) {
-        if (!analyzer->CanProve(lhs_load->indices[i] == rhs_load->indices[i])) {
+        if (!analyzer->CanProve(IndexEquality(
+                lhs_load->indices[i], rhs_load->indices[i], analyzer))) {
           return false;
         }
       }
@@ -277,12 +311,37 @@ private:
 
     ConstrSet cset{constr_stack_};
     ffi::Map<Var, PrimExpr> subs = MakeIterationSubstitution();
-    cset.Extend(cset.Substitute(subs));
+    // Preserve Bind information for the second execution. Turning all bindings
+    // into generic equalities loses substitutions in the ordinary analyzer.
+    for (const auto &constr : constr_stack_) {
+      if (constr.kind != Constr::kConstr && subs.count(constr.var)) {
+        Var other_var = Downcast<Var>(subs.at(constr.var));
+        if (constr.kind == Constr::kBindValue) {
+          cset.AddConstr(other_var, tir::Substitute(constr.value, subs));
+        } else {
+          cset.AddConstr(other_var,
+                         Range::FromMinExtent(
+                             tir::Substitute(constr.range->min, subs),
+                             tir::Substitute(constr.range->extent, subs)));
+        }
+      } else {
+        PrimExpr original = constr.ToGenericConstr();
+        PrimExpr other = tir::Substitute(original, subs);
+        if (!other.same_as(original))
+          cset.AddConstr(other, constr.is_assume);
+      }
+    }
+
+    arith::Analyzer guard_analyzer;
+    guard_analyzer.rewrite_simplify.SetEnabledExtensions(
+        arith::RewriteSimplifier::kApplyConstraintsToBooleanBranches);
+    cset.Populate(guard_analyzer);
 
     PrimExpr same_destination = Bool(true);
     for (const auto &idx : op->indices) {
-      same_destination =
-          tir::And(same_destination, idx == tir::Substitute(idx, subs));
+      same_destination = tir::And(
+          same_destination,
+          IndexEquality(idx, tir::Substitute(idx, subs), &guard_analyzer));
     }
 
     PrimExpr distinct_iteration = Bool(false);
@@ -300,22 +359,24 @@ private:
                  tir::And(first_predicate, second_predicate));
     PrimExpr other_value = tir::Substitute(op->value, subs);
 
-    arith::Analyzer guard_analyzer;
-    cset.Populate(guard_analyzer);
-
-    arith::Analyzer equal_analyzer;
-    cset.Populate(equal_analyzer);
-    equal_analyzer.EnterConstraint(conflict_guard);
-
-    if (!guard_analyzer.z3_prover.CanProve(tir::Not(conflict_guard)) &&
-        !CanProveExprEqual(op->value, other_value, &equal_analyzer)) {
-      LOG(FATAL)
-          << "Implicit reduction in T.Tiles is not supported. Distinct "
-             "parallel tile iterations can write different values to the same "
-             "destination element in BufferStore to '"
-          << op->buffer->name
-          << "'. Please use explicit T.atomic_add or dedicated reduction "
-             "loops.";
+    // Use ordinary simplification first, then fall back to Z3.
+    if (!guard_analyzer.CanProve(tir::Not(conflict_guard)) &&
+        !HasInjectiveDestination(op, &guard_analyzer)) {
+      arith::Analyzer equal_analyzer;
+      equal_analyzer.rewrite_simplify.SetEnabledExtensions(
+          arith::RewriteSimplifier::kApplyConstraintsToBooleanBranches);
+      cset.Populate(equal_analyzer);
+      With<arith::ConstraintContext> context(&equal_analyzer, conflict_guard);
+      if (!CanProveExprEqual(op->value, other_value, &equal_analyzer)) {
+        LOG(FATAL)
+            << "Implicit reduction in T.Tiles is not supported. Distinct "
+               "parallel tile iterations can write different values to the "
+               "same "
+               "destination element in BufferStore to '"
+            << op->buffer->name
+            << "'. Please use explicit T.atomic_add or dedicated reduction "
+               "loops.";
+      }
     }
 
     StmtExprVisitor::VisitStmt_(op);
@@ -326,15 +387,18 @@ private:
     for (const auto &var : parallel_tile_loop_vars_) {
       subs.Set(var, Var(var->name_hint + "<OTHER>", var.dtype()));
     }
+    // Lexical order makes a single pass sufficient for transitive Let
+    // dependencies. Serial/thread ranges and invariant context stay shared.
     for (const auto &constr : constr_stack_) {
-      if (!constr.var.defined()) {
+      if (constr.kind != Constr::kBindValue || subs.count(constr.var)) {
         continue;
       }
-      if (subs.count(constr.var)) {
-        continue;
+      if (tir::UsesVar(constr.value, [&](const VarNode *var) {
+            return subs.count(ffi::GetRef<Var>(var));
+          })) {
+        subs.Set(constr.var,
+                 Var(constr.var->name_hint + "<OTHER>", constr.var.dtype()));
       }
-      subs.Set(constr.var,
-               Var(constr.var->name_hint + "<OTHER>", constr.var.dtype()));
     }
     return subs;
   }
@@ -356,6 +420,8 @@ public:
     rewriter.tile_processor_config_ =
         GetSunmmioTileProcessorConfig(f->GetAttr<Target>("target"));
 
+    f = FuseFullRowSlides(std::move(f),
+                          rewriter.tile_processor_config_.register_bits / 16);
     f.CopyOnWrite()->body = rewriter(f->body);
     return f;
   }
@@ -369,6 +435,7 @@ private:
         n->annotations.erase(attr::tile_level_loop);
         n->annotations.erase(attr::kTileDomain);
         n->annotations.erase(attr::kTileLoopStage);
+        n->annotations.erase(attr::kTileLoopUnroll);
         n->annotations.erase(attr::tile_tile_size);
         n->annotations.erase(attr::tile_execution_domain_axes);
         n->annotations.erase(attr::tile_execution_axis);
@@ -406,6 +473,8 @@ private:
 
   /* ---- Collect buffer and layout info from Block nodes ---- */
   Stmt VisitStmt_(const BlockNode *block) final {
+    for (const Buffer &buf : block->alloc_buffers)
+      allocated_.insert(buf.get());
     // Collect layout_map from block annotation
     if (block->annotations.count(attr::kLayoutMap)) {
       auto layout_map_obj = block->annotations.Get(attr::kLayoutMap).value();
@@ -481,6 +550,11 @@ private:
       if (TilesParallelWriteChecker::IsParallelTileLoop(loop)) {
         TilesParallelWriteChecker::Check(ffi::GetRef<For>(loop));
       }
+      if (domain.size() == 1) {
+        if (auto packed = TryPackLanes(loop, layout_map_,
+                                       tile_processor_config_, allocated_))
+          return packed.value();
+      }
       auto scope_loops = CollectTileLoopChain(loop);
       ICHECK_GE(scope_loops.size(), domain.size())
           << "T.Tiles scope loop rank does not cover the declared domain rank.";
@@ -490,10 +564,15 @@ private:
                                                 tileviews_, layout_map_,
                                                 tile_processor_config_);
       if (!plan.has_value()) {
+        bool drops_unroll = loop->annotations.count(attr::kTileLoopUnroll) != 0;
         LOG(WARNING) << "T.Tiles domain " << domain
                      << " cannot infer a legal TileView and is falling back "
                         "to scalar serial loops using tile.pick/tile.set. This "
-                        "may severely degrade performance.";
+                        "may severely degrade performance."
+                     << (drops_unroll
+                             ? " The unroll hint was not applied because it "
+                               "only targets legalized tile loops."
+                             : "");
         return StripTileLoopAnnotations(loop);
       }
       active_tileview_plan_ = plan.value();
@@ -583,6 +662,7 @@ private:
 
 private:
   TileViewMap tileviews_;
+  std::unordered_set<const BufferNode *> allocated_;
   Map<Buffer, Layout> layout_map_;
   SunmmioTileProcessorConfig tile_processor_config_{
       GetSunmmioTileProcessorConfig(ffi::Optional<Target>())};

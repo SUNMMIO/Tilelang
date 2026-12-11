@@ -19,6 +19,7 @@
 #include "../target/sunmmio/cost_model.h"
 #include "../target/sunmmio/hardware_types.h"
 #include "../target/sunmmio_utils.h"
+#include "common/mx_view.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "sunmmio_pipeline_planning/resource_types_for_ilp.h"
 #include "sunmmio_pipeline_planning/stmt_read_write_collector.h"
@@ -1839,7 +1840,12 @@ public:
     }
 
     const SeqStmtNode *pipeline_body_seq = inner_stmt.as<SeqStmtNode>();
-    ICHECK(pipeline_body_seq) << "Pipeline body must be a SeqStmt";
+    if (!pipeline_body_seq) {
+      For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      sequential.CopyOnWrite()->annotations.erase("num_stages");
+      return MakePipelineFallback(sequential, "greedy", "planning",
+                                  "non_sequence_body");
+    }
     ICHECK(op->kind == ForKind::kSerial) << "Pipeline loop must be serial";
     // 3. Stage 1: Build the PipelineInstruction containers
     std::vector<PipelineInstruction> single_iteration_instructions;
@@ -1854,6 +1860,11 @@ public:
         For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
         return MakePipelineFallback(fallback, "greedy", "planning",
                                     "unsupported_statement");
+      }
+      if (HardwareMapper::HasNestedHardwareCommands(stmt)) {
+        For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+        return MakePipelineFallback(fallback, "greedy", "planning",
+                                    "unsupported_nested_hardware_loop");
       }
       PipelineInstruction instruction(static_cast<int>(i), 0, stmt);
       instruction.device_type = HardwareMapper::Map(instruction.stmt);
@@ -2216,6 +2227,7 @@ public:
 tvm::transform::Pass SunmmioPipelinePlanning(bool debug = false) {
   using namespace tir::transform;
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
+    CheckMXViewPipeline(f);
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = SunmmioPipelinePlanner::Substitute(f, debug);
     return f;

@@ -2,6 +2,9 @@
 
 [中文](sunmmio_tilelang_user_guide_zh_cn.md) | [Quick start](sunmmio_tilelang_getting_started.md)
 
+See [lane packing](lane_packing.md) for `T.pack_even` / `T.pack_odd`, supported layouts and lowering.
+See [logical buffer slides](buffer_slides.md) for `T.slide_up` / `T.slide_down`, static distances, cross-block semantics and prefix-scan usage.
+
 This guide is intended for users who already know basic TileLang and need to write, migrate, or debug kernels for the SunMMIO target. It focuses on the hardware structure, programming model, frontend functions, and common coding patterns that users need to understand when writing frontend code.
 
 This document uses `SunMMIO` for the hardware name and the canonical lowercase string `sunmmio` for the TileLang target. The target parser also accepts `Sunmmio` for compatibility.
@@ -257,13 +260,17 @@ Layout constructors available for advanced scenarios include:
 from tilelang.layout import (
     make_row_major,
     make_zz_layout,
-    make_zn_layout,
+    make_nz_layout,
     make_zzz_layout,
-    make_nzz_layout,
+    make_zzn_layout,
 )
 ```
 
 If `MeshTensor` does not explicitly pass `layout`, the current implementation constructs defaults for the global shape and shard shape according to rank and dtype. A rank-1 tensor with a regular dtype uses a 1024-byte-aligned row-major layout; a rank >= 2 tensor uses a 32x32-blocked ZZ layout on its last two dimensions. A rank >= 2 tensor with an MX dtype uses MXZZ, while rank-1 MX tensors are unsupported. In scenarios such as GEMM, block-level data movement, and inter-core gather, users usually do not need to declare a layout manually.
+
+After resolving the mesh dimensions, a static, contiguous rank-1 DRAM shard with fewer than 1024 bytes of ordinary byte-addressed elements is given at least 1024 bytes of physical coverage. This applies even when the global tensor explicitly declares compact row-major. Its logical shape and valid elements are unchanged. If this padding changes an explicitly supplied shard layout, the compiler emits a warning with the buffer name, logical extent and old/new byte coverage; the host must provide the padded per-core allocation. For example, a BF16 `[1536]` tensor sharded over four mesh columns has 384 logical elements per core but a 512-element (1024-byte) carrier. Larger explicit layouts, strided views and raw non-MeshTensor buffers are not normalized by this rule.
+
+For a same-shape whole-buffer DRAM↔RSRAM copy, layout inference propagates the padded rank-1 row-major carrier to an unconstrained RSRAM buffer. This avoids a padding-only layout transform. Ordinary RSRAM alignment is still 64 bytes; the stronger 1024-byte coverage serves the DRAM transfer. Compatible non-strict 1D row-major requests (for example a reduction output and its writeback) retain the larger carrier. Explicit or strict SRAM layout constraints are not overridden. Padding does not become valid arithmetic or reduction input. A shared RSRAM buffer used for both input and output copies requires compatible physical coverage on both DRAM shards. For example, a 144-element FP32 input with 1024 bytes of coverage and an output with 2048 bytes require a rank-1 layout conversion that the backend cannot lower.
 
 Explicit layout is mainly for advanced scenarios, such as interfacing with an externally fixed data format, reproducing an existing layout, or debugging layout-related issues. In those cases, users can manually construct layouts:
 
@@ -374,7 +381,7 @@ Common APIs:
 T.comm.broadcast(A_shared, B_shared, src_core=(0, 0), direction="horizontal")
 T.comm.put(A_shared, B_shared, src_core=(1, 2), dst_core=(2, 3))
 T.comm.all_gather(A_local, A_gathered, direction="horizontal", axis=-1)
-T.comm.all_reduce(A_shared, Out_shared, "sum", direction="all", dim=-1)
+T.comm.all_reduce(A_shared, Out_shared, "sum", direction="all")
 ```
 
 Choose an API by its semantics:
@@ -382,7 +389,7 @@ Choose an API by its semantics:
 - `broadcast`: one source core sends the same data to multiple cores along a direction.
 - `put`: one source core sends data to one destination core.
 - `all_gather`: multiple cores each contribute a data segment, and the receive buffer concatenates the segments.
-- `all_reduce`: data from multiple cores is reduced, producing a reduction result.
+- `all_reduce`: corresponding elements from multiple cores are reduced. It preserves the complete local shape and does not reduce a local tensor dimension.
 
 The receive shape of `all_gather` must match `direction` and `axis`:
 
@@ -464,21 +471,21 @@ def kernel_factory(*args, **kwargs):
 - `target`: the target backend. SunMMIO kernels should explicitly use `target="sunmmio"`.
 - The decorated function: usually returns a `@T.prim_func` or an inner `main` function.
 
-**`driver.get_sunmmio_device_mesh_config`**
+**`get_sunmmio_target_mesh_config`**
 
 ```python
-from tilelang.carver.arch import driver
+from tilelang.utils.target import get_sunmmio_target_mesh_config
 
-nrows, ncols = driver.get_sunmmio_device_mesh_config()
+nrows, ncols = get_sunmmio_target_mesh_config("sunmmio")
 ```
 
-`get_sunmmio_device_mesh_config()` currently returns the concrete default device mesh shape `(4, 4)`.
+`get_sunmmio_target_mesh_config()` returns the concrete mesh shape encoded by the requested compilation target. The `"sunmmio"` shorthand currently resolves to the default `(4, 4)` target.
 
-- Parameters: none.
+- `target`: optional target string or `tvm.target.Target`. When omitted, the current target context is used first, followed by the default SunMMIO target.
 - Return value: `(nrows, ncols)`.
 - `nrows`: number of rows in the mesh, corresponding to the number of cores in the vertical direction.
 - `ncols`: number of columns in the mesh, corresponding to the number of cores in the horizontal direction.
-- Common usage: host-side inspection and diagnostics. Kernel types, launch extents, and buffer shapes should normally use `T.mesh_nrows()`, `T.mesh_ncols()`, and `T.mesh_ncores()` so they resolve from the compilation target.
+- Common usage: provide concrete integers to host-side callers such as sunsim. Kernel types, launch extents, and buffer shapes should use `T.mesh_nrows()`, `T.mesh_ncols()`, and `T.mesh_ncores()` so both paths resolve from the same compilation target.
 
 **`driver.get_sunmmio_device_properties`**
 
@@ -486,10 +493,10 @@ nrows, ncols = driver.get_sunmmio_device_mesh_config()
 props = driver.get_sunmmio_device_properties()
 ```
 
-`get_sunmmio_device_properties()` returns the repository's current static A4E device description; it does not query a runtime device yet.
+`get_sunmmio_device_properties()` returns the repository's current static per-core A4E memory description; it does not query a runtime device yet. Mesh topology is not part of this object and is defined only by the compilation target.
 
 - `device_id`: optional device index, currently unused; the default is `0`.
-- Return value: `SunmmioDeviceProperties`, with `mesh_config`, `RsramPerCore`, `WSRAMperCore`, and `ASRAMPerCore` fields.
+- Return value: `SunmmioDeviceProperties`, with `RsramPerCore`, `WSRAMperCore`, and `ASRAMPerCore` fields.
 - Common usage: host-side inspection. Do not treat these values as a runtime capability query.
 
 ### 3.2 MeshTensor, Placement, and Layout
@@ -571,15 +578,15 @@ B_layout = make_zz_layout((K, N), [0, 1], (32, 32))
 C_layout = make_zz_layout((M, N), [0, 1], (32, 32))
 ```
 
-**`make_zn_layout`**
+**`make_nz_layout`**
 
 ```python
-from tilelang.layout import make_zn_layout
+from tilelang.layout import make_nz_layout
 
-layout = make_zn_layout(shape, axes, block_shape)
+layout = make_nz_layout(shape, axes, block_shape)
 ```
 
-`make_zn_layout` constructs a ZN layout.
+`make_nz_layout` constructs an NZ layout.
 
 - `shape`: logical tensor shape.
 - `axes`: dimensions participating in the layout transform.
@@ -603,21 +610,25 @@ layout = make_zzz_layout(shape, axes, block_shape, cluster_shape)
 - `cluster_shape`: cluster-level organization shape.
 - Return value: a layout object.
 
-**`make_nzz_layout`**
+**`make_zzn_layout`**
 
 ```python
-from tilelang.layout import make_nzz_layout
+from tilelang.layout import make_zzn_layout
 
-layout = make_nzz_layout(shape, axes, block_shape, cluster_shape)
+layout = make_zzn_layout(shape, axes, block_shape, cluster_shape)
 ```
 
-`make_nzz_layout` constructs an NZZ layout with cluster organization.
+`make_zzn_layout` constructs a ZZN layout with cluster organization.
 
 - `shape`: logical tensor shape.
 - `axes`: dimensions participating in the layout transform.
 - `block_shape`: shape of each block.
 - `cluster_shape`: cluster-level organization shape.
 - Return value: a layout object.
+
+Layout form letters are read from the innermost block level outward, matching
+NPU-IR terminology. `make_zn_layout` and `make_nzz_layout` remain available as
+deprecated aliases for `make_nz_layout` and `make_zzn_layout`, respectively.
 
 **`T.annotate_layout`**
 
@@ -755,7 +766,7 @@ T.transpose(src, dst)
 - `src`: a complete rank-2 RSRAM buffer with shape `[M, N]`.
 - `dst`: a complete rank-2 RSRAM buffer with shape `[N, M]`. It must not alias `src`.
 - The source and destination must have the same dtype. The supported dtypes are `bfloat16` and `float32`.
-- Shapes must be static, with every dimension a multiple of 32. Both buffers must use the same two-level 32x32 blockwise layout family, either ZZ or ZN.
+- Shapes must be static, with every dimension a multiple of 32. Both buffers must use the same two-level 32x32 blockwise layout family, either ZZ or NZ.
 - Return value: a statement expressing the transpose operation.
 
 ODMA transpose is asynchronous. The compiler inserts synchronization before a dependent access. Slices, partial regions, and buffers outside RSRAM are not supported.
@@ -765,7 +776,7 @@ ODMA transpose is asynchronous. The compiler inserts synchronization before a de
 **`T.Tiles`**
 
 ```python
-for i, j in T.Tiles(domain, parallel=False):
+for i, j in T.Tiles(domain, parallel=False, unroll=None):
     ...
 ```
 
@@ -773,9 +784,11 @@ for i, j in T.Tiles(domain, parallel=False):
 
 - `domain`: logical loop domain. The recommended form is an explicit shape, such as `[block_M, block_N]`. A buffer can also be passed, meaning `buffer.shape` is used.
 - `parallel`: whether to declare that there is no cross-iteration dependency between different tile iterations. The default is `False`.
+- `unroll`: optional best-effort loop-unroll tuning hint. Supported values are `1`, `2`, `4`, `8`, and `16`; the default `None` emits no hint. It is forwarded only when `T.Tiles` is legalized to a native tile loop. If TileView planning falls back to scalar loops, the compiler drops the hint and emits a diagnostic. When tile-loop fusion combines multiple scopes, unset hints are ignored and the smallest explicit factor is retained.
 - Return value: tile loop iteration variables. The number of variables is determined by the rank of `domain`.
 
 When the loop body contains accumulation, reduction, or cross-iteration dependencies, do not set `parallel` to `True`.
+`unroll` does not request fast math and does not guarantee that the final backend will unroll the loop. Downstream optimization may preserve, change, or ignore the hint, so the optimized LLVM IR and final ELF can remain unchanged. Treat it as a kernel tuning parameter and validate correctness, code size, register/stack use, and cycles for the selected workload.
 
 ### 3.6 Inter-Core Communication
 
@@ -815,6 +828,22 @@ T.comm.put(src, dst, src_core, dst_core, size=-1)
 
 `put` is suitable for one-to-one data delivery. If the same data needs to be sent to a row, a column, or the whole mesh, `broadcast` is usually used.
 
+On A4E, each hop synchronizes all cores in the physical row for HLink or the
+physical column for VLink. Each hop delivers data to its designated destination.
+A static route across both axes completes the column hop before starting the
+row hop. Control flow around a `put` must be uniform within each line it uses.
+
+For a dynamic Sunmmio route, `src_core` must be the current `cid`, while
+`dst_core(cid)` must be statically resolvable for every active core and form a
+bijective permutation. Every transfer must be a single hop within one row or
+one column, and all transfers from the same call must use the same direction.
+Each participating physical line uses one barrier.
+
+Dynamic `put` may be guarded by an explicit `if` only when the condition depends
+on `cid` and compile-time constants and has the same value for every core on
+each participating line. Dynamic `put` inside `for` or `while` loops is currently
+rejected. Use an explicit line-uniform `if` for conditional participation.
+
 **`T.comm.all_gather`**
 
 ```python
@@ -847,20 +876,26 @@ The receive shape must match `direction` and `axis`. If the number of participat
 **`T.comm.all_reduce`**
 
 ```python
-T.comm.all_reduce(buffer, out, reduce_type, direction, dim=-1, clear=True)
+T.comm.all_reduce(buffer, out, reduce_type, direction, clear=True)
 ```
 
-`all_reduce` expresses cross-core reduction.
+`all_reduce` expresses cross-core-only reduction. For every local element, it reduces the corresponding values from the cores selected by `direction`; it does not perform a reduction along a local buffer dimension.
 
 - `buffer`: input buffer or region participating in reduce.
 - `out`: output buffer or region storing the reduce result.
 - `reduce_type`: reduce type. Supported values include `"sum"`, `"abssum"`, `"max"`, `"min"`, `"absmax"`, `"bitand"`, `"bitor"`, and `"bitxor"`.
 - `direction`: direction participating in reduce. Supported values are `"horizontal"` / `"h"`, `"vertical"` / `"v"`, and `"all"` / `"a"`.
-- `dim`: reduction dimension inside the local buffer. The default `-1` means the last dimension.
-- `clear`: whether to clear `out` before reduce. The default is `True`.
+- `clear`: keyword-only argument controlling whether `out` is initialized with the reducer's neutral value. If `False`, the cross-core result is combined with the existing `out` value. The default is `True`.
 - Return value: a statement expressing all-reduce.
 
-The `out` shape must be equal to the shape after removing `dim`, or keep length 1 on `dim`.
+The input and output regions must have the same rank and extents. Use `T.reduce` when a dimension inside the local buffer must also be reduced.
+
+The current A4E lowering accepts payload rank 1 to 3 and requires every multicast tile to provide a link-legal contiguous segment. For static shapes:
+
+- Rank 1 requires `extent * element_bytes` to be a positive multiple of 1024 bytes.
+- Rank 2 or 3 requires the innermost extent to be divisible by 32 and `gcd(penultimate_extent, 32) * 32 * element_bytes` to be a positive multiple of 1024 bytes.
+
+`"max"`, `"min"`, and `"absmax"` require BF16 or FP32 input and output. `"bitand"`, `"bitor"`, and `"bitxor"` require matching `int32` or matching `uint32` input and output.
 
 ### 3.7 GEMM
 
@@ -963,6 +998,30 @@ These functions are for local bitwise reductions in integer or bit-mask scenario
 - `clear`: whether to clear the output before reduce. The default is `True`.
 - Return value: a statement expressing reduce.
 
+#### One-dimensional FP32 prefix sum: `T.cumsum`
+
+The Sunmmio path supports forward inclusive scans of complete, contiguous,
+rank-one `shared.rsram` FP32 buffers. Use `dim=0` (or equivalent `-1`) with a
+static length in `[128, 4096]` divisible by 128. Omit `dst` for in-place execution,
+or supply a separate destination with matching shape and dtype. Layout is
+inferred; no explicit layout annotation is needed.
+
+```python
+# local is already loaded from DRAM: shape=[512], FP32, contiguous RSRAM.
+# Each core scans its own row; this is not a cross-core scan.
+T.cumsum(local, dim=0)  # local[i] = sum(input_local[0:i+1])
+```
+
+Codegen uses existing SUVM tile slice, insert and add operations for 128-element
+segments, with FP32 carry between segments and no SRAM intermediate per scan
+stage. The sync pass tracks input-transfer and output-store dependencies.
+Tree reassociation is not bitwise-equivalent to sequential FP32 accumulation;
+validate application tolerances, especially for cancellation and large ranges.
+
+Reverse scans, BF16, multidimensional buffers, partial regions, explicit strides,
+nonzero `elem_offset`, distinct alias views and partial segments are currently
+rejected. The 4096 limit bounds static code expansion, not hardware capacity.
+
 ### 3.9 Kernel and Loops
 
 **`T.Kernel`**
@@ -1033,6 +1092,88 @@ for k in T.Pipelined(loop_extent, num_stages=3):
 - Return value: loop variable.
 
 The loop body usually contains copy, inter-core communication, and compute. Users need to keep data dependencies clear, for example making sure the related inputs have already been moved or communicated before using a tile for computation.
+
+### 3.10 MX Field Views
+
+`data, scale = T.mx_view(mx)` returns writable Buffer aliases for the MX payload and scale fields. The parent MX owns their storage. Creating views does not allocate, copy, initialize, quantize, or dequantize data. Field writes update the parent, and existing views observe subsequent legal transfers into the parent.
+
+This fragment initializes the fields directly, without a subsequent `mx_pack`:
+
+```python
+mx = T.alloc_shared((64, 64), T.mxfp8, scope="shared.rsram")
+data, scale = T.mx_view(mx)
+for i, j in T.Tiles(data.shape):
+    data[i, j] = T.Cast(T.float8_e4m3fn, T.bfloat16(1))
+for block, row in T.Tiles(scale.shape):
+    scale[block, row] = T.Cast(T.float8_e8m0fnu, T.bfloat16(1))
+```
+
+- The parent must be a complete, independently allocated, static rank-2 RSRAM MXFP4/MXFP8 buffer with a valid MXZZ, MXZNZ, or MX row-major layout. Valid padded layouts are supported.
+- The payload uses FP4 E2M1FN or FP8 E4M3FN; scales use E8M0. Scale shape and coordinates follow the parent's physical coverage and block order. Scale coordinates are not interchangeable between layouts.
+- The compiler may infer the parent layout. Scale shape is resolved during layout inference and can be used in TIR loops, Tiles, allocations, and slices, but not in early Python `int()` or `range()` evaluation.
+- Fields support legal Tiles accesses and copies with RSRAM buffers of the same dtype, including fields of another MX allocation. Cast quantized fields to BF16/F32 for ordinary arithmetic; conversions between F32 and quantized types go through BF16.
+- Standalone scalar field access outside Tiles is unsupported. Indices used only to describe copy regions remain valid; actual accesses must satisfy layout, alignment, and bounds constraints.
+- Declare views once per parent allocation and reuse the returned buffers. Derived storage aliases, independent field layout/scope changes, raw pointer export, direct global DMA, and collectives are unsupported.
+- Automatic pipelining involving the parent or its fields is rejected. Unrelated pipelines remain available.
+- `T.annotate_safe_value` is currently unsupported in functions using `T.mx_view`, including annotations on ordinary buffers in the same function.
+
+`T.mx_pack` and `T.mx_unpack` retain their copying semantics. Initialize values before reading them and prepare the corresponding payload and scales before consuming the complete MX buffer.
+
+### 3.11 Device Library Operations
+
+NPU-IR 0.1.5 provides the following operations through direct `T.*` APIs:
+
+| TileLang API | SUVM operation | Data type |
+| --- | --- | --- |
+| `T.topk(input, values, indices, k)` | `suvm.device_lib.topk` | FP32/BF16 values, int32 indices |
+| `T.exp_refined(input, output)` | `suvm.device_lib.exp_fast` | FP32 |
+| `T.log_refined(input, output)` | `suvm.device_lib.ln_fast` | FP32 |
+| `T.reciprocal_refined(input, output)` | `suvm.device_lib.recip_fast` | FP32 |
+| `T.rsqrt_refined(input, output)` | `suvm.device_lib.rsqrt_fast` | FP32 |
+
+All operands are rank-two RSRAM buffers or regions. The compiler infers local
+layouts and inserts synchronization; no local layout annotation is needed.
+
+`topk` selects the largest `k` elements in each local row, in descending order,
+with smaller column indices winning ties. Indices are relative to the input
+region. Selected input elements become negative infinity: use a separate work
+copy if the original scores must survive. Input, values, and indices must not
+share storage. Input supports row-major and ZZ layouts; outputs are dense
+row-major with matching row counts and aligned physical widths of at least `k`.
+Unused output columns contain negative infinity / -1. Initialize input padding
+to negative infinity; each row must have at least `k` candidates greater than
+negative infinity. A dynamic `k` is allowed, but its runtime bounds remain the
+caller's responsibility. This operation does not merge candidates across cores.
+
+For example, a decode row with 64,000 valid scores and `k=2048` needs a work
+buffer holding that row (including any layout padding), plus separate values and
+int32 indices buffers with room for 2,048 selections. Distributed or streamed
+selection requires a subsequent merge and conversion to global indices.
+
+Device library views preserve the explicitly requested extents. ZZ regions
+must contain whole hardware blocks (32x32 on A4E): a GEMM result with a logical
+shape of `(16, 512)` is rejected even if its allocation covers 32 rows. Using
+an explicit `(32, 512)` region also requires outputs for all 32 rows and valid
+candidates in every processed row. Row-major topk column counts must explicitly
+be vector aligned; allocation padding does not enlarge the requested region.
+
+Region starts must be multiples of their extents so partitioned views address
+them exactly. For example, `x[2:4, :]` is supported for a two-row region, while
+`x[1:3, :]` is rejected rather than silently reading rows 0 and 1. This applies
+to input and output regions of all five operations.
+
+The four unary operations require equal input/output region shapes and matching
+row-major or ZZ layouts. Exact in-place use is supported; partial overlap is
+not. BF16 callers must explicitly convert to FP32. `refined` names the additional
+accuracy correction over the hardware approximation, without promising a speedup
+or correctly rounded results. The default PWL coefficient tables must be
+initialized by the execution environment. Existing math APIs retain their semantics.
+
+The compiler contract ends at valid SUVM code generation. Downstream integration
+must lower this IR, link the NPU-IR device implementations, and initialize the
+runtime before execution. Compiler coverage is in
+`testing/python/sunmmio/codegen/test_device_lib.py`; numerical integration tests
+belong to the samples repository.
 
 ## 4. Examples
 

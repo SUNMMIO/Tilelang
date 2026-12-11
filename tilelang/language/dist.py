@@ -289,15 +289,15 @@ def _resolve_signal_count(count) -> int:
     if isinstance(count, int) and not isinstance(count, bool):
         return count
     if isinstance(count, tir.PrimExpr):
-        from tilelang.language.comm import get_target_mesh_shape
+        from tilelang.utils.target import get_sunmmio_target_mesh_config
         from tilelang.language.mesh_symbols import _mesh_ncols_symbol, _mesh_nrows_symbol
 
-        mesh = get_target_mesh_shape()
+        nrows, ncols = get_sunmmio_target_mesh_config()
         resolved = tir.stmt_functor.substitute(
             count,
             {
-                _mesh_nrows_symbol(): tir.IntImm("int32", mesh["nrow"]),
-                _mesh_ncols_symbol(): tir.IntImm("int32", mesh["ncol"]),
+                _mesh_nrows_symbol(): tir.IntImm("int32", nrows),
+                _mesh_ncols_symbol(): tir.IntImm("int32", ncols),
             },
         )
         from tilelang.language.frame import resolve_let_bound_expr

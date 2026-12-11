@@ -38,6 +38,21 @@ struct SunmmioMlirContext {
     std::unordered_map<mlir::Operation *, SyncUnitMask> operations;
   };
 
+  struct PendingMcastEpoch {
+    SyncUnitMask link{kNoSyncUnits};
+    SyncUnitMask sending_odma{kNoSyncUnits};
+    bool link_complete{false};
+    std::string barrier_key;
+    std::optional<int64_t> participant_mask;
+    std::vector<int64_t> candidate_masks;
+    mlir::Value dynamic_mask;
+  };
+
+  struct PreparedMcastEpoch {
+    mlir::Value config;
+    PendingMcastEpoch epoch;
+  };
+
   mlir::MLIRContext mlir_ctx;
   mlir::OpBuilder builder;
   mlir::OwningOpRef<mlir::ModuleOp> module;
@@ -48,10 +63,15 @@ struct SunmmioMlirContext {
   std::unordered_map<std::string, mlir::Value> barrier_by_mask;
   std::unordered_map<int64_t, mlir::Value> static_barrier_by_mask;
   PendingSyncState pending_sync_state;
+  std::optional<PendingMcastEpoch> pending_hlink_epoch;
+  std::optional<PendingMcastEpoch> pending_vlink_epoch;
+  std::vector<PreparedMcastEpoch> prepared_mcast_epochs;
 
   static SyncUnitMask ToSyncUnitMask(mlir::suvm::SyncUnits units) {
     return static_cast<SyncUnitMask>(units);
   }
+
+  static SyncUnitMask MapSyncUnits(int64_t tir_units);
 
   static mlir::suvm::SyncUnits ToSyncUnits(SyncUnitMask mask) {
     std::optional<mlir::suvm::SyncUnits> units =
@@ -64,17 +84,28 @@ struct SunmmioMlirContext {
                                                  const PendingSyncState &rhs);
   void AddPendingSyncOperation(mlir::Operation *op, SyncUnitMask units);
   SyncUnitMask PendingSyncUnits() const;
-  bool HasPendingSyncUnits(SyncUnitMask units) const;
   void CompletePendingSyncUnits(SyncUnitMask units);
+  SyncUnitMask PreparedMcastLinks() const;
+  SyncUnitMask PreparedMcastOdmas() const;
+  void AddPreparedMcast(mlir::Value config, PendingMcastEpoch epoch);
+  void SubmitPreparedMcasts(mlir::Location loc);
+  void CloseCompletedMcastEpochs(SyncUnitMask links, mlir::Location loc);
+  void CloseCompletedMcastsBeforeBoundary(
+      mlir::Location loc, bool close_drained_links = false,
+      SyncUnitMask deferred_units = kNoSyncUnits);
   void CompleteConsumedTileLoads(mlir::Operation *consumer);
 
   struct ForFrame {
     mlir::scf::ForOp op;
     ffi::Map<ffi::String, ffi::Any> annotations;
+    SyncUnitMask carried_units{kNoSyncUnits};
+    SyncUnitMask deferred_units{kNoSyncUnits};
     std::vector<std::string> live_out_value_names;
     std::vector<mlir::Value> iter_values;
     std::vector<mlir::Value> produced_values;
     PendingSyncState entry_pending_sync_state;
+    std::optional<PendingMcastEpoch> entry_hlink_epoch;
+    std::optional<PendingMcastEpoch> entry_vlink_epoch;
   };
   std::vector<ForFrame> for_stack;
   std::vector<TirLayoutMap> layout_map_stack;
@@ -89,6 +120,8 @@ struct SunmmioMlirContext {
     std::vector<mlir::Value> produced_values;
     PendingSyncState entry_pending_sync_state;
     PendingSyncState condition_pending_sync_state;
+    std::optional<PendingMcastEpoch> entry_hlink_epoch;
+    std::optional<PendingMcastEpoch> entry_vlink_epoch;
   };
   std::vector<WhileFrame> while_stack;
 
@@ -101,6 +134,8 @@ struct SunmmioMlirContext {
     std::vector<mlir::Value> then_yield_values;
     PendingSyncState entry_pending_sync_state;
     PendingSyncState then_pending_sync_state;
+    std::optional<PendingMcastEpoch> entry_hlink_epoch;
+    std::optional<PendingMcastEpoch> entry_vlink_epoch;
   };
   std::vector<IfFrame> if_stack;
 
@@ -124,6 +159,9 @@ struct SunmmioMlirContext {
     barrier_by_mask.clear();
     static_barrier_by_mask.clear();
     pending_sync_state.operations.clear();
+    pending_hlink_epoch.reset();
+    pending_vlink_epoch.reset();
+    prepared_mcast_epochs.clear();
     for_stack.clear();
     if_stack.clear();
     while_stack.clear();

@@ -6,19 +6,19 @@ emit TIR intrinsics for inter-core communication on a target mesh.
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import tvm_ffi
 from tvm import arith, ir, tir
+from tvm.runtime import DataTypeCode
 import tilelang.utils.target as _target_utils
 import tilelang.language as T
 from tilelang._typing import BufferLikeType
 from tilelang.language.mesh_tensor import _unwrap_mesh_tensor
 from tilelang.utils.language import prim_expr_contains_mesh_symbol, prim_expr_equal, to_buffer_region
-
-from tilelang.carver.arch.driver import get_sunmmio_device_mesh_config
 
 # Mirror of kAttrSrcOffsetByte in src/target/sunmmio_utils.h. Resolved at
 # import time via FFI so the single source of truth stays in C++.
@@ -68,18 +68,20 @@ class _PreparedCommRegion:
     region: tir.PrimExpr | tir.BufferRegion
 
 
-def get_target_mesh_shape() -> dict[str, int]:
-    """Get the target mesh shape as a dictionary with 'nrow' and 'ncol' keys."""
-    nrow, ncol = get_sunmmio_device_mesh_config()
-    return {"nrow": nrow, "ncol": ncol}
+def get_target_mesh_shape() -> dict[str, tir.PrimExpr]:
+    """Return symbolic mesh dimensions resolved from the bound target later."""
+    return {"nrow": T.nrows(), "ncol": T.ncols()}
 
 
-def _check_core_coord(coord: CoreCoord, limit: int, name: str):
+def _check_core_coord(coord: CoreCoord, limit: tir.PrimExpr, name: str):
     if isinstance(coord, bool):
         raise TypeError(f"{name} must be an integer or TIR PrimExpr, got bool.")
     coord_int = _const_int(coord)
     if coord_int is not None:
-        assert 0 <= coord_int < limit, f"{name} {coord_int} out of bounds for limit {limit}."
+        assert coord_int >= 0, f"{name} {coord_int} must be non-negative."
+        limit_int = _const_int(limit)
+        if limit_int is not None:
+            assert coord_int < limit_int, f"{name} {coord_int} out of bounds for limit {limit_int}."
     elif not isinstance(coord, tir.PrimExpr):
         raise TypeError(f"{name} must be an integer or TIR PrimExpr, got {type(coord)}.")
 
@@ -473,13 +475,24 @@ def _normalize_known_region(spec: _CommRegionSpec, op_name: str) -> _NormalizedC
     return _clip_region_to_shape(spec, spec.mins, list(spec.extents), op_name)
 
 
-def _allgather_recv_num(direction: str) -> int:
+def _allgather_recv_num(direction: str) -> tir.PrimExpr:
     mesh_shape = get_target_mesh_shape()
     if direction in ("horizontal", "h"):
         return mesh_shape["ncol"]
     if direction in ("vertical", "v"):
         return mesh_shape["nrow"]
     return mesh_shape["nrow"] * mesh_shape["ncol"]
+
+
+def _allgather_validation_recv_num(direction: str) -> tir.IntImm:
+    nrow, ncol = _target_utils.get_sunmmio_target_mesh_config()
+    if direction in ("horizontal", "h"):
+        recv_num = ncol
+    elif direction in ("vertical", "v"):
+        recv_num = nrow
+    else:
+        recv_num = nrow * ncol
+    return tir.IntImm("int32", recv_num)
 
 
 def _normalize_allgather_axis(axis: int | None, send_rank: int) -> int:
@@ -503,27 +516,28 @@ def _allgather_gather_dim(axis: int) -> int:
 
 def _divide_allgather_extent(
     extent: tir.PrimExpr,
-    divisor: int,
+    divisor: tir.PrimExpr,
     op_name: str,
     dim: int,
     *,
     require_divisible: bool,
 ) -> tir.PrimExpr:
     extent_int = _const_int(extent)
-    if extent_int is not None:
-        if require_divisible and extent_int % divisor != 0:
+    divisor_int = _const_int(divisor)
+    if extent_int is not None and divisor_int is not None:
+        if require_divisible and extent_int % divisor_int != 0:
             raise ValueError(
                 f"{op_name} recv extent at gather dim {dim} must be divisible by "
-                f"the number of receiving cores ({divisor}), but got {extent}."
+                f"the number of receiving cores ({divisor_int}), but got {extent}."
             )
         dtype = extent.dtype if hasattr(extent, "dtype") else "int32"
-        return tir.IntImm(dtype, extent_int // divisor)
+        return tir.IntImm(dtype, extent_int // divisor_int)
     return tir.floordiv(extent, divisor)
 
 
 def _allgather_slot_region(
     recv: _NormalizedCommRegion,
-    recv_num: int,
+    recv_num: tir.PrimExpr,
     axis: int,
     op_name: str,
     *,
@@ -543,7 +557,7 @@ def _allgather_slot_region(
     return _NormalizedCommRegion(recv.spec, recv.mins, slot_extents)
 
 
-def _allgather_recv_extents(slot_extents: list[tir.PrimExpr], recv_num: int, axis: int) -> list[tir.PrimExpr]:
+def _allgather_recv_extents(slot_extents: list[tir.PrimExpr], recv_num: tir.PrimExpr, axis: int) -> list[tir.PrimExpr]:
     assert axis >= 0
     gather_dim = _allgather_gather_dim(axis)
     recv_extents = list(slot_extents)
@@ -553,32 +567,33 @@ def _allgather_recv_extents(slot_extents: list[tir.PrimExpr], recv_num: int, axi
 
 def _normalize_allgather_leading_extent(
     recv: _NormalizedCommRegion,
-    recv_num: int,
+    recv_num: tir.PrimExpr,
     op_name: str,
     *,
     require_exact_match: bool,
 ) -> _NormalizedCommRegion:
     extent = recv.extents[0]
     extent_int = _const_int(extent)
-    if extent_int is None:
+    recv_num_int = _const_int(recv_num)
+    if extent_int is None or recv_num_int is None:
         return recv
-    if extent_int < recv_num:
-        raise ValueError(f"{op_name} recv leading extent is too small for {recv_num} receiving cores: got {extent}.")
-    if require_exact_match and extent_int != recv_num:
+    if extent_int < recv_num_int:
+        raise ValueError(f"{op_name} recv leading extent is too small for {recv_num_int} receiving cores: got {extent}.")
+    if require_exact_match and extent_int != recv_num_int:
         raise ValueError(
-            f"{op_name} recv leading extent must equal the number of receiving cores ({recv_num}) "
+            f"{op_name} recv leading extent must equal the number of receiving cores ({recv_num_int}) "
             f"for Buffer-to-Buffer operation, but got {extent}."
         )
-    if extent_int == recv_num:
+    if extent_int == recv_num_int:
         return recv
     recv_extents = list(recv.extents)
-    recv_extents[0] = tir.IntImm(extent.dtype if hasattr(extent, "dtype") else "int32", recv_num)
+    recv_extents[0] = tir.IntImm(extent.dtype if hasattr(extent, "dtype") else "int32", recv_num_int)
     return _NormalizedCommRegion(recv.spec, recv.mins, recv_extents)
 
 
-def _expected_allgather_recv_extents(send_extents: list[tir.PrimExpr], recv_num: int, axis: int) -> list[tir.PrimExpr]:
+def _expected_allgather_recv_extents(send_extents: list[tir.PrimExpr], recv_num: tir.PrimExpr, axis: int) -> list[tir.PrimExpr]:
     if axis < 0:
-        return [tir.IntImm("int32", recv_num), *send_extents]
+        return [recv_num, *send_extents]
     recv_extents = list(send_extents)
     recv_extents[axis] = recv_extents[axis] * recv_num
     return recv_extents
@@ -587,7 +602,7 @@ def _expected_allgather_recv_extents(send_extents: list[tir.PrimExpr], recv_num:
 def _normalize_allgather_regions(
     send_buffer: BufferLikeType,
     recv_buffer: BufferLikeType,
-    recv_num: int,
+    recv_num: tir.PrimExpr,
     axis: int,
     op_name: str,
 ) -> tuple[_NormalizedCommRegion, _NormalizedCommRegion]:
@@ -660,58 +675,47 @@ def _normalize_allgather_regions(
 def _allreduce_result_region(
     src: _NormalizedCommRegion,
     out_rank: int,
-    dim: int,
     op_name: str,
 ) -> _NormalizedCommRegion:
     src_rank = len(src.extents)
-    if out_rank == src_rank - 1:
-        mins = src.mins[:dim] + src.mins[dim + 1 :]
-        extents = src.extents[:dim] + src.extents[dim + 1 :]
-    elif out_rank == src_rank:
-        mins = list(src.mins)
-        extents = list(src.extents)
-        extents[dim] = _int_one()
-    else:
+    if out_rank != src_rank:
         raise ValueError(
-            f"{op_name} output rank must be input rank - 1 or input rank; input rank is {src_rank}, output rank is {out_rank}."
+            f"{op_name} output rank must equal input rank for cross-core-only all_reduce; "
+            f"input rank is {src_rank}, output rank is {out_rank}."
         )
-    return _NormalizedCommRegion(src.spec, mins, extents)
+    return _NormalizedCommRegion(src.spec, list(src.mins), list(src.extents))
 
 
 def _infer_allreduce_input_extents(
     src_spec: _CommRegionSpec,
     out_region: _NormalizedCommRegion,
-    dim: int,
     op_name: str,
 ) -> list[tir.PrimExpr]:
     src_rank = len(src_spec.mins)
     out_rank = len(out_region.extents)
-    if out_rank == src_rank - 1:
-        extents = list(out_region.extents)
-        extents.insert(dim, src_spec.buffer.shape[dim])
-        return extents
-    if out_rank == src_rank:
-        extents = list(out_region.extents)
-        extents[dim] = src_spec.buffer.shape[dim]
-        return extents
-    raise ValueError(f"{op_name} output rank must be input rank - 1 or input rank; input rank is {src_rank}, output rank is {out_rank}.")
+    if out_rank != src_rank:
+        raise ValueError(
+            f"{op_name} output rank must equal input rank for cross-core-only all_reduce; "
+            f"input rank is {src_rank}, output rank is {out_rank}."
+        )
+    return list(out_region.extents)
 
 
 def _normalize_allreduce_regions(
     src: BufferLikeType,
     out: BufferLikeType,
-    dim: int,
     op_name: str,
 ) -> tuple[_NormalizedCommRegion, _NormalizedCommRegion]:
-    # Apply one-to-one copy rules after removing or retaining the reduced dim.
+    # Cross-core-only all_reduce preserves the complete local region.
     src_spec = _extract_comm_region_spec(src, op_name)
     out_spec = _extract_comm_region_spec(out, op_name)
     src_rank = len(src_spec.mins)
     out_rank = len(out_spec.mins)
 
-    if out_rank not in (src_rank - 1, src_rank):
+    if out_rank != src_rank:
         raise ValueError(
-            f"{op_name} output rank must be input rank - 1 or input rank; input rank is {src_rank}, output rank is {out_rank}."
+            f"{op_name} output rank must equal input rank for cross-core-only all_reduce; "
+            f"input rank is {src_rank}, output rank is {out_rank}."
         )
     if src_spec.kind == "load" and out_spec.kind == "load":
         raise ValueError(f"{op_name} cannot infer extents when both operands are BufferLoad values.")
@@ -721,14 +725,14 @@ def _normalize_allreduce_regions(
 
     if src_region is None:
         assert out_region is not None
-        src_extents = _infer_allreduce_input_extents(src_spec, out_region, dim, op_name)
+        src_extents = _infer_allreduce_input_extents(src_spec, out_region, op_name)
         src_region = _clip_region_to_shape(src_spec, src_spec.mins, src_extents, op_name)
 
     if out_region is None:
-        result_region = _allreduce_result_region(src_region, out_rank, dim, op_name)
+        result_region = _allreduce_result_region(src_region, out_rank, op_name)
         out_region = _clip_region_to_shape(out_spec, out_spec.mins, result_region.extents, op_name)
 
-    result_region = _allreduce_result_region(src_region, out_rank, dim, op_name)
+    result_region = _allreduce_result_region(src_region, out_rank, op_name)
     _, out_region = _validate_and_adjust_comm_regions(
         result_region,
         out_region,
@@ -809,7 +813,7 @@ def _prepare_one_to_one_operands(
 def _prepare_allgather_operands(
     send_buffer: BufferLikeType,
     recv_buffer: BufferLikeType,
-    recv_num: int,
+    recv_num: tir.PrimExpr,
     axis: int | None,
     op_name: str,
 ) -> tuple[_PreparedCommRegion, _PreparedCommRegion, int]:
@@ -846,42 +850,63 @@ def _prepare_allgather_operands(
 def _prepare_allreduce_operands(
     buffer: BufferLikeType,
     out: BufferLikeType,
-    dim: int,
     op_name: str,
-) -> tuple[_PreparedCommRegion, _PreparedCommRegion, int]:
+) -> tuple[_PreparedCommRegion, _PreparedCommRegion]:
+    if not _extract_comm_region_spec(buffer, op_name).mins:
+        raise ValueError(f"{op_name} input must have at least one dimension.")
+
     if _target_utils.ENABLE_SUNMMIO_REGION_VALIDATION:
-        buffer_spec = _extract_comm_region_spec(buffer, op_name)
-        buffer_rank = len(buffer_spec.mins)
-        assert isinstance(dim, int) and -1 <= dim < buffer_rank, f"dim {dim} out of bounds for buffer with {buffer_rank} dimensions."
-        normalized_dim = buffer_rank - 1 if dim == -1 else dim
         buffer_region, out_region = _normalize_allreduce_regions(
             buffer,
             out,
-            normalized_dim,
             op_name,
         )
         return (
             _prepare_normalized_comm_region(buffer_region, "r"),
             _prepare_normalized_comm_region(out_region, "w"),
-            normalized_dim,
         )
 
     buffer_region = _prepare_comm_region_compact(buffer, "r")
     out_region = _prepare_comm_region_compact(out, "w")
-    buffer_rank = len(buffer_region.extents)
-    assert isinstance(dim, int) and -1 <= dim < buffer_rank, f"dim {dim} out of bounds for buffer with {buffer_rank} dimensions."
-    normalized_dim = buffer_rank - 1 if dim == -1 else dim
-    expected_shapes = [
-        buffer_region.extents[:normalized_dim] + buffer_region.extents[normalized_dim + 1 :],
-        buffer_region.extents[:normalized_dim] + [1] + buffer_region.extents[normalized_dim + 1 :],
-    ]
-    if not any(_compact_shape_equal(out_region.extents, shape) for shape in expected_shapes):
-        expected_shapes_str = " or ".join(map(str, expected_shapes))
+    expected_shape = list(buffer_region.extents)
+    if not _compact_shape_equal(out_region.extents, expected_shape):
         raise ValueError(
-            f"Invalid reduce output shape, buffer shape is {buffer_region.extents}, dim is {normalized_dim}, "
-            f"output shape is {out_region.extents}, expected shapes are {expected_shapes_str}"
+            f"Invalid all_reduce output shape for cross-core-only all_reduce, buffer shape is {buffer_region.extents}, "
+            f"output shape is {out_region.extents}, expected shape is {expected_shape}"
         )
-    return buffer_region, out_region, normalized_dim
+    return buffer_region, out_region
+
+
+def _validate_allreduce_payload_shape(extents, dtype, operand_name: str) -> None:
+    rank = len(extents)
+    if rank < 1 or rank > 3:
+        raise ValueError(f"Sunmmio A4E all_reduce supports {operand_name} payload rank 1 to 3, but got rank {rank}.")
+
+    static_extents = [_const_int(extent) for extent in extents]
+    if any(extent is None for extent in static_extents):
+        return
+
+    if dtype.lanes != 1:
+        raise ValueError(f"Sunmmio A4E all_reduce requires scalar element dtypes, but got {dtype}.")
+
+    element_bytes = (dtype.bits + 7) // 8
+    if rank == 1:
+        segment_bytes = static_extents[0] * element_bytes
+    else:
+        inner_extent = static_extents[-1]
+        if inner_extent % 32 != 0:
+            raise ValueError(
+                f"Sunmmio A4E all_reduce requires the {operand_name} innermost extent "
+                f"to be divisible by 32 for multicast, but got shape {static_extents}."
+            )
+        segment_bytes = math.gcd(static_extents[-2], 32) * 32 * element_bytes
+
+    if segment_bytes < 1024 or segment_bytes % 1024 != 0:
+        raise ValueError(
+            f"Sunmmio A4E all_reduce requires the {operand_name} worst-case contiguous "
+            f"multicast segment to be a positive multiple of 1024 bytes, but shape "
+            f"{static_extents} with dtype {dtype} provides {segment_bytes} bytes."
+        )
 
 
 def _prepare_allreduce_temporary(buffer: tir.Buffer, access_type: str) -> tir.PrimExpr | tir.BufferRegion:
@@ -961,11 +986,12 @@ def put(
         Destination buffer to receive the data.
     src_core : int | tir.PrimExpr | tuple[int | tir.PrimExpr, int | tir.PrimExpr]
         Linear source core id, or (row, col) coordinates of the source core on
-        the target mesh. Dynamic TIR expressions such as the block id returned
-        by ``T.Kernel`` are allowed.
+        the target mesh. For a dynamic route, this must be the block id returned
+        by ``T.Kernel``.
     dst_core : int | tir.PrimExpr | tuple[int | tir.PrimExpr, int | tir.PrimExpr]
         Linear destination core id, or (row, col) coordinates of the destination
-        core on the target mesh. Dynamic TIR expressions are allowed.
+        core on the target mesh. A dynamic destination must be statically
+        resolvable for every core and form a one-hop row or column permutation.
     size : int
         Number of elements to put. If -1, the entire source buffer is used.
     Returns
@@ -975,7 +1001,19 @@ def put(
     Examples
     --------
     >>> put(A, B, (1, 2), (2, 3))
-    >>> put(A, B, cid, (cid + 1) % 16)
+    >>> put(A, B, cid, cid // 4 * 4 + (cid % 4 + 1) % 4)
+
+    Notes
+    -----
+    On Sunmmio, dynamic routes require ``src_core == cid`` and a bijective
+    destination mapping over the active cores. Every route must be a single
+    row or column hop, and all routes in one call must use the same direction.
+    Each hop synchronizes all cores in its physical row or column. Control
+    flow around a put must be uniform within every line used by the route.
+    For a dynamic route, an explicit ``if`` must also be resolvable from
+    ``cid`` and compile-time constants.
+    Dynamic puts inside ``for`` or ``while`` loops are rejected. ``T.where``
+    and non-trivial block predicates are unsupported by the Sunmmio frontend.
     """
     src_region, dst_region = _prepare_one_to_one_operands(src, dst, "T.comm.put")
     src_dtype = src_region.buffer.dtype
@@ -1027,6 +1065,14 @@ def all_gather(
     -------
     tir.Call
         The TIR intrinsic call handle for `tl.tileop.comm_allgather`.
+
+    Notes
+    -----
+    On SunMMIO, a horizontal gather can write an ASRAM panel directly and a
+    vertical gather can write a WSRAM panel directly. A full-mesh gather
+    forwards from its destination in the second phase and requires readable
+    storage. Gather into RSRAM before copying to an explicit operand bank.
+
     Examples
     --------
     >>> all_gather(A_local, C_local, direction="horizontal")
@@ -1038,7 +1084,9 @@ def all_gather(
     assert direction.lower() in DIRECTION_MAP, f"Invalid direction string: {direction}"
 
     direction = direction.lower()
-    recv_num = _allgather_recv_num(direction)
+    recv_num = (
+        _allgather_validation_recv_num(direction) if _target_utils.ENABLE_SUNMMIO_REGION_VALIDATION else _allgather_recv_num(direction)
+    )
     send_region, recv_region, axis_arg = _prepare_allgather_operands(
         send_buffer,
         recv_buffer,
@@ -1076,7 +1124,7 @@ def all_reduce(
     out: BufferLikeType,
     reduce_type: str,
     direction: Literal["horizontal", "h", "vertical", "v", "all", "a"],
-    dim: int = -1,
+    *,
     clear: bool = True,
 ):
     """Perform an all-reduce operation on a buffer and store the result in an output buffer
@@ -1092,8 +1140,6 @@ def all_reduce(
     direction : Literal["horizontal", "h", "vertical", "v", "all", "a"]
         Direction of all-reduce: "horizontal" (or "h") for row-wise, "vertical" (or "v") for column-wise,
         and "all" (or "a") for all cores.
-    dim : int
-        Dimension along which to perform the reduction. Default is -1 (last dimension).
     clear : bool
         Whether to clear the output buffer before reduction. Default is True.
     Returns
@@ -1102,49 +1148,88 @@ def all_reduce(
         The TIR intrinsic call handle for `tl.tileop.comm_allreduce`.
     Examples
     --------
-    >>> all_reduce(A_local, E_local, "sum", "all", dim=-1, clear=False)
+    >>> all_reduce(A_local, E_local, "sum", "all", clear=False)
     """
-    buffer_region, out_region, dim = _prepare_allreduce_operands(
+    buffer_region, out_region = _prepare_allreduce_operands(
         buffer,
         out,
-        dim,
         "T.comm.all_reduce",
     )
     out_buffer = out_region.buffer
+    src_dtype = buffer_region.buffer.dtype
     out_dtype = out_buffer.dtype
+    src_shape = buffer_region.extents
     out_shape = out_region.extents
 
     reduce_type = reduce_type.lower()
     assert reduce_type in REDUCE_TYPE_LIST, f"Reduction op must be one of {REDUCE_TYPE_LIST}, but got {reduce_type}."
 
-    assert direction.lower() in DIRECTION_MAP, f"Invalid direction string: {direction}"
+    direction = direction.lower()
+    assert direction in DIRECTION_MAP, f"Invalid direction string: {direction}"
+    direction_id = DIRECTION_MAP[direction]
+
+    _validate_allreduce_payload_shape(src_shape, src_dtype, "input")
+    if direction_id == 2 and out_dtype != src_dtype:
+        _validate_allreduce_payload_shape(out_shape, out_dtype, "output")
+
+    if reduce_type in ("bitand", "bitor", "bitxor"):
+        integer_type_codes = (DataTypeCode.INT, DataTypeCode.UINT)
+        assert (
+            src_dtype.type_code in integer_type_codes
+            and out_dtype.type_code in integer_type_codes
+            and src_dtype.bits == 32
+            and out_dtype.bits == 32
+            and src_dtype.lanes == 1
+            and out_dtype.lanes == 1
+            and src_dtype == out_dtype
+        ), (
+            "Sunmmio bitwise all_reduce requires input and output dtypes to be both int32 or both uint32, "
+            f"but got {src_dtype} and {out_dtype}."
+        )
+
+    if reduce_type in ("max", "min", "absmax"):
+
+        def is_supported_minmax_dtype(dtype):
+            return dtype.lanes == 1 and (
+                (dtype.type_code == DataTypeCode.BFLOAT and dtype.bits == 16)
+                or (dtype.type_code == DataTypeCode.FLOAT and dtype.bits == 32)
+            )
+
+        supported_src = is_supported_minmax_dtype(src_dtype)
+        supported_out = is_supported_minmax_dtype(out_dtype)
+        if not (supported_src and supported_out):
+            raise ValueError(
+                f"Sunmmio max/min/absmax all_reduce requires BF16 or FP32 input and output dtypes, but got {src_dtype} and {out_dtype}."
+            )
+
     assert clear in [True, False], "clear must be a boolean value."
 
-    mesh_shape = get_target_mesh_shape()
+    mesh_nrows = T.mesh_nrows()
+    mesh_ncols = T.mesh_ncols()
 
     # Create temporary buffers for row and column allgather results.  Keep the
     # temporaries in the output scope because the lowered Sunmmio path feeds
     # them back into ReduceOp and broadcast_.
     out_scope = out_buffer.scope()
 
-    def alloc_tmp(shape):
+    def alloc_tmp(shape, dtype):
         if out_scope.startswith("shared"):
-            return T.alloc_shared(shape, out_dtype, scope=out_scope)
-        return T.alloc_fragment(shape, out_dtype, scope=out_scope)
+            return T.alloc_shared(shape, dtype, scope=out_scope)
+        return T.alloc_fragment(shape, dtype, scope=out_scope)
 
-    direction_value = DIRECTION_MAP[direction.lower()]
-    if direction_value == 0:
-        row_allgather = alloc_tmp([mesh_shape["ncol"]] + list(out_shape))
-        col_allgather = row_allgather
-    elif direction_value == 1:
-        col_allgather = alloc_tmp([mesh_shape["nrow"]] + list(out_shape))
-        row_allgather = col_allgather
+    if direction_id == 0:
+        row_allgather = alloc_tmp([mesh_ncols] + list(src_shape), src_dtype)
+        row_allgather_region = _prepare_allreduce_temporary(row_allgather, "rw")
+        col_allgather_region = row_allgather_region
+    elif direction_id == 1:
+        col_allgather = alloc_tmp([mesh_nrows] + list(src_shape), src_dtype)
+        col_allgather_region = _prepare_allreduce_temporary(col_allgather, "rw")
+        row_allgather_region = col_allgather_region
     else:
-        row_allgather = alloc_tmp([mesh_shape["ncol"]] + list(out_shape))
-        col_allgather = alloc_tmp([mesh_shape["nrow"]] + list(out_shape))
-
-    row_allgather_region = _prepare_allreduce_temporary(row_allgather, "rw")
-    col_allgather_region = _prepare_allreduce_temporary(col_allgather, "rw")
+        row_allgather = alloc_tmp([mesh_ncols] + list(src_shape), out_dtype)
+        col_allgather = alloc_tmp([mesh_nrows] + list(src_shape), src_dtype)
+        row_allgather_region = _prepare_allreduce_temporary(row_allgather, "rw")
+        col_allgather_region = _prepare_allreduce_temporary(col_allgather, "rw")
     cid = T.get_block_binding(0)
 
     args = (
@@ -1153,15 +1238,14 @@ def all_reduce(
         row_allgather_region,
         col_allgather_region,
         reduce_type,
-        direction_value,
-        dim,
+        direction_id,
         clear,
         cid,
     )
 
-    # If not clearing, allocate an output copy buffer to hold intermediate results
-    if not clear:
-        out_copy = alloc_tmp(list(out_shape))
+    # The two-stage all direction needs a temporary that preserves dst_before.
+    if not clear and direction_id == 2:
+        out_copy = alloc_tmp(list(out_shape), out_dtype)
         out_copy_region = _prepare_allreduce_temporary(out_copy, "rw")
         args = (
             buffer_region.region,
@@ -1169,8 +1253,7 @@ def all_reduce(
             row_allgather_region,
             col_allgather_region,
             reduce_type,
-            DIRECTION_MAP[direction.lower()],
-            dim,
+            direction_id,
             clear,
             out_copy_region,
             cid,

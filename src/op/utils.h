@@ -14,6 +14,7 @@
 #include <tvm/tir/op.h>
 
 #include <functional>
+#include <optional>
 
 namespace tvm {
 namespace tl {
@@ -37,6 +38,20 @@ TVM_DLL bool IsBufferLikeExpr(const PrimExpr &expr);
 // Note: tvm_access_ptr is no longer supported here.
 TVM_DLL BufferRegion NormalizeToBufferRegion(const PrimExpr &arg);
 
+// Propagate the MXZNZ requirement of a non-transposed MX weight transfer.
+// Nullopt means this is not a weight-layout edge; an empty map means the
+// edge is handled but no replaceable defaults remain.
+std::optional<LayoutMap>
+InferSunmmioMXWeightTransferLayout(const LayoutInferArgs &args,
+                                   const Buffer &src, const Buffer &dst,
+                                   InferLevel level);
+
+// Validate weight-layout edges after inference has reached its final layouts.
+void ValidateSunmmioMXWeightTransferLayout(const LayoutInferArgs &args,
+                                           const BufferRegion &src,
+                                           const BufferRegion &dst,
+                                           const char *op_name);
+
 // Report each PrimExpr root directly inspected while normalizing. Nested
 // expressions that are forwarded as Range minima are left for the downstream
 // consumer to visit.
@@ -49,7 +64,8 @@ TVM_DLL BufferRegion NormalizeToBufferRegion(
 // mask, and per-axis extents into a Call(RegionOp::Get(), ...) that can be
 // passed as an argument to builtins like dma_copy.
 TVM_DLL PrimExpr MakeRegionExpr(const Buffer &buffer,
-                                const Array<Range> &ranges, int access_mask);
+                                const Array<Range> &ranges, int access_mask,
+                                Map<String, ObjectRef> annotations = {});
 
 // Build a compact zero-based region with the same extents as `region`.
 TVM_DLL Array<Range> MakeCompactRegion(const Array<Range> &region);

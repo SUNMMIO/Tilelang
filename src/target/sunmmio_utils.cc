@@ -336,8 +336,13 @@ GetSunmmioStoreCarrier(const std::vector<int64_t> &logical, DataType dtype,
     return logical;
   bool flat = levels[0] == 1 && levels[1] == 1 && shape.size() == 2 &&
               strides[1] == 1 && strides[0] == shape[1];
+  int64_t logical_elems = logical[0] * logical[1];
+  if (flat && logical[1] == shape[1] && shape[0] % logical[0] == 0 &&
+      logical_elems * dtype.bits() % (config.rsram_align_bytes * 8) == 0) {
+    return logical;
+  }
   int64_t height, width;
-  if (flat && logical[0] * logical[1] < capacity) {
+  if (flat && logical_elems < capacity) {
     width = shape[1];
     if (width <= 0 || capacity % width)
       return std::nullopt;
@@ -841,6 +846,11 @@ bool SupportsSunmmioDirectCommunication(
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def("tl.target.GetSunmmioMeshConfig", [](Target target) {
+    SunmmioMeshConfig mesh = GetSunmmioMeshConfig(target);
+    return ffi::Array<PrimExpr>{tir::make_const(DataType::Int(32), mesh.nrow),
+                                tir::make_const(DataType::Int(32), mesh.ncol)};
+  });
   refl::GlobalDef().def("tl.target.GetSunmmioLayoutBlockShape",
                         static_cast<ffi::Array<PrimExpr> (*)(Target, DataType)>(
                             GetSunmmioLayoutBlockShape));

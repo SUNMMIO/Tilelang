@@ -565,7 +565,7 @@ def test_nested_loops_preserve_both_index_identities(tmp_path):
 
 def test_runtime_stride_uses_dominating_positive_assertion(tmp_path):
     result, source = generate(runtime_stride_kernel, tmp_path)
-    assert source.index("cf.assert") < source.index("arith.divsi")
+    assert source.index("llvm.intr.trap") < source.index("arith.divsi")
     for start, stop, stride in ((0, 5, 2), (-4, 5, 3), (3, 0, 2)):
         batches, events = trace_suvm_control_flow(result, source, rank_id=0, start=start, stop=stop, stride=stride)
         indices = range(start, stop, stride)

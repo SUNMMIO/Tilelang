@@ -386,9 +386,11 @@ def test_local_routed_barrier_requires_both_rows(tmp_path):
             )
             barrier = re.search(rf"(%[\w-]+) = suvm.barrier.init mask = {mask} :", fixed)[1]
             arrivals = f"suvm.barrier.arrive_and_wait {barrier} :"
-            assert fixed.count(arrivals) == 2
+            waits = [m.start() for m in re.finditer(re.escape(arrivals), fixed)]
+            assert len(waits) == 3
             if row == 0:
-                assert fixed.index(arrivals) < fixed.index("suvm.mcast_async") < fixed.rindex(arrivals)
+                assert waits[0] < fixed.index("suvm.mcast.config") < waits[1]
+                assert waits[1] < fixed.index("suvm.mcast.submit") < waits[2]
 
 
 @pytest.mark.parametrize("mode", ["inactive", "rank_guard", "mixed"])
@@ -486,7 +488,7 @@ def test_ordinary_cross_row_put_keeps_matching_participants(tmp_path):
         for row in range(4):
             dst_row = 1 - row % 2
             mask = (1 << (4 * row + col)) | (1 << (4 * dst_row + col))
-            expected_arrivals[mask] = expected_arrivals.get(mask, 0) + 2
+            expected_arrivals[mask] = expected_arrivals.get(mask, 0) + 3
         for row in range(4):
             core = 4 * row + col
             fixed = simplify_suvm_mlir(

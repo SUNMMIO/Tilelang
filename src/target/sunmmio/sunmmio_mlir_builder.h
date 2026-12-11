@@ -58,6 +58,11 @@ public:
   SunMMIOValue Cast(const std::string &result_name, const SunMMIOValue &v,
                     const SunMMIOType &dst_type, DataType dst_dtype) final;
 
+  SunMMIOValue TileBitcast(const std::string &result_name,
+                           const SunMMIOValue &value,
+                           const SunMMIOType &result_type,
+                           DataType dtype) final;
+
   SunMMIOValue Binary(const std::string &result_name, BinaryOp op,
                       ArithmeticFlavor flavor, const SunMMIOValue &a,
                       const SunMMIOValue &b, const SunMMIOType &result_type,
@@ -193,13 +198,16 @@ public:
                     const SunMMIOCallAttrs &attrs, const std::string &category,
                     DataType ret_dtype, const SunMMIOType &ret_type) final;
 
-  SunMMIOValue RegionCall(const std::string &result_name,
-                          const std::string &buffer_handle,
-                          const std::vector<SunMMIOValue> &mins,
-                          const std::vector<int64_t> &extents,
-                          DataType ret_dtype, const SunMMIOType &ret_type,
-                          int64_t byte_offset = 0,
-                          bool preserve_unit_dims = false) final;
+  SunMMIOValue
+  RegionCall(const std::string &result_name, const std::string &buffer_handle,
+             const std::vector<SunMMIOValue> &mins,
+             const std::vector<int64_t> &extents, DataType ret_dtype,
+             const SunMMIOType &ret_type, int64_t byte_offset = 0,
+             bool preserve_region_rank = false, bool allow_rank3 = true,
+             const std::optional<std::vector<int64_t>> &planned_tiled_dims =
+                 std::nullopt,
+             const std::optional<std::vector<int64_t>> &planned_view_shape =
+                 std::nullopt) final;
 
   std::pair<SunMMIOValue, SunMMIOValue> MXUnpack(const std::string &scale_name,
                                                  const std::string &data_name,
@@ -232,7 +240,6 @@ public:
   void BeginWhileBody(const SunMMIOValue &cond) final;
   void EndWhile() final;
 
-  void EmitAssert(const SunMMIOValue &cond, const std::string &msg_text) final;
   SunMMIOValue GetCoreId(const std::string &result_name, DataType dtype) final;
 
   void PushLayoutScope(const TirLayoutMap &layout_map,
@@ -241,7 +248,8 @@ public:
   ffi::Optional<tl::Layout> LookupLayout(const tir::Buffer &buffer) const final;
   void ApplyLayoutToType(const tir::Buffer &buffer,
                          SunMMIOType *type) const final;
-  void DistCheckExpected(const SunMMIOValue &condition) final;
+  void CheckCondition(const SunMMIOValue &condition,
+                      const std::string &message) final;
 
   SunmmioMlirContext &Context() { return ctx_; }
   const SunmmioMlirContext &Context() const { return ctx_; }

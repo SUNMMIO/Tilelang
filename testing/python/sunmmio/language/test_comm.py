@@ -26,12 +26,39 @@ def _collect_calls(func, op_name):
     return calls
 
 
+def _eval_per_core_i64(expr, core_count=16):
+    variables = []
+
+    def collect(node):
+        if isinstance(node, tvm.tir.Var) and all(not node.same_as(var) for var in variables):
+            variables.append(node)
+
+    tvm.tir.stmt_functor.post_order_visit(expr, collect)
+    assert len(variables) == 1
+    analyzer = tvm.arith.Analyzer()
+    values = []
+    for core_id in range(core_count):
+        value = tvm.tir.stmt_functor.substitute(expr, {variables[0]: tvm.tir.IntImm(variables[0].dtype, core_id)})
+        value = analyzer.simplify(value)
+        assert isinstance(value, tvm.tir.IntImm)
+        values.append(int(value))
+    return values
+
+
+def _region_buffer(expr):
+    if isinstance(expr, tvm.tir.BufferLoad):
+        return expr.buffer
+    if isinstance(expr, tvm.tir.Call) and expr.op.name == "tl.tileop.region":
+        return expr.args[0].buffer
+    raise TypeError(f"Expected a buffer load or tl.tileop.region, got {expr}")
+
+
 def _broadcast_line(src, dst, direction, mask, core, src_offset=0):
     return f"T.broadcast_({src}, {dst}, {direction}, T.int64({mask}), {src_offset}, {core})"
 
 
 def _broadcast_line_no_core(src, dst, direction, mask, src_offset=0):
-    return f"T.broadcast_({src}, {dst}, {direction}, {mask}, {src_offset})"
+    return f"T.broadcast_({src}, {dst}, {direction}, {mask}, {mask}, T.int64(-1), {mask}, {src_offset})"
 
 
 @pytest.fixture
@@ -81,21 +108,47 @@ def _expected_axis_last_all_lines(buffer):
     return lines
 
 
-def _allreduce_frontend_kernel(direction="all", clear=True, dtype="float32"):
+def _allreduce_frontend_kernel(
+    direction="all",
+    clear=True,
+    dtype="float32",
+    out_dtype=None,
+    reduce_type="sum",
+):
     shape = (32, 32)
-    out_shape = (32,)
+    out_shape = shape
+    out_dtype = dtype if out_dtype is None else out_dtype
 
     @T.prim_func
-    def main(A: T.Tensor(shape, dtype), Out: T.Tensor(out_shape, dtype)):
+    def main(A: T.Tensor(shape, dtype), Out: T.Tensor(out_shape, out_dtype)):
         with T.Kernel(1, threads=128) as (bx,):
             A_shared = T.alloc_shared(shape, dtype, scope="shared.rsram")
-            Out_shared = T.alloc_shared(out_shape, dtype, scope="shared.rsram")
+            Out_shared = T.alloc_shared(out_shape, out_dtype, scope="shared.rsram")
 
             T.copy(A, A_shared)
             if not clear:
                 T.copy(Out, Out_shared)
-            T.comm.all_reduce(A_shared, Out_shared, "sum", direction, dim=1, clear=clear)
+            T.comm.all_reduce(A_shared, Out_shared, reduce_type, direction, clear=clear)
             T.copy(Out_shared, Out)
+
+    return main
+
+
+def _allreduce_payload_kernel(
+    shape,
+    dtype="float32",
+    out_dtype=None,
+    reduce_type="sum",
+    direction="h",
+):
+    out_dtype = dtype if out_dtype is None else out_dtype
+
+    @T.prim_func
+    def main():
+        with T.Kernel():
+            src = T.alloc_shared(shape, dtype, scope="shared.rsram")
+            out = T.alloc_shared(shape, out_dtype, scope="shared.rsram")
+            T.comm.all_reduce(src, out, reduce_type, direction)
 
     return main
 
@@ -108,8 +161,8 @@ def _allreduce_frontend_kernel(direction="all", clear=True, dtype="float32"):
 )
 def test_comm_python_api(M, N, block_M, block_N, dtype, accum_dtype):
     func_str = """
-        T.comm_broadcast(A_shared[0:128, 0:128], B_shared[0:128, 0:128], -1, 6, 2)
-        T.comm_put(A_shared[0:128, 0:128], B_shared[0:128, 0:128], -1, 6, 11)
+        T.comm_broadcast(A_shared[0:128, 0:128], B_shared[0:128, 0:128], -1, mesh_ncols + 2, 2)
+        T.comm_put(A_shared[0:128, 0:128], B_shared[0:128, 0:128], -1, mesh_ncols + 2, 2 * mesh_ncols + 3)
         T.comm_allgather(A_shared[0:128, 0:128], C_shared[0:16, 0:128, 0:128], 2, -1, -1, bx)
         T.comm_allgather(A_shared[0:128, 0:128], R0_shared[0:2048, 0:128], 2, -1, 0, bx)
         T.comm_allgather(A_shared[0:128, 0:128], R1_shared[0:128, 0:2048], 2, -1, 1, bx)""".strip()
@@ -135,40 +188,239 @@ def test_comm_python_api(M, N, block_M, block_N, dtype, accum_dtype):
     assert main.script()[-len(func_str) :] == func_str, "The generated script does not match the expected output."
 
 
+@pytest.mark.parametrize(
+    "nrow,ncol,expected_core,expected_mask",
+    [(3, 4, 6, 15), (4, 3, 5, 7)],
+)
+def test_comm_tuple_core_uses_bound_target_mesh(nrow, ncol, expected_core, expected_mask):
+    frontend_target = determine_target("sunmmio", return_object=True)
+    with frontend_target:
+
+        @T.prim_func
+        def main():
+            with T.Kernel():
+                src = T.alloc_shared((32, 32), "float32", scope="shared.rsram")
+                dst = T.alloc_shared((32, 32), "float32", scope="shared.rsram")
+                T.comm.broadcast(src, dst, (1, 2), direction="h")
+
+    assert "mesh_ncols" in main.script()
+
+    target = determine_target(
+        f"llvm -mcpu=sunmmio-a4e -mattr=device_mesh_nrow_{nrow},device_mesh_ncol_{ncol}",
+        return_object=True,
+    )
+    mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+    mod = tilelang.transform.ResolveSunmmioMeshSymbols()(mod)
+    mod = tilelang.transform.LowerTileOp()(mod)
+
+    (line,) = _broadcast_lines(mod.script())
+    assert f", T.int64({expected_mask}), 0, {expected_core})" in line
+
+
+@pytest.mark.parametrize("nrow,ncol", [(3, 4), (4, 3)])
+def test_comm_allgather_shape_uses_bound_target_mesh(nrow, ncol):
+    frontend_target = determine_target("sunmmio", return_object=True)
+    with frontend_target:
+
+        @T.prim_func
+        def main():
+            with T.Kernel():
+                send = T.alloc_shared((32, 32), "float32", scope="shared.rsram")
+                recv_h = T.alloc_shared((32, 32 * T.ncols()), "float32", scope="shared.rsram")
+                recv_v = T.alloc_shared((32 * T.nrows(), 32), "float32", scope="shared.rsram")
+                T.comm.all_gather(send, recv_h, direction="h", axis=-1)
+                T.comm.all_gather(send, recv_v, direction="v", axis=0)
+
+    target = determine_target(
+        f"llvm -mcpu=sunmmio-a4e -mattr=device_mesh_nrow_{nrow},device_mesh_ncol_{ncol}",
+        return_object=True,
+    )
+    mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+    mod = tilelang.transform.ResolveSunmmioMeshSymbols()(mod)
+    alloc_shapes = {}
+
+    def collect_allocations(node):
+        if isinstance(node, tvm.tir.Block):
+            for buffer in node.alloc_buffers:
+                alloc_shapes[buffer.name] = tuple(int(extent) for extent in buffer.shape)
+
+    tvm.tir.stmt_functor.post_order_visit(mod["main"].body, collect_allocations)
+    assert alloc_shapes["recv_h"] == (32, 32 * ncol)
+    assert alloc_shapes["recv_v"] == (32 * nrow, 32)
+
+
 def test_comm_allreduce_frontend_allocates_rsram_temporaries():
     script = _allreduce_frontend_kernel(direction="all", clear=False).script()
 
-    assert 'buffer = T.alloc_buffer((4, 32), scope="shared.rsram")' in script
-    assert 'buffer_1 = T.alloc_buffer((4, 32), scope="shared.rsram")' in script
-    assert 'buffer_2 = T.alloc_buffer((32,), scope="shared.rsram")' in script
+    assert 'buffer = T.alloc_buffer((mesh_ncols, 32, 32), scope="shared.rsram")' in script
+    assert 'buffer_1 = T.alloc_buffer((mesh_nrows, 32, 32), scope="shared.rsram")' in script
+    assert 'buffer_2 = T.alloc_buffer((32, 32), scope="shared.rsram")' in script
     assert (
-        "T.comm_allreduce(A_shared[0:32, 0:32], Out_shared[0:32], "
-        'buffer[0:4, 0:32], buffer_1[0:4, 0:32], "sum", 2, 1, '
-        "T.bool(False), buffer_2[0:32], bx)"
+        "T.comm_allreduce(A_shared[0:32, 0:32], Out_shared[0:32, 0:32], "
+        "T.region(buffer[0, 0, 0], 3, mesh_ncols, 32, 32), "
+        'T.region(buffer_1[0, 0, 0], 3, mesh_nrows, 32, 32), "sum", 2, '
+        "T.bool(False), buffer_2[0:32, 0:32], bx)"
     ) in script
 
 
 @pytest.mark.parametrize("direction", ["h", "horizontal", "v", "vertical", "all"])
 @pytest.mark.parametrize("clear", [True, False])
-@pytest.mark.parametrize("mesh", [(4, 4), (2, 3)])
-def test_allreduce_allocates_only_active_carriers(direction, clear, mesh, monkeypatch):
-    nrow, ncol = mesh
-    monkeypatch.setattr(T.comm, "get_target_mesh_shape", lambda: {"nrow": nrow, "ncol": ncol})
+def test_allreduce_allocates_only_active_symbolic_carriers(direction, clear):
     func = _allreduce_frontend_kernel(direction=direction, clear=clear)
     (call,) = _collect_calls(func, "tl.tileop.comm_allreduce")
     carriers = []
 
-    def collect(node):
-        if isinstance(node, tvm.tir.Block):
-            carriers.extend(buffer for buffer in node.alloc_buffers if len(buffer.shape) == 2 and not buffer.same_as(call.args[0].buffer))
+    for arg_index in (2, 3):
+        buffer = _region_buffer(call.args[arg_index])
+        if not any(buffer.same_as(carrier) for carrier in carriers):
+            carriers.append(buffer)
 
-    tvm.tir.stmt_functor.post_order_visit(func.body, collect)
     assert len(carriers) == (2 if direction == "all" else 1)
-    assert call.args[2].buffer.same_as(call.args[3].buffer) == (direction != "all")
+    assert _region_buffer(call.args[2]).same_as(_region_buffer(call.args[3])) == (direction != "all")
+    assert len(call.args) == (9 if not clear and direction == "all" else 8)
+    assert all([int(extent) for extent in carrier.shape[1:]] == [32, 32] for carrier in carriers)
     if direction in ("h", "horizontal", "all"):
-        assert int(call.args[2].buffer.shape[0]) == ncol
+        assert _region_buffer(call.args[2]).shape[0].name == "mesh_ncols"
     if direction in ("v", "vertical", "all"):
-        assert int(call.args[3].buffer.shape[0]) == nrow
+        assert _region_buffer(call.args[3]).shape[0].name == "mesh_nrows"
+
+
+@pytest.mark.parametrize("nrow,ncol", [(2, 3), (1, 4), (4, 1)])
+def test_allreduce_carriers_resolve_from_bound_target(nrow, ncol):
+    target = determine_target(
+        f"llvm -mcpu=sunmmio-a4e -mattr=device_mesh_nrow_{nrow},device_mesh_ncol_{ncol}",
+        return_object=True,
+    )
+    mod = tvm.IRModule({"main": _allreduce_frontend_kernel()})
+
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(mod)
+        mod = tilelang.transform.ResolveSunmmioMeshSymbols()(mod)
+
+    (call,) = _collect_calls(mod["main"], "tl.tileop.comm_allreduce")
+    assert int(_region_buffer(call.args[2]).shape[0]) == ncol
+    assert int(_region_buffer(call.args[3]).shape[0]) == nrow
+
+
+def test_comm_allreduce_rejects_removed_dim_argument():
+    with pytest.raises(TypeError, match="unexpected keyword argument 'dim'"):
+        T.comm.all_reduce(None, None, "sum", "h", dim=0)
+
+
+@pytest.mark.parametrize("reduce_type", ["bitand", "bitor", "bitxor"])
+@pytest.mark.parametrize("dtype", ["int32", "uint32"])
+def test_comm_allreduce_accepts_supported_bitwise_dtypes(reduce_type, dtype):
+    func = _allreduce_frontend_kernel(
+        direction="h",
+        dtype=dtype,
+        reduce_type=reduce_type,
+    )
+    (call,) = _collect_calls(func, "tl.tileop.comm_allreduce")
+
+    assert str(_region_buffer(call.args[0]).dtype) == dtype
+    assert str(_region_buffer(call.args[1]).dtype) == dtype
+
+
+@pytest.mark.parametrize("reduce_type", ["bitand", "bitor", "bitxor"])
+@pytest.mark.parametrize(
+    "dtype",
+    ["float32", "int8", "uint8", "int16", "uint16", "int64", "uint64"],
+)
+def test_comm_allreduce_rejects_unsupported_bitwise_dtypes(reduce_type, dtype):
+    with pytest.raises(
+        AssertionError,
+        match="Sunmmio bitwise all_reduce requires input and output dtypes to be both int32 or both uint32",
+    ):
+        _allreduce_frontend_kernel(
+            direction="h",
+            dtype=dtype,
+            reduce_type=reduce_type,
+        )
+
+
+@pytest.mark.parametrize(
+    "src_dtype,out_dtype",
+    [("int32", "uint32"), ("uint32", "int32")],
+)
+def test_comm_allreduce_rejects_mixed_signedness_bitwise_dtypes(src_dtype, out_dtype):
+    with pytest.raises(
+        AssertionError,
+        match="Sunmmio bitwise all_reduce requires input and output dtypes to be both int32 or both uint32",
+    ):
+        _allreduce_frontend_kernel(
+            direction="h",
+            dtype=src_dtype,
+            out_dtype=out_dtype,
+            reduce_type="bitand",
+        )
+
+
+def test_comm_allreduce_mixed_dtype_uses_stage_dtypes():
+    (call,) = _collect_calls(
+        _allreduce_frontend_kernel(dtype="bfloat16", out_dtype="float32"),
+        "tl.tileop.comm_allreduce",
+    )
+
+    assert str(_region_buffer(call.args[2]).dtype) == "float32"
+    assert str(_region_buffer(call.args[3]).dtype) == "bfloat16"
+
+
+@pytest.mark.parametrize(
+    "shape,dtype,error_msg",
+    [
+        ((32,), "float32", "worst-case contiguous multicast segment"),
+        ((256,), "bfloat16", "worst-case contiguous multicast segment"),
+        ((1, 32), "float32", "worst-case contiguous multicast segment"),
+        ((32, 1), "float32", "innermost extent"),
+        ((32, 1, 32), "float32", "worst-case contiguous multicast segment"),
+        ((32, 32, 1), "float32", "innermost extent"),
+        ((2, 2, 32, 32), "float32", "payload rank 1 to 3"),
+    ],
+)
+def test_comm_allreduce_rejects_unsupported_a4e_payload_shapes(shape, dtype, error_msg):
+    with pytest.raises(ValueError, match=error_msg):
+        _allreduce_payload_kernel(shape, dtype=dtype)
+
+
+@pytest.mark.parametrize(
+    "shape,dtype",
+    [
+        ((256,), "float32"),
+        ((512,), "bfloat16"),
+        ((8, 32), "float32"),
+        ((16, 32), "bfloat16"),
+        ((1, 8, 32), "float32"),
+        ((1, 16, 32), "bfloat16"),
+        ((2, 32, 32), "float32"),
+    ],
+)
+def test_comm_allreduce_accepts_a4e_payload_shape_boundaries(shape, dtype):
+    (call,) = _collect_calls(
+        _allreduce_payload_kernel(shape, dtype=dtype),
+        "tl.tileop.comm_allreduce",
+    )
+    assert [int(extent) for extent in _region_buffer(call.args[0]).shape] == list(shape)
+
+
+def test_comm_allreduce_validates_second_stage_mixed_dtype_payload():
+    with pytest.raises(ValueError, match="output worst-case contiguous multicast segment"):
+        _allreduce_payload_kernel(
+            (8, 32),
+            dtype="float32",
+            out_dtype="bfloat16",
+            direction="all",
+        )
+
+
+@pytest.mark.parametrize("reduce_type", ["max", "min", "absmax"])
+@pytest.mark.parametrize("dtype", ["int32", "uint32", "float16"])
+def test_comm_allreduce_rejects_unsupported_minmax_dtypes(reduce_type, dtype):
+    with pytest.raises(ValueError, match="requires BF16 or FP32 input and output dtypes"):
+        _allreduce_payload_kernel(
+            (32, 32),
+            dtype=dtype,
+            reduce_type=reduce_type,
+        )
 
 
 def test_comm_buffer_like_region_python_api():
@@ -178,20 +430,20 @@ def test_comm_buffer_like_region_python_api():
             A_shared = T.alloc_shared([128, 128], "float32", scope="shared.rsram")
             B_shared = T.alloc_shared([128, 128], "float32", scope="shared.rsram")
             C_shared = T.alloc_shared([4, 64, 64], "float32", scope="shared.rsram")
-            Out_shared = T.alloc_shared([128], "float32", scope="shared.rsram")
+            Out_shared = T.alloc_shared([128, 128], "float32", scope="shared.rsram")
             T.copy(A, A_shared)
 
             T.comm.broadcast(A_shared[8:72, 16:80], B_shared[24:88, 32:96], (0, 0), direction="h")
             T.comm.put(A_shared[0:64, 0:64], B_shared[32:96, 32:96], (0, 0), (0, 1))
             T.comm.all_gather(A_shared[8:72, 16:80], C_shared[0:4, 0:64, 0:64], direction="h")
-            T.comm.all_reduce(A_shared[8:72, 16:80], Out_shared[32:96], "sum", "h", dim=1)
+            T.comm.all_reduce(A_shared[8:72, 16:80], Out_shared[32:96, 32:96], "sum", "h")
 
     script = main.script()
     assert "T.comm_broadcast(A_shared[8:72, 16:80], B_shared[24:88, 32:96], -1, 0, 0)" in script
     assert "T.comm_put(A_shared[0:64, 0:64], B_shared[32:96, 32:96], -1, 0, 1)" in script
     assert "T.comm_allgather(A_shared[8:72, 16:80], C_shared[0:4, 0:64, 0:64], 0, -1, -1, bx)" in script
     assert (
-        'T.comm_allreduce(A_shared[8:72, 16:80], Out_shared[32:96], buffer[0:4, 0:64], buffer[0:4, 0:64], "sum", 0, 1, T.bool(True), bx)'
+        'T.comm_allreduce(A_shared[8:72, 16:80], Out_shared[32:96, 32:96], T.region(buffer[0, 0, 0], 3, mesh_ncols, 64, 64), T.region(buffer[0, 0, 0], 3, mesh_ncols, 64, 64), "sum", 0, T.bool(True), bx)'
     ) in script
 
 
@@ -228,18 +480,18 @@ def test_comm_compact_path_preserves_original_regions():
                 gather_send = T.alloc_shared((32, 32), "float32", scope="shared.rsram")
                 gather_recv = T.alloc_shared((4, 32, 32), "float32", scope="shared.rsram")
                 reduce_src = T.alloc_shared((32, 64), "float32", scope="shared.rsram")
-                reduce_out = T.alloc_shared((32,), "float32", scope="shared.rsram")
+                reduce_out = T.alloc_shared((32, 64), "float32", scope="shared.rsram")
 
                 T.comm.broadcast(src[0:1, 0:32, 0:32], broadcast_dst[0:4, 0:32, 0:32], (0, 0), direction="h")
                 T.comm.put(src[0:1, 0:32, 0:32], put_dst[0:4, 0:32, 0:32], (0, 0), (0, 1))
                 T.comm.all_gather(gather_send, gather_recv, direction="h")
-                T.comm.all_reduce(reduce_src, reduce_out, "sum", "h", dim=1)
+                T.comm.all_reduce(reduce_src, reduce_out, "sum", "h")
 
         script = main.script()
         assert "T.comm_broadcast(src[0, 0:32, 0:32], broadcast_dst[0:4, 0:32, 0:32]" in script
         assert "T.comm_put(src[0, 0:32, 0:32], put_dst[0:4, 0:32, 0:32]" in script
         assert "T.comm_allgather(gather_send[0:32, 0:32], gather_recv[0:4, 0:32, 0:32]" in script
-        assert "T.comm_allreduce(reduce_src[0:32, 0:64], reduce_out[0:32]" in script
+        assert "T.comm_allreduce(reduce_src[0:32, 0:64], reduce_out[0:32, 0:64]" in script
     finally:
         _target_utils.set_sunmmio_region_validation(previous)
 
@@ -264,8 +516,8 @@ def test_comm_compact_path_keeps_original_dynamic_extent_behavior():
             T.comm.all_gather(src, gather_recv, direction="h")
 
         reduce_out = tvm.tir.decl_buffer((64,), "float32", name="reduce_out", scope="shared.rsram")
-        with pytest.raises(ValueError, match="Invalid reduce output shape"):
-            T.comm.all_reduce(src, reduce_out, "sum", "h", dim=1)
+        with pytest.raises(ValueError, match="Invalid all_reduce output shape"):
+            T.comm.all_reduce(src, reduce_out, "sum", "h")
     finally:
         _target_utils.set_sunmmio_region_validation(previous)
 
@@ -283,9 +535,9 @@ def test_comm_compact_path_accepts_unresolved_mesh_shape_without_warning():
                     send = T.alloc_shared((32, 32), "float32", scope="shared.rsram")
                     recv = T.alloc_shared((32, 32 * T.ncols()), "float32", scope="shared.rsram")
                     reduce_src = T.alloc_shared((32 * T.ncols(), 32), "float32", scope="shared.rsram")
-                    reduce_out = T.alloc_shared((128,), "float32", scope="shared.rsram")
+                    reduce_out = T.alloc_shared((32 * T.ncols(), 32), "float32", scope="shared.rsram")
                     T.comm.all_gather(send, recv, direction="h", axis=-1)
-                    T.comm.all_reduce(reduce_src, reduce_out, "sum", "h", dim=1)
+                    T.comm.all_reduce(reduce_src, reduce_out, "sum", "h")
 
         assert "mesh_ncols" in main.script()
     finally:
@@ -381,18 +633,18 @@ def test_comm_all_reduce_regions_follow_copy_normalization_rules(_strict_region_
     def main():
         with T.Kernel():
             src = T.alloc_shared((64, 64), "float32", scope="shared.rsram")
-            out_from_load = T.alloc_shared((32,), "float32", scope="shared.rsram")
-            out_load = T.alloc_shared((64,), "float32", scope="shared.rsram")
-            out_shrink = T.alloc_shared((64,), "float32", scope="shared.rsram")
+            out_from_load = T.alloc_shared((32, 64), "float32", scope="shared.rsram")
+            out_load = T.alloc_shared((64, 64), "float32", scope="shared.rsram")
+            out_shrink = T.alloc_shared((64, 64), "float32", scope="shared.rsram")
 
-            T.comm.all_reduce(src[16, 0], out_from_load, "sum", "h", dim=1)
-            T.comm.all_reduce(src[0:32, 0:64], out_load[16], "sum", "h", dim=1)
-            T.comm.all_reduce(src[0:32, 0:64], out_shrink, "sum", "h", dim=1)
+            T.comm.all_reduce(src[16, 0], out_from_load, "sum", "h")
+            T.comm.all_reduce(src[0:32, 0:64], out_load[16, 0], "sum", "h")
+            T.comm.all_reduce(src[0:32, 0:64], out_shrink, "sum", "h")
 
     script = main.script()
-    assert "T.comm_allreduce(src[16:48, 0:64], out_from_load[0:32]" in script
-    assert "T.comm_allreduce(src[0:32, 0:64], out_load[16:48]" in script
-    assert "T.comm_allreduce(src[0:32, 0:64], out_shrink[0:32]" in script
+    assert "T.comm_allreduce(src[16:48, 0:64], out_from_load[0:32, 0:64]" in script
+    assert "T.comm_allreduce(src[0:32, 0:64], out_load[16:48, 0:64]" in script
+    assert "T.comm_allreduce(src[0:32, 0:64], out_shrink[0:32, 0:64]" in script
 
 
 def test_comm_all_reduce_full_buffer_extent_mismatch_is_rejected(_strict_region_validation):
@@ -402,8 +654,8 @@ def test_comm_all_reduce_full_buffer_extent_mismatch_is_rejected(_strict_region_
         def main():
             with T.Kernel():
                 src = T.alloc_shared((32, 64), "float32", scope="shared.rsram")
-                out = T.alloc_shared((64,), "float32", scope="shared.rsram")
-                T.comm.all_reduce(src, out, "sum", "h", dim=1)
+                out = T.alloc_shared((64, 64), "float32", scope="shared.rsram")
+                T.comm.all_reduce(src, out, "sum", "h")
 
 
 def test_comm_all_reduce_buffer_load_pair_is_rejected(_strict_region_validation):
@@ -413,8 +665,8 @@ def test_comm_all_reduce_buffer_load_pair_is_rejected(_strict_region_validation)
         def main():
             with T.Kernel():
                 src = T.alloc_shared((32, 32), "float32", scope="shared.rsram")
-                out = T.alloc_shared((32,), "float32", scope="shared.rsram")
-                T.comm.all_reduce(src[0, 0], out[0], "sum", "h", dim=1)
+                out = T.alloc_shared((32, 32), "float32", scope="shared.rsram")
+                T.comm.all_reduce(src[0, 0], out[0, 0], "sum", "h")
 
 
 def test_comm_dynamic_core_python_api():
@@ -437,7 +689,7 @@ def test_comm_dynamic_core_python_api():
     assert tvm.ir.structural_equal(put_calls[0].args[4], (put_calls[0].args[3] + 1) % 16)
 
 
-def test_comm_dynamic_core_lower():
+def test_comm_dynamic_cross_row_put_is_rejected():
     @T.prim_func
     def main(A: T.Tensor((128, 128), "float32")):
         with T.Kernel(16, threads=128) as bx:
@@ -452,19 +704,198 @@ def test_comm_dynamic_core_lower():
     target = determine_target("Sunmmio", return_object=True)
     with tvm.target.Target(target):
         mod = tvm.tir.transform.BindTarget(target)(mod)
+        with pytest.raises(Exception, match=r"requires two hops at cid=3: 3 -> 4"):
+            tilelang.transform.ValidateDynamicCommPutRoutes()(mod)
+
+
+def test_comm_dynamic_pair_put_lowers_to_one_broadcast():
+    @T.prim_func
+    def main():
+        with T.Kernel(16, threads=128) as cid:
+            src = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            T.comm.put(src, dst, cid, (cid // 2) * 2 + 1 - cid % 2)
+
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        mod = tilelang.transform.ValidateDynamicCommPutRoutes()(mod)
         mod = tilelang.transform.LowerTileOp()(mod)
 
     broadcast_calls = _collect_calls(mod["main"], "tl.broadcast_")
-    if_nodes = []
+    assert len(broadcast_calls) == 1
+    assert int(broadcast_calls[0].args[2].value) == 0
+    assert _eval_per_core_i64(broadcast_calls[0].args[4]) == [2, 1, 8, 4] * 4
+    assert _eval_per_core_i64(broadcast_calls[0].annotations["tl.comm_barrier_mask"]) == [
+        mask for mask in (0x000F, 0x00F0, 0x0F00, 0xF000) for _ in range(4)
+    ]
 
-    def visit(node):
-        if isinstance(node, tvm.tir.IfThenElse):
-            if_nodes.append(node)
 
-    tvm.tir.stmt_functor.post_order_visit(mod["main"].body, visit)
-    assert len(broadcast_calls) == 9
-    assert all(len(call.args) == 6 for call in broadcast_calls)
-    assert if_nodes, "Dynamic put lowering should emit runtime routing branches."
+def test_comm_dynamic_column_pair_put_lowers_to_one_broadcast():
+    @T.prim_func
+    def main():
+        with T.Kernel(16, threads=128) as cid:
+            src = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            row = cid // 4
+            peer = (row // 2 * 2 + 1 - row % 2) * 4 + cid % 4
+            T.comm.put(src, dst, cid, peer)
+
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        mod = tilelang.transform.ValidateDynamicCommPutRoutes()(mod)
+        mod = tilelang.transform.LowerTileOp()(mod)
+
+    broadcast_calls = _collect_calls(mod["main"], "tl.broadcast_")
+    assert len(broadcast_calls) == 1
+    assert int(broadcast_calls[0].args[2].value) == 1
+    assert _eval_per_core_i64(broadcast_calls[0].args[4]) == [2] * 4 + [1] * 4 + [8] * 4 + [4] * 4
+    assert _eval_per_core_i64(broadcast_calls[0].annotations["tl.comm_barrier_mask"]) == [0x1111, 0x2222, 0x4444, 0x8888] * 4
+
+
+def test_comm_dynamic_put_cannot_skip_route_validation():
+    @T.prim_func
+    def main():
+        with T.Kernel(16, threads=128) as cid:
+            src = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            T.comm.put(src, dst, cid, (cid // 2) * 2 + 1 - cid % 2)
+
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        with pytest.raises(Exception, match="requires ValidateDynamicCommPutRoutes"):
+            tilelang.transform.LowerTileOp()(mod)
+
+
+def test_comm_dynamic_row_ring_put_lowers_with_row_barrier():
+    @T.prim_func
+    def main():
+        with T.Kernel(16, threads=128) as cid:
+            src = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            peer = cid // 4 * 4 + (cid % 4 + 1) % 4
+            T.comm.put(src, dst, cid, peer)
+
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        mod = tilelang.transform.ValidateDynamicCommPutRoutes()(mod)
+        put_calls = _collect_calls(mod["main"], "tl.tileop.comm_put")
+        assert len(put_calls) == 1
+        assert "tl.comm_barrier_mask" in put_calls[0].annotations
+        mod = tilelang.transform.LowerTileOp()(mod)
+
+    broadcast_calls = _collect_calls(mod["main"], "tl.broadcast_")
+    assert len(broadcast_calls) == 1
+    assert int(broadcast_calls[0].args[2].value) == 0
+    assert _eval_per_core_i64(broadcast_calls[0].args[4]) == [8, 1, 2, 4] * 4
+    assert "tl.comm_barrier_mask" in broadcast_calls[0].annotations
+
+
+def test_comm_dynamic_column_ring_put_lowers_with_column_barrier():
+    @T.prim_func
+    def main():
+        with T.Kernel(16, threads=128) as cid:
+            src = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            row = cid // 4
+            col = cid % 4
+            peer = (row + 1) % 4 * 4 + col
+            T.comm.put(src, dst, cid, peer)
+
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        mod = tilelang.transform.ValidateDynamicCommPutRoutes()(mod)
+        mod = tilelang.transform.LowerTileOp()(mod)
+
+    broadcast_calls = _collect_calls(mod["main"], "tl.broadcast_")
+    assert len(broadcast_calls) == 1
+    assert int(broadcast_calls[0].args[2].value) == 1
+    assert _eval_per_core_i64(broadcast_calls[0].args[4]) == [8] * 4 + [1] * 4 + [2] * 4 + [4] * 4
+    assert "tl.comm_barrier_mask" in broadcast_calls[0].annotations
+
+
+def test_comm_dynamic_put_rejects_non_bijective_routes():
+    @T.prim_func
+    def main():
+        with T.Kernel(16, threads=128) as cid:
+            src = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            row = cid // 4
+            col = cid % 4
+            peer = row * 4 + 1 - col % 2
+            T.comm.put(src, dst, cid, peer)
+
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        with pytest.raises(Exception, match="multiple senders for dst_core"):
+            tilelang.transform.ValidateDynamicCommPutRoutes()(mod)
+
+
+def test_comm_dynamic_put_rejects_non_line_uniform_if():
+    @T.prim_func
+    def main():
+        with T.Kernel(16, threads=128) as cid:
+            src = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            if cid // 2 % 2 == 0:
+                T.comm.put(src, dst, cid, (cid // 2) * 2 + 1 - cid % 2)
+
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        with pytest.raises(Exception, match="must be uniform across each communication line"):
+            tilelang.transform.ValidateDynamicCommPutRoutes()(mod)
+
+
+@pytest.mark.parametrize("scope", ["column", "endpoints", "diagonal", "loop"])
+def test_comm_static_put_requires_line_uniform_control_flow(scope):
+    @T.prim_func
+    def main():
+        with T.Kernel(16, threads=128) as cid:
+            src = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            if scope == "column":
+                if cid % 4 == 0:
+                    T.comm.put(src, dst, 0, 4)
+            elif scope == "endpoints":
+                if cid == 0 or cid == 4:
+                    T.comm.put(src, dst, 0, 4)
+            elif scope == "diagonal":
+                if cid % 4 == 0:
+                    T.comm.put(src, dst, 0, 5)
+            else:
+                for _ in T.serial(1 + cid // 4):
+                    T.comm.put(src, dst, 0, 4)
+
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        validate = tilelang.transform.ValidateDynamicCommPutRoutes()
+        if scope == "column":
+            validate(mod)
+        else:
+            with pytest.raises(Exception, match="must be uniform across each communication line"):
+                validate(mod)
+
+
+def test_comm_dynamic_runtime_peer_is_rejected():
+    @T.prim_func
+    def main(peer: T.int32):
+        with T.Kernel(16, threads=128) as cid:
+            src = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            T.comm.put(src, dst, cid, peer)
+
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        with pytest.raises(Exception, match="must depend only on cid and compile-time constants"):
+            tilelang.transform.ValidateDynamicCommPutRoutes()(mod)
 
 
 @pytest.mark.parametrize(
@@ -474,14 +905,6 @@ def test_comm_dynamic_core_lower():
     ],
 )
 def test_comm_broadcast_lower(M, N, block_M, block_N, dtype, accum_dtype):
-    expected = [
-        "T.broadcast_(T.region(A_shared[0, 0], 1, 128, 128), T.region(B_shared[0, 0], 2, 128, 128), 1, T.int64(15), 0, 6)",
-        "T.broadcast_(T.region(B_shared[0, 0], 1, 128, 128), T.region(B_shared[0, 0], 2, 128, 128), 0, T.int64(15), 0, 2)",
-        "T.broadcast_(T.region(B_shared[0, 0], 1, 128, 128), T.region(B_shared[0, 0], 2, 128, 128), 0, T.int64(15), 0, 6)",
-        "T.broadcast_(T.region(B_shared[0, 0], 1, 128, 128), T.region(B_shared[0, 0], 2, 128, 128), 0, T.int64(15), 0, 10)",
-        "T.broadcast_(T.region(B_shared[0, 0], 1, 128, 128), T.region(B_shared[0, 0], 2, 128, 128), 0, T.int64(15), 0, 14)",
-    ]
-
     @T.prim_func
     def main(
         A: T.Tensor((M, N), dtype),
@@ -497,8 +920,14 @@ def test_comm_broadcast_lower(M, N, block_M, block_N, dtype, accum_dtype):
     target = determine_target("Sunmmio", return_object=True)
     with tvm.target.Target(target):
         mod = tvm.tir.transform.BindTarget(target)(mod)
+        mod = tilelang.transform.ResolveSunmmioMeshSymbols()(mod)
         mod = tilelang.transform.LowerTileOp()(mod)
-        assert _broadcast_lines(mod.script()) == expected, "The generated script does not match the expected output."
+    calls = _collect_calls(mod["main"], "tl.broadcast_")
+    assert len(calls) == 5
+    assert [int(call.args[2]) for call in calls] == [1, 0, 0, 0, 0]
+    assert [int(call.args[5]) for call in calls] == [4, 1, 2, 4, 8]
+    assert [int(call.args[6]) for call in calls] == [15, 15, 15, 15, 15]
+    assert [int(call.args[8]) for call in calls] == [6, 2, 6, 10, 14]
 
 
 @pytest.mark.parametrize(
@@ -508,12 +937,6 @@ def test_comm_broadcast_lower(M, N, block_M, block_N, dtype, accum_dtype):
     ],
 )
 def test_comm_broadcast_lower_custom_mesh(M, N, block_M, block_N, dtype):
-    expected = [
-        "T.broadcast_(T.region(A_shared[0, 0], 1, 128, 128), T.region(B_shared[0, 0], 2, 128, 128), 1, T.int64(3), 0, 5)",
-        "T.broadcast_(T.region(B_shared[0, 0], 1, 128, 128), T.region(B_shared[0, 0], 2, 128, 128), 0, T.int64(7), 0, 2)",
-        "T.broadcast_(T.region(B_shared[0, 0], 1, 128, 128), T.region(B_shared[0, 0], 2, 128, 128), 0, T.int64(7), 0, 5)",
-    ]
-
     @T.prim_func
     def main(
         A: T.Tensor((M, N), dtype),
@@ -539,8 +962,14 @@ def test_comm_broadcast_lower_custom_mesh(M, N, block_M, block_N, dtype):
     target = determine_target("llvm -mcpu=sunmmio-a4e -mattr=device_mesh_nrow_2,device_mesh_ncol_3", return_object=True)
     with tvm.target.Target(target):
         mod = tvm.tir.transform.BindTarget(target)(mod)
+        mod = tilelang.transform.ResolveSunmmioMeshSymbols()(mod)
         mod = tilelang.transform.LowerTileOp()(mod)
-        assert _broadcast_lines(mod.script()) == expected, "The generated script does not match the expected output."
+    calls = _collect_calls(mod["main"], "tl.broadcast_")
+    assert len(calls) == 3
+    assert [int(call.args[2]) for call in calls] == [1, 0, 0]
+    assert [int(call.args[5]) for call in calls] == [4, 1, 2]
+    assert [int(call.args[6]) for call in calls] == [3, 7, 7]
+    assert [int(call.args[8]) for call in calls] == [5, 2, 5]
 
 
 @pytest.mark.parametrize(
@@ -550,19 +979,14 @@ def test_comm_broadcast_lower_custom_mesh(M, N, block_M, block_N, dtype):
     ],
 )
 def test_comm_put_lower(M, N, block_M, block_N, dtype, accum_dtype):
-    expected = [
-        "T.broadcast_(T.region(A_shared[0, 0], 1, 128, 128), T.region(B_shared[0, 0], 2, 128, 128), 1, T.int64(4), 0, 6)",
-        "T.broadcast_(T.region(B_shared[0, 0], 1, 128, 128), T.region(B_shared[0, 0], 2, 128, 128), 0, T.int64(8), 0, 10)",
-    ]
-
     @T.prim_func
     def main(
         A: T.Tensor((M, N), dtype),
     ):
-        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
+        with T.Kernel(16, threads=128) as core:
             A_shared = T.alloc_shared([block_M, block_N], dtype, scope="shared.rsram")
             B_shared = T.alloc_shared([block_M, block_N], dtype, scope="shared.rsram")
-            T.copy(A[by * block_M, bx * block_N], A_shared)
+            T.copy(A[core // 4 * block_M, core % 4 * block_N], A_shared)
 
             T.comm.put(A_shared, B_shared, (1, 2), (2, 3))
 
@@ -570,8 +994,22 @@ def test_comm_put_lower(M, N, block_M, block_N, dtype, accum_dtype):
     target = determine_target("Sunmmio", return_object=True)
     with tvm.target.Target(target):
         mod = tvm.tir.transform.BindTarget(target)(mod)
+        mod = tilelang.transform.ResolveSunmmioMeshSymbols()(mod)
         mod = tilelang.transform.LowerTileOp()(mod)
-        assert _broadcast_lines(mod.script()) == expected, "The generated script does not match the expected output."
+    calls = _collect_calls(mod["main"], "tl.broadcast_")
+    assert len(calls) == 2
+    assert [int(call.args[2]) for call in calls] == [1, 0]
+    assert [int(call.args[5]) for call in calls] == [4, 4]
+    assert [int(call.args[6]) for call in calls] == [15, 15]
+    assert [int(call.args[8]) for call in calls] == [6, 10]
+    for call in calls:
+        recv = call.args[4]
+        assert isinstance(recv, tvm.tir.Select)
+        assert isinstance(recv.condition, tvm.tir.EQ)
+    assert _eval_per_core_i64(calls[0].args[3]) == [4 if core == 6 else 0 for core in range(16)]
+    assert _eval_per_core_i64(calls[0].args[4]) == [2 if core == 10 else 0 for core in range(16)]
+    assert _eval_per_core_i64(calls[1].args[3]) == [8 if core == 10 else 0 for core in range(16)]
+    assert _eval_per_core_i64(calls[1].args[4]) == [4 if core == 11 else 0 for core in range(16)]
 
 
 @pytest.mark.parametrize(
@@ -609,6 +1047,7 @@ def test_comm_all_gather_lower(M, N, block_M, block_N, dtype, accum_dtype):
     target = determine_target("Sunmmio", return_object=True)
     with tvm.target.Target(target):
         mod = tvm.tir.transform.BindTarget(target)(mod)
+        mod = tilelang.transform.ResolveSunmmioMeshSymbols()(mod)
         mod = tilelang.transform.LowerTileOp()(mod)
         assert _broadcast_lines(mod.script()) == expected, "The generated script does not match the expected output."
 
@@ -638,6 +1077,7 @@ def test_comm_all_gather_axis0_all_lower(M, N, block_M, block_N, dtype):
     target = determine_target("Sunmmio", return_object=True)
     with tvm.target.Target(target):
         mod = tvm.tir.transform.BindTarget(target)(mod)
+        mod = tilelang.transform.ResolveSunmmioMeshSymbols()(mod)
         mod = tilelang.transform.LowerTileOp()(mod)
         assert _broadcast_lines(mod.script()) == expected, "The generated script does not match the expected output."
 
@@ -667,6 +1107,7 @@ def test_comm_all_gather_axis_last_horizontal_lower(M, N, block_M, block_N, dtyp
     target = determine_target("Sunmmio", return_object=True)
     with tvm.target.Target(target):
         mod = tvm.tir.transform.BindTarget(target)(mod)
+        mod = tilelang.transform.ResolveSunmmioMeshSymbols()(mod)
         mod = tilelang.transform.LowerTileOp()(mod)
         assert _broadcast_lines(mod.script()) == expected, "The generated script does not match the expected output."
 
@@ -696,6 +1137,7 @@ def test_comm_all_gather_axis_last_all_lower(M, N, block_M, block_N, dtype):
     target = determine_target("Sunmmio", return_object=True)
     with tvm.target.Target(target):
         mod = tvm.tir.transform.BindTarget(target)(mod)
+        mod = tilelang.transform.ResolveSunmmioMeshSymbols()(mod)
         mod = tilelang.transform.LowerTileOp()(mod)
         assert _broadcast_lines(mod.script()) == expected, "The generated script does not match the expected output."
 
