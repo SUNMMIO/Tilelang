@@ -2239,40 +2239,6 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitBinary(const char *op_name,
   if ((op == "floordiv" || op == "floormod") && dtype.is_int()) {
     ICHECK(result_type.kind == SunMMIOType::Kind::kScalar)
         << "SunMMIO signed floor arithmetic requires scalar integers";
-    auto zero = builder_->ConstantInt(NewValueName(), 0, result_type, dtype);
-    auto remainder = builder_->Binary(NewValueName(), BinaryOp::kMod,
-                                      ArithmeticFlavor::kSignedInt, a, b,
-                                      result_type, dtype);
-    auto nonzero = builder_->Compare(NewValueName(), CompareOp::kNE,
-                                     CompareDomain::kSignedInt, remainder, zero,
-                                     result_type);
-    auto negative_remainder = builder_->Compare(NewValueName(), CompareOp::kLT,
-                                                CompareDomain::kSignedInt,
-                                                remainder, zero, result_type);
-    auto negative_divisor =
-        builder_->Compare(NewValueName(), CompareOp::kLT,
-                          CompareDomain::kSignedInt, b, zero, result_type);
-    auto boolean = MapType(DataType::Bool());
-    auto different_sign = builder_->Binary(
-        NewValueName(), BinaryOp::kXor, ArithmeticFlavor::kBool,
-        negative_remainder, negative_divisor, boolean, DataType::Bool());
-    auto adjust = builder_->Binary(NewValueName(), BinaryOp::kAnd,
-                                   ArithmeticFlavor::kBool, nonzero,
-                                   different_sign, boolean, DataType::Bool());
-    if (op == "floormod") {
-      auto correction =
-          builder_->Select(NewValueName(), adjust, b, zero, result_type, dtype);
-      return builder_->Binary(out, BinaryOp::kAdd, ArithmeticFlavor::kSignedInt,
-                              remainder, correction, result_type, dtype);
-    }
-    auto quotient = builder_->Binary(NewValueName(), BinaryOp::kDiv,
-                                     ArithmeticFlavor::kSignedInt, a, b,
-                                     result_type, dtype);
-    auto one = builder_->ConstantInt(NewValueName(), 1, result_type, dtype);
-    auto correction =
-        builder_->Select(NewValueName(), adjust, one, zero, result_type, dtype);
-    return builder_->Binary(out, BinaryOp::kSub, ArithmeticFlavor::kSignedInt,
-                            quotient, correction, result_type, dtype);
   }
   BinaryOp bin_op;
   if (op == "add")

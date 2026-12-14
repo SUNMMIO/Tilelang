@@ -484,18 +484,15 @@ def test_ordinary_put_validates_only_active_rank_loop_pairs(tmp_path, manual):
 def test_ordinary_cross_row_put_keeps_matching_participants(tmp_path):
     _, source = generate(ordinary_route_kernel, tmp_path, mode="ordinary_cross", manual=True)
     for col in range(4):
-        expected_arrivals = {}
-        for row in range(4):
-            dst_row = 1 - row % 2
-            mask = (1 << (4 * row + col)) | (1 << (4 * dst_row + col))
-            expected_arrivals[mask] = expected_arrivals.get(mask, 0) + 3
-        for row in range(4):
-            core = 4 * row + col
+        column_cores = range(col, 16, 4)
+        column_mask = sum(1 << core for core in column_cores)
+        # Each source row schedules one put with three column-wide arrivals.
+        expected_masks = [column_mask] * (3 * len(column_cores))
+        for core in column_cores:
             fixed = simplify_suvm_mlir(
                 source.replace("suvm.get_core_id : i64", f"arith.constant {core} : i64"),
                 opt_args=("--canonicalize", "--cse", "--sccp", "--canonicalize"),
             )
-            for mask, count in expected_arrivals.items():
-                if mask & (1 << core):
-                    barriers = re.findall(rf"(%[\w-]+) = suvm.barrier.init mask = {mask} :", fixed)
-                    assert sum(fixed.count(f"suvm.barrier.arrive_and_wait {b} :") for b in barriers) == count
+            barrier_masks = {name: int(mask) for name, mask in re.findall(r"(%[\w-]+) = suvm.barrier.init mask = (\d+) :", fixed)}
+            arrivals = re.findall(r"suvm.barrier.arrive_and_wait (%[\w-]+) :", fixed)
+            assert [barrier_masks[name] for name in arrivals] == expected_masks
