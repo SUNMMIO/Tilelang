@@ -673,7 +673,12 @@ private:
     }
     if (call->op.same_as(dist_submit_())) {
       bool nonempty = queue_pending_;
-      if (!nonempty && loop_exits_.empty()) {
+      // Loop analysis can revisit this node with a pending batch or an
+      // in-flight send that needs its channel-idle wait.
+      if (nonempty || (!loop_exits_.empty() && channel_in_flight_)) {
+        retained_submits_.insert(op);
+        empty_submits_.erase(op);
+      } else if (!retained_submits_.count(op)) {
         empty_submits_.insert(op);
         // Removing an empty submit also removes its channel-idle wait. Keep
         // earlier in-flight sources protected until a real wait completes them.
@@ -721,6 +726,7 @@ private:
   std::unordered_set<const ForNode *> for_loops_needing_wait_;
   std::unordered_set<const WhileNode *> while_loops_needing_wait_;
   std::unordered_set<const EvaluateNode *> empty_submits_;
+  std::unordered_set<const EvaluateNode *> retained_submits_;
 };
 
 // Materialize the sender waits selected by the queue and source-lifetime
