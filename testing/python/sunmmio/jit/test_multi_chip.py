@@ -138,6 +138,30 @@ def test_multi_chip_rejects_tensors_from_another_group(mock_compiled_kernel):
     assert other_group.launches == []
 
 
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+def test_sucomm_heaps_are_reused_and_reset_per_group():
+    sunsim = pytest.importorskip("sunsim")
+    if not hasattr(sunsim, "CommGroup"):
+        pytest.skip("requires sunsim.CommGroup")
+
+    stage = SunmmioSunsimKernelAdapter._stage_sucomm_heaps
+    group = sunsim.CommGroup(devices=2)
+    addresses = stage(group, sunsim)
+    expected = [heap.array.copy() for heap in group._tensors]
+    for heap in group._tensors:
+        heap.array = np.full_like(heap.array, 0xA5)
+
+    assert stage(group, sunsim) == addresses
+    assert len(group._tensors) == len(group)
+    for heap, blocks in zip(group._tensors, expected, strict=True):
+        np.testing.assert_array_equal(heap.array, blocks)
+
+    other_group = sunsim.CommGroup(devices=2)
+    stage(other_group, sunsim)
+    assert len(other_group._tensors) == len(other_group)
+
+
 @pytest.fixture(params=["fresh", "disk-cache"])
 def sunsim_runtime(request, tmp_path, monkeypatch):
     from tilelang.cache import _dispatch_map

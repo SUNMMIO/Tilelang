@@ -349,13 +349,18 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
             packed = make_blocks(rank, heaps, apertures)
             return np.frombuffer(packed, dtype=np.uint8).reshape(core_count, -1)
 
-        shape = blocks(0, [0] * len(group)).shape
-        heaps = [group[rank].global_tensor(shape, np.uint8, placement=sunsim.S16(0)) for rank in range(len(group))]
+        # CommGroup stages every declared tensor, so retain one heap per rank
+        # on the group and repack the control blocks for each launch.
+        heaps = getattr(group, "_tilelang_sucomm_heaps", None)
+        if heaps is None:
+            shape = blocks(0, [0] * len(group)).shape
+            heaps = [group[rank].global_tensor(shape, np.uint8, placement=sunsim.S16(0)) for rank in range(len(group))]
         addresses = [heap.addr for heap in heaps]
         if len(set(addresses)) != 1:
             raise ValueError("SuComm heaps must share one device address. Declare tensors in matching order on every chip.")
         for rank, heap in enumerate(heaps):
             heap.array = blocks(rank, addresses)
+        group._tilelang_sucomm_heaps = heaps
         return addresses
 
     @staticmethod
