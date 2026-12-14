@@ -32,6 +32,26 @@ def fill_by_rank(world_size: int = 2):
     return main
 
 
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def put_to_dram(world_size: int = 2):
+    @T.prim_func
+    def main(
+        src: T.MeshTensor((256,), T.placement.replicated(), T.int32),
+        rank_id: T.dist.RankId,
+        dst: T.MeshTensor((256,), T.placement.replicated(), T.int32),
+    ):
+        with T.Kernel():
+            local = T.alloc_shared((256,), T.int32)
+            ready = T.dist.signal(kind=T.dist.SignalKind.DRAM_FLAGREG_INC, expect="manual")
+            if rank_id == 0:
+                T.copy(src, local)
+                T.dist.put(local, dst, 1, signal=ready, submit=True)
+            else:
+                T.dist.wait_signal(ready, expected_delta=1)
+
+    return main
+
+
 class _GlobalTensor:
     def __init__(self, device):
         self.device = device
@@ -105,29 +125,36 @@ def sunsim_runtime(request, tmp_path, monkeypatch):
     sunsim = pytest.importorskip("sunsim")
     if not hasattr(sunsim, "CommGroup"):
         pytest.skip("requires sunsim.CommGroup")
-    if request.param == "fresh":
-        monkeypatch.setattr(tilelang.env, "TILELANG_DISABLE_CACHE", "1")
-        return sunsim
+    use_disk_cache = request.param == "disk-cache"
+    monkeypatch.setattr(tilelang.env, "TILELANG_DISABLE_CACHE", "0" if use_disk_cache else "1")
+    if use_disk_cache:
+        monkeypatch.setattr(tilelang.env, "TILELANG_CACHE_DIR", str(tmp_path / "cache"))
+        monkeypatch.setattr(CacheState, "_enabled", True)
+        monkeypatch.setattr(_dispatch_map["sunmmio_sunsim"], "_memory_cache", {})
 
-    monkeypatch.setattr(tilelang.env, "TILELANG_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setattr(tilelang.env, "TILELANG_DISABLE_CACHE", "0")
-    monkeypatch.setattr(CacheState, "_enabled", True)
-    monkeypatch.setattr(_dispatch_map["sunmmio_sunsim"], "_memory_cache", {})
-    fill_by_rank.compile(world_size=2)
-    _dispatch_map["sunmmio_sunsim"]._memory_cache.clear()
+    def compile_kernel(factory):
+        kernel = factory.compile(world_size=2)
+        if not use_disk_cache:
+            return kernel
 
-    def fail_compile(self):
-        pytest.fail("multi-chip launch should reuse the cached ELF")
+        _dispatch_map["sunmmio_sunsim"]._memory_cache.clear()
 
-    monkeypatch.setattr(SunmmioSunsimLibraryGenerator, "compile_lib", fail_compile)
-    return sunsim
+        def fail_compile(self):
+            pytest.fail("multi-chip launch should reuse the cached ELF")
+
+        with monkeypatch.context() as cache_patch:
+            cache_patch.setattr(SunmmioSunsimLibraryGenerator, "compile_lib", fail_compile)
+            return factory.compile(world_size=2)
+
+    return sunsim, compile_kernel
 
 
 @pytest.mark.sunmmio_sunsim
 @pytest.mark.sunmmio_closed_runtime
 def test_sunsim_launches_two_ranks(sunsim_runtime, tmp_path):
-    kernel = fill_by_rank.compile(world_size=2)
-    group = sunsim_runtime.CommGroup(devices=2)
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(fill_by_rank)
+    group = sunsim.CommGroup(devices=2)
     dst0 = group[0].global_tensor((256,), np.int32)
     dst1 = group[1].global_tensor((256,), np.int32)
 
@@ -140,3 +167,32 @@ def test_sunsim_launches_two_ranks(sunsim_runtime, tmp_path):
     assert result.exit_code == 0
     np.testing.assert_array_equal(dst0.result, np.full((256,), 10, dtype=np.int32))
     np.testing.assert_array_equal(dst1.result, np.full((256,), 21, dtype=np.int32))
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+def test_remote_dram_launch_requires_symmetric_destination(sunsim_runtime, tmp_path, monkeypatch):
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(put_to_dram)
+    group = sunsim.CommGroup(devices=2)
+    slots = [
+        [group[rank].global_tensor(data=np.full(256, value, dtype=np.int32)) for value in (23 if rank == 0 else -3, -1, -2)]
+        for rank in range(2)
+    ]
+    asymmetric = [(slots[0][0], slots[0][2]), (slots[1][1], slots[1][0])]
+
+    def fail_stage(*args):
+        pytest.fail("asymmetric destinations must be rejected before staging SuComm heaps")
+
+    with monkeypatch.context() as launch_patch:
+        launch_patch.setattr(kernel.adapter, "_stage_sucomm_heaps", fail_stage)
+        with pytest.raises(ValueError, match=r"remote-writable DRAM argument 'dst'.*same address.*rank 0=.*rank 1="):
+            kernel(group=group, rank_args=asymmetric)
+
+    # Local-only arguments can use different addresses. Only dst is symmetric.
+    symmetric = [(slots[0][0], slots[0][2]), (slots[1][1], slots[1][2])]
+    result = kernel(group=group, rank_args=symmetric, timeout=120, working_dir=tmp_path / "symmetric")
+    assert result.exit_code == 0
+    np.testing.assert_array_equal(slots[1][2].result, 23)
+    np.testing.assert_array_equal(slots[1][0].result, -3)
+    np.testing.assert_array_equal(slots[1][1].result, -1)

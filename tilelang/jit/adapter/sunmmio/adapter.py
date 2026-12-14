@@ -211,8 +211,9 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
     in the group. Tuple ``rank_args[r]`` goes to ``group[r]`` and the adapter inserts
     ``r`` at the parameter annotated with ``T.dist.RankId``. Supply the other
     arguments in signature order. Allocate tensors on each chip in the same
-    order with ``group[r].global_tensor``. Read each output's ``result`` after
-    the group runs successfully.
+    order with ``group[r].global_tensor`` and bind each peer-writable DRAM
+    parameter to the same address across ranks. Read each output's ``result``
+    after the group runs successfully.
     """
 
     def _make_lib_generator(self, verbose: bool) -> SunmmioSunsimLibraryGenerator:
@@ -291,6 +292,15 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
                         f"Sunmmio chip {rank} argument {index} must be a GlobalTensor allocated with group[{rank}].global_tensor."
                     )
             device_args.append(self.abi.materialize_runtime_args(args, self._resolve_sunsim_marker_dim))
+
+        for index in self.abi.peer_writable_dram_indices:
+            addresses = [args[index].addr for args in device_args]
+            if len(set(addresses)) != 1:
+                name = self.abi.device_param_names[index]
+                rank_addresses = ", ".join(f"rank {rank}={addr:#x}" for rank, addr in enumerate(addresses))
+                raise ValueError(
+                    f"Sunmmio remote-writable DRAM argument {name!r} must use the same address on every rank. Got {rank_addresses}."
+                )
 
         if self.abi.requires_sucomm:
             # Codegen appends this address after the normal TIR device arguments.
