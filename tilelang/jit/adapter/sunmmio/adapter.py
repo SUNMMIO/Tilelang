@@ -277,6 +277,31 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
             raise ValueError("Sunmmio CommGroup requires a 4x4 mesh on each chip.")
 
         workdir = Path(working_dir) if working_dir is not None else None
+        device_args = self._prepare_group_args(sunsim.commgroup.GlobalTensor, group, rank_args, rank_index)
+
+        if self.abi.requires_sucomm:
+            # Codegen appends this address after the normal TIR device arguments.
+            for args, address in zip(device_args, self._stage_sucomm_heaps(group, sunsim), strict=True):
+                args.append(address)
+        for rank, args in enumerate(device_args):
+            group[rank].compute.launch(artifact.elf_path, artifact.runtime_kernel_name, args=args)
+        return group.run(timeout=timeout, working_dir=workdir)
+
+    def _prepare_group_args(
+        self,
+        global_tensor_type: type,
+        group: Any,
+        rank_args: Sequence[Sequence[Any]],
+        rank_index: int,
+    ) -> list[list[Any]]:
+        tensor_ids = set()
+        if any(not param.is_scalar() for param in self.params):
+            # CommGroup keeps the allocation records for its GlobalTensor objects.
+            tensors = getattr(group, "_tensors", None)
+            if tensors is None:
+                raise RuntimeError("Sunmmio tensor validation requires Sunsim CommGroup tensor allocation records.")
+            tensor_ids = {id(tensor) for tensor in tensors}
+
         device_args = []
         for rank, values in enumerate(rank_args):
             args = list(values)
@@ -285,11 +310,16 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
             for index, param in enumerate(self.params):
                 value = args[index]
                 if param.is_scalar():
-                    if isinstance(value, sunsim.commgroup.GlobalTensor):
+                    if isinstance(value, global_tensor_type):
                         raise TypeError(f"Sunmmio chip {rank} argument {index} is a scalar slot, got a GlobalTensor.")
-                elif not isinstance(value, sunsim.commgroup.GlobalTensor) or value.device != rank:
+                elif not isinstance(value, global_tensor_type) or value.device != rank:
                     raise TypeError(
                         f"Sunmmio chip {rank} argument {index} must be a GlobalTensor allocated with group[{rank}].global_tensor."
+                    )
+                elif id(value) not in tensor_ids:
+                    raise ValueError(
+                        f"Sunmmio chip {rank} argument {index} must belong to the launch CommGroup. "
+                        f"Allocate it with group[{rank}].global_tensor."
                     )
             device_args.append(self.abi.materialize_runtime_args(args, self._resolve_sunsim_marker_dim))
 
@@ -302,13 +332,7 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
                     f"Sunmmio remote-writable DRAM argument {name!r} must use the same address on every rank. Got {rank_addresses}."
                 )
 
-        if self.abi.requires_sucomm:
-            # Codegen appends this address after the normal TIR device arguments.
-            for args, address in zip(device_args, self._stage_sucomm_heaps(group, sunsim), strict=True):
-                args.append(address)
-        for rank, args in enumerate(device_args):
-            group[rank].compute.launch(artifact.elf_path, artifact.runtime_kernel_name, args=args)
-        return group.run(timeout=timeout, working_dir=workdir)
+        return device_args
 
     @staticmethod
     def _stage_sucomm_heaps(group, sunsim) -> list[int]:

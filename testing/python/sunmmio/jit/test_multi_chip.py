@@ -53,14 +53,21 @@ def put_to_dram(world_size: int = 2):
 
 
 class _GlobalTensor:
-    def __init__(self, device):
+    def __init__(self, device, addr):
         self.device = device
+        self.addr = addr
 
 
 class _CommGroup:
     def __init__(self, devices=2):
         self.launches = []
         self.devices = [SimpleNamespace(compute=SimpleNamespace(launch=self._launcher(rank))) for rank in range(devices)]
+        self._tensors = []
+
+    def allocate_tensor(self, rank):
+        tensor = _GlobalTensor(rank, 0x100000000)
+        self._tensors.append(tensor)
+        return tensor
 
     def _launcher(self, rank):
         def launch(elf, name, *, args):
@@ -93,7 +100,7 @@ def mock_compiled_kernel(monkeypatch):
 
 def test_jit_launches_each_chip_in_one_group(mock_compiled_kernel, tmp_path):
     group = _CommGroup()
-    outputs = [_GlobalTensor(rank) for rank in range(2)]
+    outputs = [group.allocate_tensor(rank) for rank in range(2)]
     rank_args = [(outputs[0], 10), (outputs[1], 20)]
     launches, options = mock_compiled_kernel(group=group, rank_args=rank_args, timeout=7, working_dir=str(tmp_path))
 
@@ -109,12 +116,26 @@ def test_jit_launches_each_chip_in_one_group(mock_compiled_kernel, tmp_path):
 
 def test_invalid_multi_chip_arguments_do_not_register_partial_launches(mock_compiled_kernel):
     group = _CommGroup()
-    output = _GlobalTensor(0)
+    output = group.allocate_tensor(0)
     with pytest.raises(ValueError, match="world_size=2"):
         mock_compiled_kernel(group=group, rank_args=[(output, 10)])
     with pytest.raises(TypeError, match="chip 1"):
         mock_compiled_kernel(group=group, rank_args=[(output, 10), (output, 20)])
     assert group.launches == []
+
+
+def test_multi_chip_rejects_tensors_from_another_group(mock_compiled_kernel):
+    group = _CommGroup()
+    other_group = _CommGroup()
+    dst0, dst1 = (group.allocate_tensor(rank) for rank in range(2))
+    foreign_dst = other_group.allocate_tensor(1)
+    assert (foreign_dst.device, foreign_dst.addr) == (dst1.device, dst1.addr)
+
+    with pytest.raises(ValueError, match="chip 1 argument 0.*launch CommGroup"):
+        mock_compiled_kernel(group=group, rank_args=[(dst0, 10), (foreign_dst, 20)])
+
+    assert group.launches == []
+    assert other_group.launches == []
 
 
 @pytest.fixture(params=["fresh", "disk-cache"])
