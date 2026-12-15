@@ -652,7 +652,6 @@ if(TARGET MLIRIR)
     MLIRSCFDialect
     MLIRMemRefDialect
     MLIRControlFlowDialect
-    MLIRLLVMDialect
     MLIRAffineDialect
     MLIRVectorDialect
     MLIRLLVMDialect
