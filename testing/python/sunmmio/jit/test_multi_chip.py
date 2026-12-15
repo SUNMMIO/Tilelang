@@ -33,6 +33,24 @@ def fill_by_rank(world_size: int = 2):
 
 
 @tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def exchange_by_core(world_size: int = 2):
+    @T.prim_func
+    def main(
+        rank_id: T.dist.RankId,
+        dst: T.MeshTensor((4096,), T.placement.mesh_as_line(0), dtype=T.int32, device_mesh_config=(4, 4)),
+    ):
+        with T.Kernel() as core_id:
+            src = T.alloc_shared((256,), T.int32)
+            received = T.alloc_shared((256,), T.int32)
+            T.fill(src, rank_id * 100 + core_id)
+            T.fill(received, -1)
+            T.comm.put(src, received, core_id, (core_id // 2) * 2 + 1 - core_id % 2)
+            T.copy(received, dst)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
 def put_to_dram(world_size: int = 2):
     @T.prim_func
     def main(
@@ -212,6 +230,22 @@ def test_sunsim_launches_two_ranks(sunsim_runtime, tmp_path):
     assert result.exit_code == 0
     np.testing.assert_array_equal(dst0.result, np.full((256,), 10, dtype=np.int32))
     np.testing.assert_array_equal(dst1.result, np.full((256,), 21, dtype=np.int32))
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+def test_pair_put_uses_chip_local_core_ids_and_barriers(sunsim_runtime, tmp_path):
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(exchange_by_core)
+    group = sunsim.CommGroup(devices=2)
+    outputs = [group[rank].global_tensor((4096,), np.int32, placement=sunsim.S16(0)) for rank in range(2)]
+    result = kernel(group=group, rank_args=[(out,) for out in outputs], timeout=120, working_dir=tmp_path / "gem5")
+
+    assert result.exit_code == 0
+    # Each adjacent pair exchanges values within its chip, including on rank 1.
+    peers = np.arange(16, dtype=np.int32) ^ 1
+    for rank, out in enumerate(outputs):
+        np.testing.assert_array_equal(out.result, np.repeat(rank * 100 + peers, 256))
 
 
 @pytest.mark.sunmmio_sunsim
