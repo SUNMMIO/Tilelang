@@ -1486,7 +1486,9 @@ def test_sunmmio_jit_row_major_copy_lowers_to_llvm_ir(tmp_path):
     assert "suvm.device_arch" in kernel.get_kernel_source()
     assert "define void @copy_kernel" in llvm_ir
     assert "sunmmio.kernel_meta" in llvm_ir
-    assert "su_odma_submit_direct" in llvm_ir
+    # The copy into RSRAM and the copy back to DRAM each start and wait on ODMA0.
+    assert llvm_ir.count("call void @su_odma_start_odma0(") == 2
+    assert llvm_ir.count("call void @llvm.riscv.sunmmio.odma0.wait(") == 2
 
 
 @pytest.mark.sunmmio_toolchain
