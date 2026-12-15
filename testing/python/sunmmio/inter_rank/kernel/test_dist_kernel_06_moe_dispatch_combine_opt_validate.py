@@ -3,8 +3,8 @@
 Standalone copies preserve the communication and compute schedule; ordinary
 scopes/layouts use inference. Explicit mesh dimensions match compile-time tile
 geometry. Tests retain actual dist leaves through SUVM.
-Counts alone use explicit 1KiB aligned rows for the DRAM staging carrier;
-their logical shapes and all protocol counts stay unchanged.
+Counts, token indices and routing weights use 1 KiB aligned rows for
+DRAM transfers. Padding does not change the logical expert count.
 
 The three schedules run at 2/4 ranks through the production TIR pipeline and
 SUVM/A4E verification. phase.txt and TIR snapshots identify a failure boundary.
@@ -33,6 +33,37 @@ os.environ.setdefault("SUNMMIO_TEST_LOG_IR", "0")
 
 _MESH_ROWS, _MESH_COLS = get_sunmmio_target_mesh_config()
 _BATCH_EXPERTS = 7
+
+
+def _route_tensor(shape, dtype):
+    """Shard route entries over mesh rows and align each core's DRAM rows."""
+    tensor = T.MeshTensor(
+        shape,
+        T.placement.row_shard(2),
+        dtype=dtype,
+        layout=make_aligned_row_major(shape, dtype, align_bytes=1024),
+        device_mesh_config=(_MESH_ROWS, _MESH_COLS),
+    )
+    # DeriveLayoutLike drops padding on a resized axis. Here the sharded
+    # capacity is the innermost axis, so reapply the alignment after sharding.
+    tensor.meta_data["sharded_layout"] = make_aligned_row_major(tensor.local_shape, dtype, align_bytes=1024)
+    return tensor
+
+
+@T.macro
+def _stage_metadata(send_expert_counts, route_token_indices, route_weights, send_counts, token_indices, token_weights):
+    T.annotate_layout(
+        {
+            send_counts: make_aligned_row_major(send_counts, T.int32, align_bytes=1024),
+            token_indices: make_aligned_row_major(token_indices, T.int32, align_bytes=1024),
+            token_weights: make_aligned_row_major(token_weights, T.float32, align_bytes=1024),
+        }
+    )
+    # Give each count copy a distinct constant destination for ODMA alias analysis.
+    for peer in T.unroll(send_counts.shape[0], explicit=True):
+        T.copy(send_expert_counts[peer, 0:1, :], send_counts[peer, 0:1, :])
+    T.copy(route_token_indices, token_indices)
+    T.copy(route_weights, token_weights)
 
 
 @T.macro
@@ -143,18 +174,8 @@ def moe_dispatch_combine_expert_signal_kernel_factory(
             layout=make_aligned_row_major((world_size, _MESH_ROWS, num_local_experts), T.int32, align_bytes=1024),
             device_mesh_config=(_MESH_ROWS, _MESH_COLS),
         ),
-        route_token_indices: T.MeshTensor(
-            (world_size, num_local_experts, expert_capacity),
-            T.placement.row_shard(2),
-            dtype=T.int32,
-            device_mesh_config=(_MESH_ROWS, _MESH_COLS),
-        ),
-        route_weights: T.MeshTensor(
-            (world_size, num_local_experts, expert_capacity),
-            T.placement.row_shard(2),
-            dtype=T.float32,
-            device_mesh_config=(_MESH_ROWS, _MESH_COLS),
-        ),
+        route_token_indices: _route_tensor((world_size, num_local_experts, expert_capacity), T.int32),
+        route_weights: _route_tensor((world_size, num_local_experts, expert_capacity), T.float32),
         output: T.MeshTensor(
             (num_tokens, hidden_size),
             T.placement.full_shard(0, 1),
@@ -170,13 +191,7 @@ def moe_dispatch_combine_expert_signal_kernel_factory(
             send_counts = T.alloc_shared((world_size, 1, num_local_experts), T.int32)
             token_indices = T.alloc_shared((world_size, num_local_experts, local_capacity), T.int32)
             token_weights = T.alloc_shared((world_size, num_local_experts, local_capacity), T.float32)
-            # Counts need full 1KiB row carriers for DRAM DMA. Copy one peer
-            # at a time so the middle singleton is outside the transfer tile.
-            T.annotate_layout({send_counts: make_aligned_row_major(send_counts, T.int32, align_bytes=1024)})
-            for peer in T.serial(world_size):
-                T.copy(send_expert_counts[peer, 0:1, 0:num_local_experts], send_counts[peer, 0:1, 0:num_local_experts])
-            T.copy(route_token_indices, token_indices)
-            T.copy(route_weights, token_weights)
+            _stage_metadata(send_expert_counts, route_token_indices, route_weights, send_counts, token_indices, token_weights)
             recv_expert_counts = T.alloc_shared((world_size, 1, num_local_experts), T.int32)
             output_shared = T.alloc_shared((local_tokens, local_hidden), T.float32)
             expert_tokens = T.alloc_shared((num_local_experts * world_size, local_capacity, local_hidden), T.bfloat16)
@@ -283,18 +298,8 @@ def moe_dispatch_combine_batched_kernel_factory(
             layout=make_aligned_row_major((world_size, _MESH_ROWS, num_local_experts), T.int32, align_bytes=1024),
             device_mesh_config=(_MESH_ROWS, _MESH_COLS),
         ),
-        route_token_indices: T.MeshTensor(
-            (world_size, num_local_experts, expert_capacity),
-            T.placement.row_shard(2),
-            dtype=T.int32,
-            device_mesh_config=(_MESH_ROWS, _MESH_COLS),
-        ),
-        route_weights: T.MeshTensor(
-            (world_size, num_local_experts, expert_capacity),
-            T.placement.row_shard(2),
-            dtype=T.float32,
-            device_mesh_config=(_MESH_ROWS, _MESH_COLS),
-        ),
+        route_token_indices: _route_tensor((world_size, num_local_experts, expert_capacity), T.int32),
+        route_weights: _route_tensor((world_size, num_local_experts, expert_capacity), T.float32),
         output: T.MeshTensor(
             (num_tokens, hidden_size),
             T.placement.full_shard(0, 1),
@@ -310,13 +315,7 @@ def moe_dispatch_combine_batched_kernel_factory(
             send_counts = T.alloc_shared((world_size, 1, num_local_experts), T.int32)
             token_indices = T.alloc_shared((world_size, num_local_experts, local_capacity), T.int32)
             token_weights = T.alloc_shared((world_size, num_local_experts, local_capacity), T.float32)
-            # Counts need full 1KiB row carriers for DRAM DMA. Copy one peer
-            # at a time so the middle singleton is outside the transfer tile.
-            T.annotate_layout({send_counts: make_aligned_row_major(send_counts, T.int32, align_bytes=1024)})
-            for peer in T.serial(world_size):
-                T.copy(send_expert_counts[peer, 0:1, 0:num_local_experts], send_counts[peer, 0:1, 0:num_local_experts])
-            T.copy(route_token_indices, token_indices)
-            T.copy(route_weights, token_weights)
+            _stage_metadata(send_expert_counts, route_token_indices, route_weights, send_counts, token_indices, token_weights)
             recv_expert_counts = T.alloc_shared((world_size, 1, num_local_experts), T.int32)
             output_shared = T.alloc_shared((local_tokens, local_hidden), T.float32)
             expert_tokens = T.alloc_shared((_BATCH_EXPERTS * world_size, local_capacity, local_hidden), T.bfloat16)
@@ -456,18 +455,8 @@ def moe_dispatch_combine_sender_wait_any_kernel_factory(
             layout=make_aligned_row_major((world_size, _MESH_ROWS, num_local_experts), T.int32, align_bytes=1024),
             device_mesh_config=(_MESH_ROWS, _MESH_COLS),
         ),
-        route_token_indices: T.MeshTensor(
-            (world_size, num_local_experts, expert_capacity),
-            T.placement.row_shard(2),
-            dtype=T.int32,
-            device_mesh_config=(_MESH_ROWS, _MESH_COLS),
-        ),
-        route_weights: T.MeshTensor(
-            (world_size, num_local_experts, expert_capacity),
-            T.placement.row_shard(2),
-            dtype=T.float32,
-            device_mesh_config=(_MESH_ROWS, _MESH_COLS),
-        ),
+        route_token_indices: _route_tensor((world_size, num_local_experts, expert_capacity), T.int32),
+        route_weights: _route_tensor((world_size, num_local_experts, expert_capacity), T.float32),
         output: T.MeshTensor(
             (num_tokens, hidden_size),
             T.placement.full_shard(0, 1),
@@ -483,13 +472,7 @@ def moe_dispatch_combine_sender_wait_any_kernel_factory(
             send_counts = T.alloc_shared((world_size, 1, num_local_experts), T.int32)
             token_indices = T.alloc_shared((world_size, num_local_experts, local_capacity), T.int32)
             token_weights = T.alloc_shared((world_size, num_local_experts, local_capacity), T.float32)
-            # Counts need full 1KiB row carriers for DRAM DMA. Copy one peer
-            # at a time so the middle singleton is outside the transfer tile.
-            T.annotate_layout({send_counts: make_aligned_row_major(send_counts, T.int32, align_bytes=1024)})
-            for peer in T.serial(world_size):
-                T.copy(send_expert_counts[peer, 0:1, 0:num_local_experts], send_counts[peer, 0:1, 0:num_local_experts])
-            T.copy(route_token_indices, token_indices)
-            T.copy(route_weights, token_weights)
+            _stage_metadata(send_expert_counts, route_token_indices, route_weights, send_counts, token_indices, token_weights)
             recv_expert_counts = T.alloc_shared((world_size, 1, num_local_experts), T.int32)
             output_shared = T.alloc_shared((local_tokens, local_hidden), T.float32)
             expert_tokens = T.alloc_shared((num_local_experts * world_size, local_capacity, local_hidden), T.bfloat16)
@@ -608,7 +591,8 @@ def test_full_workload_codegen_validates(tmp_path, variant, factory, num_local_e
     assert int(counts["sram_flagreg_value"]) == (0 if variant == "expert" else world_size)
     source = codegen_sunmmio_suvm_mlir(result.device_mod, log_case_name=tmp_path.name)
     (tmp_path / "phase.txt").write_text("SUVM verification\n")
-    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-device-validate"))
+    # The device verifier alone does not check DRAM copy legalization or missing ODMA syncs.
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-device-validate", "--suvm-to-llvm-pipeline"))
     for token in (
         "suvm.dist.batch_put",
         "suvm.dist.batch_signal",
@@ -617,6 +601,8 @@ def test_full_workload_codegen_validates(tmp_path, variant, factory, num_local_e
         "peer_writable",
         "suvm.copy_async",
         "!suvm.tile_view<256xi32>",
+        f"!suvm.tile_view<{world_size}x{num_local_experts}x256xi32>",
+        f"!suvm.tile_view<{world_size}x{num_local_experts}x256xf32>",
         "arith.mulf",
     ):
         assert token in source
