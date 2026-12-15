@@ -17,8 +17,6 @@ from testing.python.sunmmio.common.suvm_trace import trace_suvm_control_flow
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import collect_nodes
 
-tilelang.env.disable_cache()
-
 
 @tilelang.jit(target="sunmmio")
 def integer_loop_kernel(width=8, mode="count", signed=False, world_size: int = 1):

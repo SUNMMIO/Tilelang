@@ -20,7 +20,6 @@ from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import collect_calls
 from testing.python.sunmmio.common.suvm_trace import trace_suvm_control_flow
 
-tilelang.env.disable_cache()
 os.environ.setdefault("SUNMMIO_TEST_PRINT", "0")
 os.environ.setdefault("SUNMMIO_TEST_LOG_IR", "0")
 

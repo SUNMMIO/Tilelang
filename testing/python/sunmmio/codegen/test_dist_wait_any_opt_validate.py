@@ -21,7 +21,6 @@ from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import collect_calls, single_prim_func
 from tilelang.language.utils import region
 
-tilelang.env.disable_cache()
 os.environ.setdefault("SUNMMIO_TEST_PRINT", "0")
 os.environ.setdefault("SUNMMIO_TEST_LOG_IR", "0")
 

@@ -16,8 +16,6 @@ from testing.python.sunmmio.common.codegen_validation import (
 from testing.python.sunmmio.common.suvm_trace import trace_suvm_control_flow
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 
-tilelang.env.disable_cache()
-
 
 selectors = (T.if_then_else,)
 partial_choice = functools.partial(T.if_then_else)

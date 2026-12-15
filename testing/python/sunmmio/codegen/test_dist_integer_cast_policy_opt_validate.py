@@ -16,8 +16,6 @@ from testing.python.sunmmio.common.suvm_trace import trace_suvm_control_flow
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import collect_calls, collect_nodes, single_prim_func
 
-tilelang.env.disable_cache()
-
 
 @tilelang.jit(target="sunmmio")
 def cast_quotient_kernel(flag=False, bias=-1, dtype="uint8", world_size: int = 1):

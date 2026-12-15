@@ -10,8 +10,6 @@ from tilelang import tvm
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.common.codegen_validation import codegen_sunmmio_suvm_mlir, validate_suvm_mlir_with_npuir_opt
 
-tilelang.env.disable_cache()
-
 
 @tilelang.jit(target="sunmmio")
 def guarded_partition_kernel(use="then", world_size: int = 1):
