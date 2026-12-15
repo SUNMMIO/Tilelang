@@ -10,7 +10,7 @@ SUVM MLIR 生成和 A4E 编译约束由[点对点 codegen 测试](../codegen/tes
 | 文件 | 覆盖内容 |
 | --- | --- |
 | `test_dist_foundation.py` | world_size、rank_id、MeshTensor rank placement 与元数据 |
-| `test_dist_p2p.py` | 基础 put/wait、SRAM/DRAM payload、完整 lowering 与单卡边界 |
+| `test_dist_p2p.py` | 基础 `put` / `wait_signal`、SRAM/DRAM payload、完整 lowering 与单卡边界 |
 | `test_dist_signal_planning.py` | signal/SignalList 声明、kind/scope、容量分配与 sender 约束 |
 | `test_dist_signal_state.py` | expected/generation 状态推进、多目的端、重复 wait 与循环复用 |
 | `test_dist_state_storage.py` | 普通软件状态的 RSRAM/i32 存储、padding、布局传递及信号边界转换 |
@@ -26,7 +26,7 @@ SUVM MLIR 生成和 A4E 编译约束由[点对点 codegen 测试](../codegen/tes
 | `test_dist_routing_memory_signal.py` | MEMORY signal 与跨 row 路由的组合、自动回退与约束 |
 | `test_dist_collective_all*.py` | 各 collective 的前端、展开、协议接入与代表性 device TIR |
 | `test_dist_collective_signal_ownership.py` | collective 聚合 signal 的独占、混用和复用边界 |
-| `test_dist_submit.py` | 发送队列、submit、sender wait 与当前退出收尾行为 |
+| `test_dist_submit.py` | 发送队列、显式提交、编译器插入的发送完成等待与退出收尾 |
 | `test_dist_barrier.py` | put_signal、barrier_arrive 和 barrier 语法糖 |
 | `test_dist_pipeline_admission.py` | dist op 与自动 pipeline 的准入边界 |
 | `test_lowering.py` | lowering 工具的 pass 快照与 device kernel 提取 |
@@ -43,6 +43,10 @@ kernel factory 留在所属功能文件中，测试文件之间不相互导入�
 普通 `put` 的本地 copy、跨 row 搬运和远端发送共用拓扑规划确认的源。嵌套 signed 64 位循环的次数证明使用可验证的外层逻辑 IV 范围。
 消费式 `T.dist.wait_any` 的调用链须位于 kernel 或 `@T.macro` 中。需要按条件等待时，在显式 `if T.dist.has_pending(c)` 分支中取得成员，再将索引传给普通 Python helper。
 [路由与惰性宏测试](../codegen/test_dist_semantics_opt_validate.py) · [循环边界测试](../codegen/test_dist_audit_kernel_opt_validate.py)
+
+发送侧用 `T.dist.submit()` 提交队列，或在空队列上用 `T.dist.put(..., submit=True)` 提交单次发送。
+编译器在已提交发送的源缓冲区可能被覆盖或释放前插入发送完成等待。接收侧在读取目标缓冲区前使用 `T.dist.wait_signal()`。
+[提交与发送源保护测试](test_dist_submit.py)
 
 ## 日常验证
 
