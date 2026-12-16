@@ -454,9 +454,7 @@ PutOp::PutOp(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
   if (auto recv_mask = annotations.Get(kCommPutRecvMaskAttr)) {
     node->validated_recv_mask = Downcast<PrimExpr>(recv_mask.value());
   }
-  if (auto route = annotations.Get(kCommDistLocalRouteAttr)) {
-    node->dist_local_route = Downcast<Integer>(route.value()).IntValue();
-  }
+  node->dist_local_route = annotations.count(kCommDistLocalRouteAttr) != 0;
   data_ = std::move(node);
 }
 
@@ -559,10 +557,10 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
           PhysicalLaneIndex(bcast_src_core, direction, mesh_ncol)));
     }
     Array<PrimExpr> args;
-    PrimExpr barrier_peers = dist_local_route == kCommDistPairBarrier
-                                 ? local_bit(bcast_dst_core)
-                             : direction == 0 ? MakeHorizontalMask(mesh_ncol)
-                                              : MakeVerticalMask(mesh_nrow);
+    // All cores on the physical line configure and submit the link, even
+    // when only one source and one destination carry payload.
+    PrimExpr barrier_peers = direction == 0 ? MakeHorizontalMask(mesh_ncol)
+                                            : MakeVerticalMask(mesh_nrow);
     AppendBroadcastArgs(&args, src_region, dst_region, direction, masks,
                         barrier_peers, I32Imm(0),
                         analyzer->Simplify(bcast_src_core));
@@ -571,10 +569,9 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     if (validated_barrier_mask.defined()) {
       annotations.Set(kCommBarrierMaskAttr,
                       analyzer->Simplify(validated_barrier_mask));
-    } else if (dist_local_route == kCommDistLineBarrier) {
-      // Cross-row staging executes uniformly on each participating line.
-      // Use the same full-line barrier for every hop in that line rather than
-      // allocate a separate barrier for every source/destination pair.
+    } else if (dist_local_route) {
+      // Each routed hop is uniform along its line. Derive the global mask
+      // from the current core so consecutive hops reuse the same barrier.
       PrimExpr columns = I64Imm(mesh_ncol);
       PrimExpr line_start = direction == 0
                                 ? floordiv(current_core, columns) * columns

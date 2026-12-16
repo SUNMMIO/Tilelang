@@ -255,8 +255,10 @@ def topology_kernel(mode, manual=False, kind=T.dist.SignalKind.SRAM_MEMORY, worl
                     T.dist.put_signal(signal, (rank_id + i) % world_size)
             if mode == "local_guard" and core // T.mesh_ncols() == 0:
                 T.dist.routed_put(src, dst, routes=[[0, rank_id, 1]], signal=signal)
-            if mode == "local":
+            if mode in ("local", "local_chain"):
                 T.dist.routed_put(src, dst, routes=[[0, rank_id, 1]], signal=signal)
+            if mode == "local_chain":
+                T.dist.routed_put(dst, src, routes=[[1, rank_id, 2]], signal=signal)
             if mode == "rank_guard" and rank_id == 1:
                 T.dist.routed_put(src, dst, routes=[[0, rank_id - 1, 0]], signal=signal)
             if mode == "inactive":
@@ -370,25 +372,32 @@ def test_self_notify_is_rejected_before_expected_planning(mode, manual):
         lower_to_device_tir(topology_kernel.get_tir(mode, manual=manual, world_size=2))
 
 
-def test_local_routed_barrier_requires_both_rows(tmp_path):
+def test_local_routed_barrier_rejects_nonuniform_rows():
     with pytest.raises(tvm.error.InternalError, match="uniform across rows"):
         lower_to_device_tir(topology_kernel.get_tir("local_guard", manual=True, world_size=2))
-    _, source = generate(topology_kernel, tmp_path, mode="local", manual=True)
-    for col in range(4):
-        mask = (1 << col) | (1 << (4 + col))
-        for row in (0, 1):
-            core = 4 * row + col
-            fixed = simplify_suvm_mlir(
-                source.replace("suvm.get_core_id : i64", f"arith.constant {core} : i64"),
-                opt_args=("--canonicalize", "--cse", "--sccp", "--canonicalize"),
-            )
-            barrier = re.search(rf"(%[\w-]+) = suvm.barrier.init mask = {mask} :", fixed)[1]
-            arrivals = f"suvm.barrier.arrive_and_wait {barrier} :"
-            waits = [m.start() for m in re.finditer(re.escape(arrivals), fixed)]
-            assert len(waits) == 3
-            if row == 0:
-                assert waits[0] < fixed.index("suvm.mcast.config") < waits[1]
-                assert waits[1] < fixed.index("suvm.mcast.submit") < waits[2]
+
+
+@pytest.mark.parametrize("mode,hops", [("local", 1), ("local_chain", 2)])
+def test_local_routed_barrier_synchronizes_whole_column(tmp_path, mode, hops):
+    _, source = generate(topology_kernel, tmp_path, mode=mode, manual=True)
+    assert sorted(map(int, re.findall(r"suvm\.barrier\.init mask = (\d+)", source))) == [0x1111 << col for col in range(4)]
+    for core in range(16):
+        row, col = divmod(core, 4)
+        fixed = simplify_suvm_mlir(
+            source.replace("suvm.get_core_id : i64", f"arith.constant {core} : i64"),
+            opt_args=("--canonicalize", "--cse", "--sccp", "--canonicalize"),
+        )
+        barrier = re.search(rf"(%[\w-]+) = suvm.barrier.init mask = {0x1111 << col} :", fixed)[1]
+        # Every row participates in the same three waits, including bypass rows.
+        steps = re.findall(r"suvm\.(barrier\.arrive_and_wait %[\w-]+|mcast\.config|mcast\.submit|sync vlink)", fixed)
+        wait = f"barrier.arrive_and_wait {barrier}"
+        assert steps == [wait, "mcast.config", wait, "mcast.submit", "sync vlink", wait] * hops
+
+        constants = {var: int(value) for var, value in re.findall(r"(%[\w-]+) = arith.constant (\d+) : i64", fixed)}
+        masks = re.findall(r"send_mask = (%[\w-]+) recv_mask = (%[\w-]+).*?direction = col", fixed)
+        assert [(constants[send], constants[recv]) for send, recv in masks] == [
+            (1 << (hop + 1) if row == hop else 0, 1 << hop if row == hop + 1 else 0) for hop in range(hops)
+        ]
 
 
 @pytest.mark.parametrize("mode", ["inactive", "rank_guard", "mixed"])

@@ -71,6 +71,34 @@ def exchange_by_core(world_size: int = 2):
 
 
 @tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def local_row_chain(world_size: int = 2):
+    shape = (4096,)
+    placement = T.placement.mesh_as_line(0)
+
+    @T.prim_func
+    def main(
+        rank_id: T.dist.RankId,
+        first: T.MeshTensor(shape, placement, T.int32),
+        second: T.MeshTensor(shape, placement, T.int32),
+    ):
+        with T.Kernel() as core:
+            src = T.alloc_shared((256,), T.int32)
+            mid = T.alloc_shared((256,), T.int32)
+            dst = T.alloc_shared((256,), T.int32)
+            ready = T.dist.signal(kind=T.dist.SignalKind.SRAM_MEMORY)
+            T.fill(src, rank_id * 100 + core)
+            T.fill(mid, -1)
+            T.fill(dst, -1)
+            T.dist.routed_put(src, mid, routes=[[0, rank_id, 1]], signal=ready, submit=True)
+            T.dist.routed_put(mid, dst, routes=[[1, rank_id, 2]], signal=ready, submit=True)
+            T.dist.wait_signal(ready)
+            T.copy(mid, first[:256])
+            T.copy(dst, second[:256])
+
+    return main
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
 def put_to_dram(world_size: int = 2):
     @T.prim_func
     def main(
@@ -413,6 +441,24 @@ def test_pair_put_uses_chip_local_core_ids_and_barriers(sunsim_runtime, tmp_path
     peers = np.arange(16, dtype=np.int32) ^ 1
     for rank, out in enumerate(outputs):
         np.testing.assert_array_equal(out.result, np.repeat(rank * 100 + peers, 256))
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+def test_local_row_chain_preserves_bypass_rows(sunsim_runtime, tmp_path):
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(local_row_chain)
+    group = sunsim.CommGroup(devices=2)
+    outputs = [
+        tuple(group[rank].global_tensor(data=np.full(4096, -2, np.int32), placement=sunsim.S16(0)) for _ in range(2)) for rank in range(2)
+    ]
+    result = kernel(group=group, rank_args=outputs, timeout=120, working_dir=tmp_path / "gem5")
+    assert result.exit_code == 0
+    for rank, pair in enumerate(outputs):
+        for row, output in enumerate(pair, start=1):
+            expected = np.full((4, 4, 256), -1, np.int32)
+            expected[row] = (rank * 100 + np.arange(4))[:, None]
+            np.testing.assert_array_equal(output.result.reshape(expected.shape), expected)
 
 
 @pytest.mark.sunmmio_sunsim

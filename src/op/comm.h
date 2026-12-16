@@ -33,14 +33,13 @@ constexpr const char *kCommPutBroadcastAttr = "tl.comm_put_broadcast";
 constexpr const char *kAttrAllowRank3Multicast =
     "tl.allow_rank3_allreduce_multicast";
 
+// Dist routing has already resolved the endpoints for this on-chip hop.
+inline constexpr const char *kCommDistLocalRouteAttr =
+    "tl.dist.local_put_route";
+
 // Positional argument layout of the broadcast_() leaf intrinsic. Producers
 // (comm.cc, via AppendBroadcastArgs) and consumers (the broadcast-barrier
 // analysis in InjectSunmmioSync) must index it through these constants.
-inline constexpr const char *kCommDistLocalRouteAttr =
-    "tl.dist.local_put_route";
-inline constexpr int kCommDistPairBarrier = 1;
-inline constexpr int kCommDistLineBarrier = 2;
-
 enum BroadcastArg : int {
   kBroadcastArgSrc = 0,             // source region
   kBroadcastArgDst = 1,             // destination region
@@ -107,7 +106,7 @@ public:
   PrimExpr validated_recv_mask;
   IntImm size;
   int validated_direction = -1;
-  int dist_local_route = 0;
+  bool dist_local_route = false;
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.comm_put", PutOpNode, TileOperatorNode);
 

@@ -50,6 +50,16 @@ bool HasCompilerGeneratedRegion(const Call &call) {
   return call->annotations.count(kDistCompilerRegionAttr) != 0;
 }
 
+// Use the same on-chip put for local payloads and cross-rank staging.
+// PlanDistSignals checks that local cross-row transfers execute uniformly.
+Stmt MakeDistLocalPut(const PrimExpr &src, const PrimExpr &dst,
+                      const PrimExpr &src_core, const PrimExpr &dst_core) {
+  return Evaluate(
+      Call(DataType::Handle(), PutOp::Get(),
+           {src, dst, IntImm(DataType::Int(32), -1), src_core, dst_core},
+           {{kCommDistLocalRouteAttr, Integer(1)}}));
+}
+
 class DistRoutePredicateNormalizer : public StmtExprMutator {
 private:
   Optional<Stmt> RewriteManualConditional(const IfThenElseNode *op,
@@ -361,8 +371,7 @@ private:
 
   Stmt MakeLocalTransfer(const PrimExpr &src, const PrimExpr &dst,
                          const PrimExpr &current_core, const PrimExpr &src_core,
-                         const PrimExpr &dst_core,
-                         bool full_line_barrier = false) {
+                         const PrimExpr &dst_core) {
     BufferRegion dst_region = NormalizeToBufferRegion(dst);
     Stmt copy = Evaluate(Call(DataType::Handle(), Copy::Get(), {src, dst}));
     Stmt guarded_copy = GuardCopyToRow(copy, current_core, src_core);
@@ -380,23 +389,13 @@ private:
                                             /*access_mask=*/2);
       PrimExpr stage_read = MakeRegionExpr(staging->buffer, staging->region,
                                            /*access_mask=*/1);
-      Stmt comm_put =
-          Evaluate(Call(DataType::Handle(), PutOp::Get(),
-                        {src, stage_write, I32(-1), src_core, dst_core},
-                        {{kCommDistLocalRouteAttr,
-                          Integer(full_line_barrier ? kCommDistLineBarrier
-                                                    : kCommDistPairBarrier)}}));
+      Stmt comm_put = MakeDistLocalPut(src, stage_write, src_core, dst_core);
       Stmt write_back =
           Evaluate(Call(DataType::Handle(), Copy::Get(), {stage_read, dst}));
       cross_row = SeqStmt::Flatten(Array<Stmt>{
           comm_put, GuardCopyToRow(write_back, current_core, dst_core)});
     } else {
-      cross_row =
-          Evaluate(Call(DataType::Handle(), PutOp::Get(),
-                        {src, dst, I32(-1), src_core, dst_core},
-                        {{kCommDistLocalRouteAttr,
-                          Integer(full_line_barrier ? kCommDistLineBarrier
-                                                    : kCommDistPairBarrier)}}));
+      cross_row = MakeDistLocalPut(src, dst, src_core, dst_core);
     }
     if (analyzer_->CanProve(Not(same_row))) {
       return cross_row;
@@ -464,14 +463,6 @@ private:
       Array<Stmt> transfers;
       Array<Array<Integer>> remote;
       auto rows = Downcast<Array<Array<Integer>>>(entry[1]);
-      const auto *signal = call->args[4].as<CallNode>();
-      // A row permutation for the local rank runs the complete transfer
-      // sequence on every row. Use one reusable barrier per column.
-      bool all_local =
-          is_one(guard) && rows.size() == static_cast<size_t>(mesh_nrows_) &&
-          (!signal || signal->op.same_as(dist_signal_ref())) &&
-          std::all_of(rows.begin(), rows.end(),
-                      [](const auto &row) { return row[2]->value != 0; });
       for (const auto &row : rows) {
         int64_t src_row = row[0]->value, dst_row = row[1]->value;
         if (!row[2]->value) {
@@ -486,8 +477,7 @@ private:
             RewriteForSource(call->args[0], current_core, src_row),
             RewriteForSource(call->args[1], current_core, src_row),
             current_core, I32(src_row * mesh_ncols_) + col,
-            I32(dst_row * mesh_ncols_) + col,
-            all_local || HasCompilerGeneratedRegion(call));
+            I32(dst_row * mesh_ncols_) + col);
         transfers.push_back(local);
       }
       if (!transfers.empty()) {
@@ -611,8 +601,8 @@ private:
       PrimExpr current_col = CurrentCol(current_core);
       PrimExpr src_core = I32(route.origin_src_row * mesh_ncols_) + current_col;
       PrimExpr dst_core = dst_row * I32(mesh_ncols_) + current_col;
-      Stmt local = MakeLocalTransfer(src, dst, current_core, src_core, dst_core,
-                                     HasCompilerGeneratedRegion(call));
+      Stmt local =
+          MakeLocalTransfer(src, dst, current_core, src_core, dst_core);
       statements.push_back(
           SelectLocalOrRemote(locality, dst_rank == rank_id_, local, remote));
     }
@@ -910,10 +900,8 @@ private:
                                   /*access_mask=*/1);
         PrimExpr src_core = I32(src_row * mesh_ncols_) + current_col;
         PrimExpr egress_core = route.dst_row * I32(mesh_ncols_) + current_col;
-        statements.push_back(Evaluate(
-            Call(DataType::Handle(), PutOp::Get(),
-                 {route_src, stage_write, I32(-1), src_core, egress_core},
-                 {{kCommDistLocalRouteAttr, Integer(kCommDistLineBarrier)}})));
+        statements.push_back(
+            MakeDistLocalPut(route_src, stage_write, src_core, egress_core));
 
         BufferRegion active_stage = CreatePredicateStaging(src_row);
         PrimExpr active_write = MakeRegionExpr(
@@ -924,10 +912,8 @@ private:
             current_row == I32(src_row),
             BufferStore(active_stage->buffer,
                         Cast(DataType::Int(32), peer_active), {I32(0)})));
-        statements.push_back(Evaluate(
-            Call(DataType::Handle(), PutOp::Get(),
-                 {active_read, active_write, I32(-1), src_core, egress_core},
-                 {{kCommDistLocalRouteAttr, Integer(kCommDistLineBarrier)}})));
+        statements.push_back(
+            MakeDistLocalPut(active_read, active_write, src_core, egress_core));
         peer_active = BufferLoad(active_stage->buffer, {I32(0)}) !=
                       IntImm(DataType::Int(32), 0);
       }
@@ -1009,10 +995,8 @@ private:
         PrimExpr current_col = CurrentCol(current_core);
         PrimExpr src_core = I32(src_row * mesh_ncols_) + current_col;
         PrimExpr egress_core = route.dst_row * I32(mesh_ncols_) + current_col;
-        local_puts.push_back(Evaluate(
-            Call(DataType::Handle(), PutOp::Get(),
-                 {route_src, stage_write, I32(-1), src_core, egress_core},
-                 {{kCommDistLocalRouteAttr, Integer(kCommDistLineBarrier)}})));
+        local_puts.push_back(
+            MakeDistLocalPut(route_src, stage_write, src_core, egress_core));
       }
       peer_entries.push_back(Call(DataType::Handle(), dist_peer_route(),
                                   {route.dst_row, route.dst_rank}));
