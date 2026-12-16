@@ -70,6 +70,25 @@ def put_to_dram(world_size: int = 2):
     return main
 
 
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def copy_dynamic_shard(shard_first, world_size: int = 2):
+    m = T.dynamic("m")
+
+    def tensor(shard):
+        placement = T.dist.placement.shard(0) if shard else T.dist.placement.replicated()
+        return T.MeshTensor((m, 256), T.placement.replicated(), T.float32, rank_placement=placement)
+
+    @T.prim_func
+    def main(A: tensor(shard_first), B: tensor(not shard_first), rank: T.dist.RankId):
+        with T.Kernel():
+            if shard_first:
+                T.copy(A[0:32, :], B[0:32, :])
+            else:
+                T.copy(B[0:32, :], A[0:32, :])
+
+    return main
+
+
 class _GlobalTensor:
     def __init__(self, device, addr):
         self.device = device
@@ -104,7 +123,7 @@ class _CommGroup:
 
 
 @pytest.fixture
-def mock_compiled_kernel(monkeypatch):
+def mock_sunsim(monkeypatch):
     def compile_lib(self):
         self.artifact = SimpleNamespace(elf_path=Path("kernel.elf"), runtime_kernel_name=self.runtime_kernel_name)
 
@@ -113,7 +132,85 @@ def mock_compiled_kernel(monkeypatch):
     monkeypatch.setattr(SunmmioSunsimLibraryGenerator, "load_lib", lambda self: None)
     sunsim = SimpleNamespace(CommGroup=_CommGroup, commgroup=SimpleNamespace(GlobalTensor=_GlobalTensor))
     monkeypatch.setattr(SunmmioSunsimKernelAdapter, "_import_sunsim", staticmethod(lambda: sunsim))
+
+
+@pytest.fixture
+def mock_compiled_kernel(mock_sunsim):
     return fill_by_rank.compile(world_size=2)
+
+
+@pytest.mark.parametrize("shard_first", [True, False])
+def test_rank_shape_uses_replicated_source_in_either_order(mock_sunsim, shard_first):
+    kernel = copy_dynamic_shard.compile(shard_first)
+    abi = kernel.adapter.abi
+    assert abi.runtime_scalars[0].source_param_index == int(shard_first)
+    group = _CommGroup()
+    shard = [group.allocate_tensor(rank) for rank in range(2)]
+    full = [group.allocate_tensor(rank) for rank in range(2)]
+    rank_args = list(zip(shard, full)) if shard_first else list(zip(full, shard))
+    for tensor in shard:
+        tensor.shape = (33, 256)
+    for m in (65, 66):
+        for tensor in full:
+            tensor.shape = (m, 256)
+        group.launches.clear()
+        kernel(group=group, rank_args=rank_args)
+        assert [args[abi.device_param_names.index("m")] for *_, args in group.launches] == [m, m]
+
+    group.launches.clear()
+    with pytest.raises(ValueError, match=r"shape\[0\] must be 65, got 66"):
+        kernel(group=group, rank_args=[(*args, 65) for args in rank_args])
+    shard[1].shape = (32, 256)
+    with pytest.raises(ValueError, match=r"rank 1 .*shape\[0\] must be 33, got 32"):
+        kernel(group=group, rank_args=rank_args)
+    assert not group.launches
+
+
+@pytest.mark.parametrize(
+    "dtype,capacity,error,message",
+    [
+        ("int32", 512, ValueError, "1024 bytes per core, got 512"),
+        ("int32", None, ValueError, "1024 bytes per core, got None"),
+        ("float32", 1024, TypeError, "requires dtype int32, got float32"),
+    ],
+)
+def test_remote_dram_rejects_invalid_receiver_before_staging(mock_sunsim, monkeypatch, dtype, capacity, error, message):
+    kernel = put_to_dram.compile()
+    group = _CommGroup()
+    rank_args = [(group.allocate_tensor(rank), group.allocate_tensor(rank)) for rank in range(2)]
+    for _, dst in rank_args:
+        dst.dtype = np.dtype("int32")
+        dst.local_bytes = 2048
+    rank_args[1][1].dtype = np.dtype(dtype)
+    rank_args[1][1].local_bytes = capacity
+    monkeypatch.setattr(kernel.adapter, "_stage_sucomm_heaps", lambda *_: pytest.fail("staged before group validation"))
+    with pytest.raises(error, match=f"rank 1 .*'dst'.*{message}"):
+        kernel(group=group, rank_args=rank_args)
+    assert not group.launches
+
+
+def test_dynamic_remote_dram_uses_largest_sender_layout(mock_sunsim, monkeypatch):
+    from testing.python.sunmmio.codegen.test_dist_basic_opt_validate import dynamic_layout_kernel
+
+    func = dynamic_layout_kernel.get_tir(world_size=2)
+    kernel = tilelang.compile(func, target="sunmmio", execution_backend="sunmmio_sunsim")
+    group = _CommGroup()
+    rank_args = [(group.allocate_tensor(rank), group.allocate_tensor(rank)) for rank in range(2)]
+    for (src, dst), size in zip(rank_args, (257, 129), strict=True):
+        src.shape = dst.shape = (size,)
+        dst.dtype = np.dtype("float32")
+        dst.local_bytes = 2048
+    monkeypatch.setattr(kernel.adapter, "_stage_sucomm_heaps", lambda *_: [0, 0])
+    # Both allocations cover the larger padded footprint, including rank 1.
+    kernel(group=group, rank_args=rank_args)
+    assert len(group.launches) == 2
+    group.launches.clear()
+
+    # Rank 1 still fits its own layout but cannot receive rank 0's full span.
+    rank_args[1][1].local_bytes = 1024
+    with pytest.raises(ValueError, match="rank 1 .*'B'.*2048 bytes per core, got 1024"):
+        kernel(group=group, rank_args=rank_args)
+    assert not group.launches
 
 
 def test_jit_launches_each_chip_in_one_group(mock_compiled_kernel, tmp_path):
@@ -261,12 +358,18 @@ def test_remote_dram_launch_requires_symmetric_destination(sunsim_runtime, tmp_p
     asymmetric = [(slots[0][0], slots[0][2]), (slots[1][1], slots[1][0])]
 
     def fail_stage(*args):
-        pytest.fail("asymmetric destinations must be rejected before staging SuComm heaps")
+        pytest.fail("invalid destinations must be rejected before staging SuComm heaps")
 
     with monkeypatch.context() as launch_patch:
         launch_patch.setattr(kernel.adapter, "_stage_sucomm_heaps", fail_stage)
         with pytest.raises(ValueError, match=r"remote-writable DRAM argument 'dst'.*same address.*rank 0=.*rank 1="):
             kernel(group=group, rank_args=asymmetric)
+
+        small = sunsim.CommGroup(devices=2)
+        small_args = [(chip.global_tensor((256,), np.int32), chip.global_tensor((128,), np.int32)) for chip in (small[0], small[1])]
+        assert small_args[0][1].addr == small_args[1][1].addr
+        with pytest.raises(ValueError, match=r"'dst'.*1024 bytes per core, got 512"):
+            kernel(group=small, rank_args=small_args)
 
     # Local-only arguments can use different addresses. Only dst is symmetric.
     symmetric = [(slots[0][0], slots[0][2]), (slots[1][1], slots[1][2])]

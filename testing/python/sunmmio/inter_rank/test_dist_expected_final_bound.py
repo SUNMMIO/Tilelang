@@ -25,6 +25,9 @@ def final_bound_kernel(mode="sequence", amount=255, group=False, loop_delta=1, w
                 T.dist.submit()
                 T.dist.wait_signal(ready[0] if group else ready, expected_delta=0)
                 T.dist.wait_signal(ready[0] if group else ready, expected_delta=amount - 250)
+            elif mode == "unroll":
+                for _ in T.unroll(amount, explicit=True):
+                    T.dist.wait_signal(ready[0] if group else ready, expected_delta=loop_delta)
             elif mode == "loop":
                 for _ in T.serial(amount):
                     T.dist.wait_signal(ready[0] if group else ready, expected_delta=loop_delta)
@@ -165,6 +168,7 @@ def planned_expected_module(mode="reset"):
         ("sequence", False),
         ("sequence", True),
         ("loop", False),
+        ("unroll", False),
         ("while", False),
         ("members", True),
         ("branch", True),
@@ -209,6 +213,41 @@ def test_later_reset_does_not_hide_a_previous_peak():
 def test_later_expression_reads_the_latest_counter_bound(mode):
     with pytest.raises(tvm.error.InternalError, match="cumulative expected"):
         tilelang.transform.LowerDistSync()(planned_expected_module(mode))
+
+
+@pytest.mark.parametrize("mode", ["loop", "unroll"])
+@pytest.mark.parametrize("rounds,delta", [(16, 1), (3, 85), (3, 86)])
+def test_each_wait_counts_once_per_iteration(mode, rounds, delta):
+    func = final_bound_kernel.get_tir(mode=mode, amount=rounds, group=True, loop_delta=delta, world_size=2)
+    if rounds * delta > 255:
+        with pytest.raises(tvm.error.InternalError, match="cumulative expected"):
+            lower_to_device_tir(func)
+    else:
+        result = lower_to_device_tir(func)
+        assert len(collect_calls(result.device_mod, "tl.dist_wait_signal_")) == (rounds if mode == "unroll" else 1)
+
+
+@tilelang.jit(target="sunmmio")
+def unrolled_completion_kernel(delta, world_size: int = 2):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId):
+        with T.Kernel():
+            ready = T.dist.signals(2, kind=T.dist.SignalKind.SRAM_FLAGREG_INC, expect="manual")
+            deltas = T.alloc_shared((16,), T.int32)
+            deltas[0] = 1
+            deltas[1] = delta
+            for _ in T.unroll(3, explicit=True):
+                done = T.dist.completion(ready, expected_deltas=deltas[0:2])
+                T.dist.wait_all(done)
+
+    return main
+
+
+def test_unrolled_completion_keeps_each_member_update():
+    lower_to_device_tir(unrolled_completion_kernel.get_tir(85))
+    # Only member 1 exceeds the bound.
+    with pytest.raises(tvm.error.InternalError, match="cumulative expected"):
+        lower_to_device_tir(unrolled_completion_kernel.get_tir(86))
 
 
 @pytest.mark.parametrize("loop_delta", [0, 1])

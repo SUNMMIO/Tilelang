@@ -535,7 +535,9 @@ def wait_signal(signal: Signal, *, expected_delta=None):
         if isinstance(expected_delta, int):
             if expected_delta < 0:
                 raise ValueError("expected_delta must be non-negative")
-            expected_delta = tir.IntImm("int32", expected_delta)
+            if expected_delta > 0xFFFFFFFF:
+                raise ValueError("expected_delta must fit in uint32")
+            expected_delta = tir.IntImm("int32" if expected_delta < 2**31 else "uint32", expected_delta)
         elif not (str(expected_delta.dtype).startswith("int") or str(expected_delta.dtype).startswith("uint")):
             raise TypeError("expected_delta must have integer dtype")
         return tir.call_intrin(

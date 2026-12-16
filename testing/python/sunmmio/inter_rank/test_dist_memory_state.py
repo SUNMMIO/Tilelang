@@ -22,8 +22,9 @@ os.environ.setdefault("SUNMMIO_TEST_LOG_IR", "0")
 
 
 @tilelang.jit(target="sunmmio")
-def memory_wait_kernel(value=1, extra=0, group=False, world_size: int = 1):
-    value_expr, extra_expr = tvm.tir.const(value, "uint64"), tvm.tir.const(extra, "uint64")
+def memory_wait_kernel(value=1, extra=0, group=False, world_size: int = 1, python_int=False):
+    value_expr = value if python_int else tvm.tir.const(value, "uint64")
+    extra_expr = tvm.tir.const(extra, "uint64")
 
     @T.prim_func
     def main(rank_id: T.dist.RankId):
@@ -88,6 +89,19 @@ def test_memory_wait_proves_cumulative_expected(group):
     assert [event[1] for event in events if event[0] == "wait"] == [value, value + 1]
     with pytest.raises(tvm.error.InternalError, match="MEMORY cumulative expected exceeds 4294967295"):
         lower_to_device_tir(memory_wait_kernel.get_tir(value + 1, 1, group, world_size=2))
+
+
+@pytest.mark.parametrize("delta", [2**31 - 1, 2**31, 2**32 - 1])
+def test_memory_python_delta_preserves_uint32_range(delta):
+    result = lower_to_device_tir(memory_wait_kernel.get_tir(delta, world_size=2, python_int=True))
+    source = codegen_sunmmio_suvm_mlir(result.device_mod)
+    _, events = trace_suvm_control_flow(result, source, rank_id=0)
+    assert [event[1] for event in events if event[0] == "wait"] == [delta, delta]
+
+
+def test_memory_python_delta_rejects_overflow():
+    with pytest.raises(ValueError, match="expected_delta must fit in uint32"):
+        memory_wait_kernel.get_tir(2**32, world_size=2, python_int=True)
 
 
 @pytest.mark.parametrize("value", [2**32, 2**64 - 1])

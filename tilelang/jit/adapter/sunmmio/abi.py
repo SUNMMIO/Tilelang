@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from dataclasses import dataclass
+from functools import cached_property
+from dataclasses import asdict, dataclass
 from collections.abc import Callable, Sequence
 
 from tvm import tir
@@ -13,6 +14,80 @@ from tilelang.engine.param import KernelParam
 
 RuntimeScalarSourceKind = Literal["shape", "stride"]
 SUNMMIO_ABI_METADATA_FILE = "abi.json"
+
+
+def resolve_dimension(expr: tir.PrimExpr, bindings: dict[str, Any]) -> int:
+    """Evaluate a layout or rank-shape expression using the launch scalars."""
+    if isinstance(expr, tir.IntImm):
+        return int(expr)
+    values = {}
+    for var in tir.analysis.undefined_vars(expr):
+        if var.name not in bindings:
+            raise ValueError(f"Cannot resolve Sunmmio dimension {expr}: missing scalar {var.name!r}.")
+        values[var] = tir.const(int(bindings[var.name]), var.dtype)
+    result = tvm.arith.Analyzer().simplify(tir.stmt_functor.substitute(expr, values))
+    if not isinstance(result, tir.IntImm):
+        raise ValueError(f"Cannot resolve Sunmmio dimension {expr} to an integer.")
+    return int(result)
+
+
+@dataclass(frozen=True)
+class SunmmioDramRequirement:
+    """Per-core footprint of a remote destination in device argument order."""
+
+    index: int
+    dtype: str
+    # Static kernels store a byte count. Dynamic ones retain the TIR layout
+    # operands together so variable identity survives a disk-cache round trip.
+    footprint: int | str
+
+    def __post_init__(self) -> None:
+        if type(self.footprint) is int and self.footprint > 0:
+            return
+        # Validate cached TIR once, before accepting the ABI.
+        if (
+            isinstance(self.footprint, str)
+            and self.footprint
+            and len(self._operands) % 2 == 1
+            and all(isinstance(expr, tir.PrimExpr) for expr in self._operands)
+        ):
+            return
+        raise ValueError(f"Invalid peer-writable DRAM footprint for device parameter {self.index}.")
+
+    @cached_property
+    def _operands(self) -> tuple[tir.PrimExpr, ...]:
+        try:
+            return tuple(tvm.ir.load_json(self.footprint))
+        except (TypeError, ValueError, tvm.error.TVMError) as exc:
+            raise ValueError(f"Invalid remote DRAM layout for device parameter {self.index}.") from exc
+
+    @staticmethod
+    def _byte_count(dtype: str, operands: Sequence[int]) -> int:
+        # CuteLayout::GetStorageSize, using wide arithmetic even for int32 modes.
+        offset, *modes = operands
+        extents, strides = modes[::2], modes[1::2]
+        if offset < 0 or any(n <= 0 for n in extents) or any(s < 0 for s in strides):
+            raise ValueError("Invalid remote-writable DRAM layout bounds.")
+        elements = offset + 1 + sum((n - 1) * s for n, s in zip(extents, strides, strict=True))
+        storage = tvm.DataType(dtype)
+        return (elements * storage.bits * storage.lanes + 7) // 8
+
+    @classmethod
+    def from_buffer(cls, index: int, buffer: tir.Buffer, layout: Any) -> SunmmioDramRequirement:
+        shape = tvm.get_global_func("tl.CuteLayout_mode_shape")(layout)
+        strides = tvm.get_global_func("tl.CuteLayout_mode_stride")(layout)
+        operands = [buffer.elem_offset]
+        for extent, stride in zip(shape, strides, strict=True):
+            operands.extend((extent, stride))
+        dtype = str(buffer.dtype)
+        if all(isinstance(expr, tir.IntImm) for expr in operands):
+            return cls(index, dtype, cls._byte_count(dtype, [int(expr) for expr in operands]))
+        return cls(index, dtype, tvm.ir.save_json(tvm.runtime.convert(operands)))
+
+    def required_bytes(self, bindings: dict[str, Any]) -> int:
+        if isinstance(self.footprint, int):
+            return self.footprint
+        return self._byte_count(self.dtype, [resolve_dimension(expr, bindings) for expr in self._operands])
 
 
 @dataclass(frozen=True)
@@ -55,7 +130,7 @@ class SunmmioKernelABI:
     public_param_dtypes: tuple[str, ...] = ()
     rank_id_index: int | None = None
     requires_sucomm: bool = False
-    peer_writable_dram_indices: tuple[int, ...] = ()
+    peer_writable_dram: tuple[SunmmioDramRequirement, ...] = ()
 
     def __post_init__(self) -> None:
         if len(self.public_param_names) != self.public_arg_count:
@@ -92,7 +167,8 @@ class SunmmioKernelABI:
                 f"Sunmmio ABI has {len(self.device_param_dtypes)} device param dtypes but {len(self.device_param_names)} device params."
             )
 
-        for index in self.peer_writable_dram_indices:
+        for target in self.peer_writable_dram:
+            index = target.index
             if type(index) is not int or not 0 <= index < len(self.device_param_dtypes) or self.device_param_dtypes[index] != "handle":
                 raise ValueError(f"Invalid peer-writable DRAM device parameter index: {index!r}.")
 
@@ -155,7 +231,7 @@ class SunmmioKernelABI:
                 if name in runtime_scalar_names and str(host_launch.arg_exprs[i].dtype) != device_signature.param_dtypes[i]:
                     raise ValueError(f"Sunmmio hidden scalar {name} differs in host and device dtype")
 
-        symbol_sources = _read_symbol_sources(prim_func, public_signature.param_names, public_signature.arg_count)
+        symbol_sources = _read_symbol_sources(prim_func, public_signature.param_names)
         runtime_scalars = _build_runtime_scalars(runtime_scalar_names, device_signature.param_names, host_launch, symbol_sources)
 
         return cls(
@@ -165,7 +241,7 @@ class SunmmioKernelABI:
             public_param_dtypes=tuple(str(param.dtype) for param in prim_func.params[: public_signature.arg_count]),
             rank_id_index=rank_index,
             requires_sucomm=device_signature.requires_sucomm,
-            peer_writable_dram_indices=device_signature.peer_writable_dram_indices,
+            peer_writable_dram=device_signature.peer_writable_dram,
             device_param_names=device_signature.param_names,
             runtime_scalars=tuple(runtime_scalars),
             device_param_dtypes=device_signature.param_dtypes,
@@ -182,8 +258,8 @@ class SunmmioKernelABI:
             "runtime_scalars",
         }
         if data.get("requires_sucomm", False):
-            # Recompile old distributed cache entries so launches cannot skip address checks.
-            required.add("peer_writable_dram_indices")
+            # Recompile old distributed cache entries so launches cannot skip storage checks.
+            required.add("peer_writable_dram")
         missing = sorted(required - set(data))
         if missing:
             raise ValueError(f"Sunmmio ABI metadata is missing required field(s): {', '.join(missing)}.")
@@ -204,7 +280,7 @@ class SunmmioKernelABI:
             public_param_dtypes=tuple(str(t) for t in data.get("public_param_dtypes", ())),
             rank_id_index=data.get("rank_id_index"),
             requires_sucomm=data.get("requires_sucomm", False),
-            peer_writable_dram_indices=tuple(data.get("peer_writable_dram_indices", ())),
+            peer_writable_dram=tuple(SunmmioDramRequirement(**item) for item in data.get("peer_writable_dram", ())),
             device_param_names=tuple(str(name) for name in data["device_param_names"]),
             runtime_scalars=runtime_scalars,
             device_param_dtypes=tuple(str(dtype) for dtype in data["device_param_dtypes"]),
@@ -218,7 +294,7 @@ class SunmmioKernelABI:
             "public_param_dtypes": list(self.public_param_dtypes),
             "rank_id_index": self.rank_id_index,
             "requires_sucomm": self.requires_sucomm,
-            "peer_writable_dram_indices": list(self.peer_writable_dram_indices),
+            "peer_writable_dram": [asdict(item) for item in self.peer_writable_dram],
             "device_param_names": list(self.device_param_names),
             "device_param_dtypes": list(self.device_param_dtypes),
             "runtime_scalars": [
@@ -231,6 +307,10 @@ class SunmmioKernelABI:
                 for scalar in self.runtime_scalars
             ],
         }
+
+    @property
+    def peer_writable_dram_indices(self) -> tuple[int, ...]:
+        return tuple(target.index for target in self.peer_writable_dram)
 
     @property
     def runtime_scalar_names(self) -> tuple[str, ...]:
@@ -308,7 +388,7 @@ class _DeviceSignature:
     param_dtypes: tuple[str, ...]
     rank_id_index: int | None
     requires_sucomm: bool
-    peer_writable_dram_indices: tuple[int, ...]
+    peer_writable_dram: tuple[SunmmioDramRequirement, ...]
 
 
 @dataclass(frozen=True)
@@ -370,7 +450,7 @@ def _read_device_signature(mod: tvm.IRModule | None) -> _DeviceSignature:
     requires_sucomm = any(int(count) > 0 for count in counts.values())
     return _DeviceSignature(
         requires_sucomm=requires_sucomm,
-        peer_writable_dram_indices=_read_peer_writable_dram_indices(device_func) if requires_sucomm else (),
+        peer_writable_dram=_read_peer_writable_dram(device_func) if requires_sucomm else (),
         kernel_name=kernel_name,
         param_names=tuple(param_names),
         param_dtypes=tuple(param_dtypes),
@@ -378,12 +458,13 @@ def _read_device_signature(mod: tvm.IRModule | None) -> _DeviceSignature:
     )
 
 
-def _read_peer_writable_dram_indices(func: tir.PrimFunc) -> tuple[int, ...]:
+def _read_peer_writable_dram(func: tir.PrimFunc) -> tuple[SunmmioDramRequirement, ...]:
     """Find device parameters used as DRAM destinations of lowered inter-rank puts."""
     dist_put = tvm.ir.Op.get("tl.dist_put_")
     region = tvm.ir.Op.get("tl.tileop.region")
     param_indices = {param: index for index, param in enumerate(func.params)}
-    destinations = set()
+    layouts = func.attrs.get("global_layout_map", {})
+    destinations = {}
 
     def visit(node: Any) -> None:
         if not isinstance(node, tir.Call) or not node.op.same_as(dist_put):
@@ -395,10 +476,14 @@ def _read_peer_writable_dram_indices(func: tir.PrimFunc) -> tuple[int, ...]:
             raise ValueError(f"Unsupported Sunmmio inter-rank put destination: {destination}.")
         buffer = destination.buffer
         if buffer.scope() in ("", "global") and buffer.data in param_indices:
-            destinations.add(param_indices[buffer.data])
+            if buffer not in layouts:
+                raise ValueError(f"Missing per-core layout for remote-writable DRAM argument {buffer.name!r}.")
+            index = param_indices[buffer.data]
+            if buffer not in destinations:
+                destinations[buffer] = SunmmioDramRequirement.from_buffer(index, buffer, layouts[buffer])
 
     post_order_visit(func.body, visit)
-    return tuple(sorted(destinations))
+    return tuple(sorted(destinations.values(), key=lambda item: item.index))
 
 
 def _read_host_launch(host_mod: tvm.IRModule | None, kernel_name: str, expected_arg_count: int) -> _HostLaunch:
@@ -436,59 +521,29 @@ def _read_host_launch(host_mod: tvm.IRModule | None, kernel_name: str, expected_
 def _read_symbol_sources(
     func: tir.PrimFunc,
     public_param_names: Sequence[str],
-    public_arg_count: int,
 ) -> dict[str, tuple[int, RuntimeScalarSourceKind, int]]:
     symbol_sources: dict[str, tuple[int, RuntimeScalarSourceKind, int]] = {}
-    _record_tensor_meta_symbol_sources(symbol_sources, func, public_param_names)
-    _record_buffer_symbol_sources(symbol_sources, func, public_arg_count)
+    # Match MakePackedAPI: MeshTensor callers supply a rank-local tensor.
+    # A global or core-local view could bind m to ceildiv(m, world_size).
+    tensor_meta = func.attrs.get("tensor_meta", {}) if func.attrs else {}
+    for index, name in enumerate(public_param_names):
+        param = func.params[index]
+        if name in tensor_meta:
+            meta = tensor_meta[name]
+            shape = meta.get("rank_shape", meta.get("global_shape", ()))
+            strides = meta.get("rank_strides", meta.get("global_strides", ()))
+        elif param in func.buffer_map:
+            buffer = func.buffer_map[param]
+            shape, strides = buffer.shape, buffer.strides
+        else:
+            continue
+        for dim, expr in enumerate(shape):
+            if isinstance(expr, tir.Var) and (expr.name not in symbol_sources or symbol_sources[expr.name][1] == "stride"):
+                symbol_sources[expr.name] = (index, "shape", dim)
+        for dim, expr in enumerate(strides if strides is not None else ()):
+            if isinstance(expr, tir.Var):
+                symbol_sources.setdefault(expr.name, (index, "stride", dim))
     return symbol_sources
-
-
-def _record_tensor_meta_symbol_sources(
-    symbol_sources: dict[str, tuple[int, RuntimeScalarSourceKind, int]],
-    func: tir.PrimFunc,
-    tensor_names: Sequence[str],
-) -> None:
-    if func.attrs is None:
-        return
-    tensor_meta = func.attrs.get("tensor_meta")
-    if tensor_meta is None:
-        return
-
-    for tensor_index, tensor_name in enumerate(tensor_names):
-        if tensor_name not in tensor_meta:
-            continue
-        meta = tensor_meta[tensor_name]
-        for dim_index, expr in enumerate(meta.get("global_shape", [])):
-            _record_symbol_source(symbol_sources, expr, (tensor_index, "shape", dim_index))
-        for dim_index, expr in enumerate(meta.get("global_strides", [])):
-            _record_symbol_source(symbol_sources, expr, (tensor_index, "stride", dim_index))
-
-
-def _record_buffer_symbol_sources(
-    symbol_sources: dict[str, tuple[int, RuntimeScalarSourceKind, int]],
-    func: tir.PrimFunc,
-    public_arg_count: int,
-) -> None:
-    for tensor_index, param in enumerate(func.params[:public_arg_count]):
-        if param not in func.buffer_map:
-            continue
-        buffer = func.buffer_map[param]
-        for dim_index, expr in enumerate(buffer.shape):
-            _record_symbol_source(symbol_sources, expr, (tensor_index, "shape", dim_index))
-        if buffer.strides is None:
-            continue
-        for dim_index, expr in enumerate(buffer.strides):
-            _record_symbol_source(symbol_sources, expr, (tensor_index, "stride", dim_index))
-
-
-def _record_symbol_source(
-    symbol_sources: dict[str, tuple[int, RuntimeScalarSourceKind, int]],
-    expr: Any,
-    source: tuple[int, RuntimeScalarSourceKind, int],
-) -> None:
-    if isinstance(expr, tir.Var):
-        symbol_sources.setdefault(expr.name, source)
 
 
 def _build_runtime_scalars(

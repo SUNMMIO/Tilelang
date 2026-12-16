@@ -13,7 +13,7 @@ from tilelang.engine.param import KernelParam
 from tilelang.jit.adapter.base import BaseKernelAdapter
 from tilelang.utils.target import determine_target, target_is_sunmmio
 
-from .abi import RuntimeScalarSourceKind, SunmmioKernelABI, _require_primary_prim_func
+from .abi import RuntimeScalarSourceKind, SunmmioKernelABI, _require_primary_prim_func, resolve_dimension
 from .libgen import (
     SunmmioKernelArtifact,
     SunmmioLibraryGenerator,
@@ -302,7 +302,10 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
                 raise RuntimeError("Sunmmio tensor validation requires Sunsim CommGroup tensor allocation records.")
             tensor_ids = {id(tensor) for tensor in tensors}
 
+        func = _require_primary_prim_func(self.ir_module)
+        tensor_meta = func.attrs.get("tensor_meta", {}) if func.attrs else {}
         device_args = []
+        rank_bindings = []
         for rank, values in enumerate(rank_args):
             args = list(values)
             args.insert(rank_index, rank)
@@ -321,18 +324,57 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
                         f"Sunmmio chip {rank} argument {index} must belong to the launch CommGroup. "
                         f"Allocate it with group[{rank}].global_tensor."
                     )
-            device_args.append(self.abi.materialize_runtime_args(args, self._resolve_sunsim_marker_dim))
+            runtime_args = self.abi.materialize_runtime_args(args, self._resolve_sunsim_marker_dim)
+            device_args.append(runtime_args)
+            rank_bindings.append(self._bind_rank_shapes(rank, tensor_meta, args, runtime_args))
 
-        for index in self.abi.peer_writable_dram_indices:
+        for target in self.abi.peer_writable_dram:
+            index = target.index
+            name = self.abi.device_param_names[index]
             addresses = [args[index].addr for args in device_args]
             if len(set(addresses)) != 1:
-                name = self.abi.device_param_names[index]
                 rank_addresses = ", ".join(f"rank {rank}={addr:#x}" for rank, addr in enumerate(addresses))
                 raise ValueError(
                     f"Sunmmio remote-writable DRAM argument {name!r} must use the same address on every rank. Got {rank_addresses}."
                 )
 
+            # Each sender computes the peer address using its own launch
+            # scalars. Every potential receiver must cover the largest span.
+            required = max(target.required_bytes(bindings) for bindings in rank_bindings)
+            for rank, args in enumerate(device_args):
+                tensor = args[index]
+                label = f"Sunmmio rank {rank} remote-writable DRAM argument {name!r}"
+                dtype = getattr(tensor, "dtype", None)
+                if str(dtype) != target.dtype:
+                    raise TypeError(f"{label} requires dtype {target.dtype}, got {dtype}.")
+                capacity = getattr(tensor, "local_bytes", None)
+                if capacity is None or capacity < required:
+                    raise ValueError(f"{label} requires at least {required} bytes per core, got {capacity}.")
+
         return device_args
+
+    def _bind_rank_shapes(self, rank: int, tensor_meta: Any, args: Sequence[Any], runtime_args: Sequence[Any]) -> dict[str, Any]:
+        # CommGroup bypasses the host packed API. Validate the same dynamic
+        # dimensions, even if a scalar was projected out of the device ABI.
+        bindings = dict(zip(self.abi.device_param_names, runtime_args, strict=True))
+        dimensions = []
+        for index, name in enumerate(self.abi.public_param_names):
+            if name not in tensor_meta:
+                bindings.setdefault(name, args[index])
+                continue
+            for dim, expr in enumerate(tensor_meta[name].get("rank_shape", ())):
+                if isinstance(expr, tir.IntImm):
+                    continue
+                actual = self._resolve_sunsim_marker_dim(args[index], "shape", dim)
+                if isinstance(expr, tir.Var):
+                    bindings.setdefault(expr.name, actual)
+                dimensions.append((name, dim, expr, actual))
+
+        for name, dim, expr, actual in dimensions:
+            expected = resolve_dimension(expr, bindings)
+            if actual != expected:
+                raise ValueError(f"Sunmmio rank {rank} argument {name!r} shape[{dim}] must be {expected}, got {actual}.")
+        return bindings
 
     @staticmethod
     def _stage_sucomm_heaps(group, sunsim) -> list[int]:

@@ -1980,6 +1980,22 @@ private:
   ExpectedFinalBounds memory_bounds_;
 };
 
+// Explicit unrolling can reuse a whole Evaluate subtree. Queue analysis,
+// expected-value accounting and batch emission key their results by CallNode,
+// so each static occurrence of a dist operation needs its own identity.
+// Keep the arguments (in particular signal and buffer identities) shared.
+class DistCallUniquifier final : public StmtExprMutator {
+  PrimExpr VisitExpr_(const CallNode *op) final {
+    PrimExpr expr = StmtExprMutator::VisitExpr_(op);
+    if (IsLeafDistOp(op) && !seen_.insert(op).second && expr.get() == op) {
+      return Call(op->dtype, op->op, op->args, op->annotations, op->span);
+    }
+    return expr;
+  }
+
+  std::unordered_set<const CallNode *> seen_;
+};
+
 PrimFunc Run(PrimFunc func) {
   if (!IsMultiRank(func)) {
     return func;
@@ -1988,6 +2004,7 @@ PrimFunc Run(PrimFunc func) {
   if (!detector.Detect(func->body)) {
     return func;
   }
+  func.CopyOnWrite()->body = DistCallUniquifier()(func->body);
   DistQueueValidator::Result queue = DistQueueValidator::Validate(func);
   // Inject at the recorded nodes before signal lowering rebuilds the tree.
   if (!queue.returns_needing_wait.empty() ||

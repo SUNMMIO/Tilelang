@@ -20,6 +20,7 @@ from tilelang.jit.adapter.sunmmio import (
     SunmmioSunsimLibraryGenerator,
 )
 from tilelang.jit.adapter.sunmmio import libgen as sunmmio_libgen
+from tilelang.jit.adapter.sunmmio.abi import SunmmioDramRequirement
 from tilelang.jit.adapter.sunmmio.libgen import (
     NpuirTools,
     SunmmioKernelArtifact,
@@ -28,6 +29,7 @@ from tilelang.jit.adapter.sunmmio.libgen import (
 from tilelang.jit.adapter.sunmmio.host_wrapper import SunmmioSuDeckSourceWrapper
 from tilelang.jit.execution_backend import allowed_backends_for_target, resolve_execution_backend
 from tilelang.layout import make_row_major, make_zz_layout
+from tilelang.layout.cute_layout import CuteLayout
 from tilelang.utils.target import determine_target, target_is_sunmmio
 
 
@@ -146,6 +148,37 @@ def test_projected_public_args_keep_hidden_tensor_index_and_rank():
         data["device_param_names"] = names
         with pytest.raises(ValueError):
             SunmmioKernelABI.from_json_dict(data)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_remote_dram_abi_preserves_strided_footprint(dynamic):
+    rows = tvm.tir.Var("m", "int32") if dynamic else 3
+    buffer = tvm.tir.decl_buffer((rows, 4), "int32", elem_offset=3)
+    layout = CuteLayout([rows, 4], [rows, 4], [256, 1], [1, 1])
+    target = SunmmioDramRequirement.from_buffer(0, buffer, layout._inner)
+    abi = SunmmioKernelABI(
+        kernel_name="main",
+        public_arg_count=3,
+        public_param_names=("rank", "m", "dst"),
+        device_param_names=("dst", "rank", "m"),
+        device_param_dtypes=("handle", "int32", "int32"),
+        runtime_scalars=(),
+        requires_sucomm=True,
+        peer_writable_dram=(target,),
+    )
+    metadata = json.loads(json.dumps(abi.to_json_dict()))
+    restored = SunmmioKernelABI.from_json_dict(metadata)
+    assert restored == abi
+    requirement = restored.peer_writable_dram[0]
+    assert requirement.required_bytes({"m": 3}) == (3 + 2 * 256 + 4) * 4
+    if dynamic:
+        assert requirement.required_bytes({"m": 7}) == (3 + 6 * 256 + 4) * 4
+        with pytest.raises(ValueError, match="missing scalar"):
+            requirement.required_bytes({})
+    metadata["peer_writable_dram_indices"] = [0]
+    del metadata["peer_writable_dram"]
+    with pytest.raises(ValueError, match="missing required field.*peer_writable_dram"):
+        SunmmioKernelABI.from_json_dict(metadata)
 
 
 def test_sunmmio_abi_reorders_public_args_to_device_order():

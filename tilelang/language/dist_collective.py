@@ -198,8 +198,10 @@ def all_to_all(
     Pass exactly one of ``signal`` or ``signals``. SignalList mode returns a
     DistCompletion with one member per source endpoint (Rank-major for ROW).
     Local-Rank slots are handled by local transfers and have no pending remote
-    notification. Use ``wait_all(completion)`` or ``wait_any(completion)`` for
-    receiver completion, and ``wait()`` for sender completion before reuse.
+    notification. Submit queued sends with ``submit=True`` or ``T.dist.submit()``.
+    The compiler inserts sender waits before buffer reuse. On the receiver,
+    use ``wait_signal(signal)`` for one signal or ``wait_all(completion)`` /
+    ``wait_any(completion)`` for a SignalList.
     """
 
     if group is not None:
