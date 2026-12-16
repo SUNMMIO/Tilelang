@@ -541,6 +541,97 @@ std::optional<int> GetInteriorAxisAnnotation(const ForNode *loop) {
   return static_cast<int>(Downcast<Integer>((*axis_it).second)->value);
 }
 
+// Only accept direct, one-to-one RSRAM accesses. A Select evaluates both
+// values, including lanes that did not execute the original branch.
+bool IsDirectTileAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
+                        const std::vector<const ForNode *> &axes) {
+  if (!IsRsramScope(buffer.scope()) || indices.size() != axes.size() ||
+      buffer->shape.size() != axes.size() || axes.empty() ||
+      !buffer->strides.empty() || !is_zero(buffer->elem_offset))
+    return false;
+  for (size_t i = 0; i < axes.size(); ++i) {
+    auto extent = GetStaticLoopExtent(axes[i]);
+    auto size = TryGetIntImm(buffer->shape[i]);
+    if (!extent || !size || *extent > *size || !is_zero(axes[i]->min) ||
+        !indices[i].same_as(axes[i]->loop_var))
+      return false;
+  }
+  return true;
+}
+
+// A preceding unconditional full-tile write in this sequence dominates the
+// conditional store. Do not infer initialization from writes inside branches.
+bool HasFullTileWrite(const SeqStmtNode *sequence, const ForNode *root,
+                      const Buffer &buffer) {
+  if (!sequence)
+    return false;
+  bool initialized = false;
+  for (const Stmt &stmt : sequence->seq) {
+    if (stmt.get() == root)
+      return initialized;
+    if (initialized)
+      continue;
+    if (auto *eval = stmt.as<EvaluateNode>()) {
+      auto *call = eval->value.as<CallNode>();
+      if (call && call->op.same_as(tl::dma_copy())) {
+        auto dst = tl::NormalizeToBufferRegion(call->args[1]);
+        if (dst->buffer.same_as(buffer) &&
+            dst->region.size() == buffer->shape.size()) {
+          bool full = true;
+          for (size_t i = 0; i < dst->region.size(); ++i)
+            full &= is_zero(dst->region[i]->min) &&
+                    StructuralEqual()(dst->region[i]->extent, buffer->shape[i]);
+          initialized |= full;
+        }
+      }
+      continue;
+    }
+    auto *loop = stmt.as<ForNode>();
+    if (!loop || !loop->annotations.count(tl::attr::kTileDomain))
+      continue;
+    auto chain = CollectLinearForChain(loop);
+    std::vector<const ForNode *> axes;
+    for (auto *axis : chain) {
+      if (GetInteriorAxisAnnotation(axis))
+        axes.push_back(axis);
+    }
+    if (axes.size() != buffer->shape.size())
+      continue;
+    const Stmt &body = chain.back()->body;
+    auto *seq = body.as<SeqStmtNode>();
+    if (seq && seq->seq.empty())
+      continue;
+    auto *store = (seq ? seq->seq[0] : body).as<BufferStoreNode>();
+    if (!store || !store->buffer.same_as(buffer) ||
+        store->predicate.defined() ||
+        !IsDirectTileAccess(buffer, store->indices, axes))
+      continue;
+    bool full =
+        std::all_of(chain.begin(), chain.end(), [](const ForNode *axis) {
+          return GetStaticLoopExtent(axis).value_or(0) > 0;
+        });
+    for (size_t i = 0; i < axes.size(); ++i)
+      full &= GetStaticLoopExtent(axes[i]) == TryGetIntImm(buffer->shape[i]);
+    initialized |= full;
+  }
+  return false;
+}
+
+bool UsesTileValue(const PrimExpr &expr, const TileBlockState &state) {
+  bool found = false;
+  tir::PostOrderVisit(expr, [&](const ObjectRef &obj) {
+    if (auto *v = obj.as<VarNode>()) {
+      auto it = state.let_values.find(v);
+      found |= (state.interior_axis0_loop &&
+                v == state.interior_axis0_loop->loop_var.get()) ||
+               (state.interior_axis1_loop &&
+                v == state.interior_axis1_loop->loop_var.get()) ||
+               (it != state.let_values.end() && IsTileLike(it->second));
+    }
+  });
+  return found;
+}
+
 std::optional<TiledIndexMatch>
 MatchTiledIndex(const PrimExpr &index, const Var &exec, const Var &interior,
                 int64_t tile_extent, bool allow_standalone_interior,
@@ -730,13 +821,16 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         << "Reduce tiles scope is missing interior axis 0 loop";
     scope.tile_block_body = tile_scope_stmt;
   } else if (const auto *ifs = tile_scope_stmt.as<IfThenElseNode>()) {
+    if (!ifs->else_case.defined())
+      UnsupportedStmt(
+          ifs,
+          "T.Tiles cannot lower a one-sided guard around an interior loop");
     // This wrapper is decomposed into the full-tile and tail-tile paths below,
     // so it never enters lower_stmt itself.
     MarkVisitedNodeType(ifs->GetTypeKey());
     scope.tail_predicate = ifs->condition;
     scope.full_tile_body = ifs->then_case;
-    scope.tail_tile_body =
-        ifs->else_case.defined() ? ifs->else_case.value() : Stmt();
+    scope.tail_tile_body = ifs->else_case.value();
     auto full_loops = FindInteriorLoops(scope.full_tile_body);
     scope.interior_axis0_loop = full_loops.first;
     scope.interior_axis1_loop = full_loops.second;
@@ -4427,6 +4521,91 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
                     "select/cast/constants and selected unary math calls");
   };
 
+  auto convert_tile_if = [&](const IfThenElseNode *ifs,
+                             TileBlockState *state) -> Stmt {
+    auto *store = ifs->then_case.as<BufferStoreNode>();
+    if (!store || scope.is_reduce_scope)
+      UnsupportedStmt(ifs, "T.Tiles elementwise if requires a single "
+                           "buffer store per branch");
+    std::vector<const ForNode *> axes;
+    for (auto *loop : {state->interior_axis0_loop, state->interior_axis1_loop})
+      if (loop)
+        axes.push_back(loop);
+    auto direct = [&](const Buffer &buffer, const Array<PrimExpr> &indices) {
+      return IsDirectTileAccess(buffer, indices, axes) &&
+             !LookupBuffer(buffer).is_external &&
+             !dist_destinations_.count(buffer->data.get());
+    };
+    if (!direct(store->buffer, store->indices))
+      UnsupportedStmt(ifs, "T.Tiles elementwise if requires a private, "
+                           "directly indexed RSRAM tile");
+    // emit_select picks its index width from the value dtype. Never
+    // silently narrow a dynamic i32 limit to a 16-bit mask operand.
+    if (store->buffer->dtype.bits() != 32)
+      UnsupportedStmt(ifs,
+                      "T.Tiles elementwise if requires a 32-bit destination");
+    PrimExpr cond = ifs->condition, other, scalar;
+    if (ifs->else_case.defined()) {
+      auto *alt = ifs->else_case.value().as<BufferStoreNode>();
+      if (!alt || !alt->buffer.same_as(store->buffer) ||
+          !StructuralEqual()(alt->indices, store->indices) ||
+          !StructuralEqual()(alt->predicate, store->predicate))
+        UnsupportedStmt(ifs, "T.Tiles elementwise if/else requires stores "
+                             "to the same address with the same predicate");
+      other = alt->value;
+    } else {
+      other = BufferLoad(store->buffer, store->indices);
+      // Keep a uniform guard scalar instead of mixing it with a tile mask.
+      if (auto *both = cond.as<AndNode>();
+          both && !UsesTileValue(both->a, *state)) {
+        MarkVisitedExprRoot(cond);
+        scalar = both->a;
+        cond = both->b;
+      }
+    }
+    // SUVM logical mask operations require two tile masks. Do not silently
+    // broadcast a scalar operand in a remaining mixed condition.
+    tir::PostOrderVisit(cond, [&](const ObjectRef &obj) {
+      auto check = [&](const PrimExpr &lhs, const PrimExpr &rhs) {
+        if (UsesTileValue(lhs, *state) != UsesTileValue(rhs, *state))
+          UnsupportedStmt(ifs, "T.Tiles mixed conditions require a leading "
+                               "scalar guard and a single store without else");
+      };
+      if (auto *both = obj.as<AndNode>())
+        check(both->a, both->b);
+      if (auto *either = obj.as<OrNode>())
+        check(either->a, either->b);
+    });
+    // Both Select values are eager. Reject speculative accesses whose
+    // address, initialization or arithmetic safety is unknown.
+    for (const auto &value : {cond, store->value, other}) {
+      tir::PostOrderVisit(value, [&](const ObjectRef &obj) {
+        if (const auto *expr = obj.as<PrimExprNode>();
+            expr && !expr->dtype.is_handle() && expr->dtype.bits() > 32)
+          UnsupportedStmt(
+              ifs, "T.Tiles elementwise if cannot narrow a wide tile operand");
+        if (auto *load = obj.as<BufferLoadNode>()) {
+          if (!direct(load->buffer, load->indices) ||
+              !HasFullTileWrite(enclosing_sequence_, op, load->buffer))
+            UnsupportedStmt(ifs, "T.Tiles elementwise if requires initialized, "
+                                 "directly indexed RSRAM reads");
+        } else if (obj.as<CallNode>() || obj.as<DivNode>() ||
+                   obj.as<ModNode>() || obj.as<FloorDivNode>() ||
+                   obj.as<FloorModNode>()) {
+          UnsupportedStmt(
+              ifs,
+              "T.Tiles elementwise if cannot safely evaluate both branches");
+        }
+      });
+    }
+    Stmt selected =
+        BufferStore(store->buffer, Select(cond, store->value, other),
+                    store->indices, store->predicate, store->span);
+    if (scalar.defined())
+      selected = IfThenElse(scalar, selected, Stmt(), ifs->span);
+    return selected;
+  };
+
   lower_stmt = [&](const Stmt &stmt, TileBlockState *state) {
     MarkVisitedNodeType(stmt->GetTypeKey());
     if (const auto *seq = stmt.as<SeqStmtNode>()) {
@@ -4468,6 +4647,10 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       return;
     }
     if (const auto *ifs = stmt.as<IfThenElseNode>()) {
+      if (UsesTileValue(ifs->condition, *state)) {
+        lower_stmt(convert_tile_if(ifs, state), state);
+        return;
+      }
       SunMMIOType bool_ty{SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
       SunMMIOValue cond =
           EnsureType(EvalExpr(ifs->condition), bool_ty, DataType::Bool());
@@ -5056,6 +5239,9 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       return;
     }
     if (const auto *ifs = stmt.as<IfThenElseNode>()) {
+      if (UsesTileValue(ifs->condition, *state))
+        UnsupportedStmt(ifs,
+                        "T.Tiles elementwise if is unsupported in a reduction");
       SunMMIOType bool_ty{SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
       SunMMIOValue cond =
           EnsureType(EvalExpr(ifs->condition), bool_ty, DataType::Bool());

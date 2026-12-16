@@ -960,9 +960,11 @@ CodeGenTileLangSunMMIO::MapBufferType(const tir::Buffer &buffer) const {
 }
 
 void CodeGenTileLangSunMMIO::VisitStmt_(const tir::SeqStmtNode *op) {
+  auto *outer = std::exchange(enclosing_sequence_, op);
   for (const Stmt &stmt : op->seq) {
     VisitStmtTracked(stmt);
   }
+  enclosing_sequence_ = outer;
 }
 
 SunMMIOValue CodeGenTileLangSunMMIO::EmitConstIndex(int64_t v) {

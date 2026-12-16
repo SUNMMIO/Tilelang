@@ -589,6 +589,7 @@ private:
   std::unique_ptr<SunMMIOBuilder> builder_;
   tvm::Target target_;
   bool initialized_{false};
+  const tir::SeqStmtNode *enclosing_sequence_{nullptr};
   int ssa_counter_{0};
 
   std::unordered_map<const tir::VarNode *, SunMMIOValue> var_table_;
