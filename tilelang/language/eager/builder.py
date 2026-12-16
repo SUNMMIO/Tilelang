@@ -30,6 +30,7 @@ try:
 except ImportError:  # Python < 3.11 for Self, < 3.10 for ParamSpec
     from typing_extensions import ParamSpec, Self
 from .. import dtypes as dt
+from ..mesh_symbols import _is_mesh_symbol
 from ..mesh_tensor import MeshTensorValue, TensorWithMeta, _unwrap_mesh_tensor
 from . import utils
 from tilelang.jit.exceptions import JITNoBuilderError, EagerJITBuildError
@@ -539,10 +540,11 @@ class Builder(BaseBuilder):
         if isinstance(value, MeshTensorValue):
             return value
         if isinstance(value, (Var, Buffer)):
-            # Bind TVM Var/Buffer names and also record scope so reusing the same
-            # Python name (e.g., loop vars like `i`) across different for-frames
-            # works without triggering out-of-scope errors.
-            IRBuilder.name(name, value)
+            # IRBuilder.name mutates the object, so a local alias must not
+            # rename mesh symbols shared by other PrimFuncs.
+            if not _is_mesh_symbol(value):
+                IRBuilder.name(name, value)
+            # Track the local binding's scope even for shared symbols.
             if name != "_":
                 frame = self.find_frame_idx(TIR_VAR_SCOPE_FRAME)
                 assert frame is not None, f"Variable `{name}` is not defined inside any control flow."
@@ -608,7 +610,8 @@ class Builder(BaseBuilder):
         elif isinstance(value, MeshTensorValue):
             return value
         elif isinstance(value, (Buffer, tir.IterVar, tir.Var)):
-            IRBuilder.name(name, value)
+            if not _is_mesh_symbol(value):
+                IRBuilder.name(name, value)
             return value
         elif isinstance(value, (PrimExpr, BufferRegion)):
             frame = tir.LetStmt(value)
