@@ -48,6 +48,10 @@ kernel factory 留在所属功能文件中，测试文件之间不相互导入�
 消费式 `T.dist.wait_any` 的调用链须位于 kernel 或 `@T.macro` 中。需要按条件等待时，在显式 `if T.dist.has_pending(c)` 分支中取得成员，再将索引传给普通 Python helper。
 [路由与惰性宏测试](../codegen/test_dist_semantics_opt_validate.py) · [循环边界测试](../codegen/test_dist_audit_kernel_opt_validate.py)
 
+ROW 域 `all_to_allv` 要求同列每条有向边的计数配对。发送核按目标 Rank 和行查 `send_counts`，接收核按来源 Rank 和行查 `recv_counts`。
+正计数搬运整槽，零计数保留目标原值。同 Rank 跨行传输只按计数选择数据收发，整列仍须按相同顺序执行屏障。只有活跃的远端来源进入完成集合。
+[收发掩码与外层分支测试](test_dist_collective_alltoallv.py) · [两轮槽位复用数值测试](../jit/test_row_alltoallv.py)
+
 发送侧用 `T.dist.submit()` 提交队列，或在空队列上用 `T.dist.put(..., submit=True)` 提交单次发送。
 编译器在已提交发送的源缓冲区可能被覆盖或释放前插入发送完成等待。接收侧在读取目标缓冲区前使用 `T.dist.wait_signal()`。
 [提交与发送源保护测试](test_dist_submit.py)

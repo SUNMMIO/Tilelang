@@ -512,10 +512,13 @@ def test_lower_dist_collectives_emits_count_guarded_fixed_rank_routes():
 def test_lower_dist_collectives_keeps_row_payload_regions_static():
     func = alltoallv_row_kernel_factory.get_tir(world_size=2)
     lowered = lower_collectives(func)
-    src_region_lines = [line for line in lowered.script().splitlines() if "T.region(src[" in line]
-
-    assert src_region_lines
-    assert all("send_counts" not in line.split("T.dist_signal_group_route", 1)[0] for line in src_region_lines)
+    puts = collect_calls(lowered, "tl.tileop.dist_put")
+    assert len(puts) == 8
+    for put in puts:
+        for region in put.args[:2]:
+            assert all(isinstance(extent, tvm.tir.IntImm) for extent in region.args[2:])
+    assert len(collect_calls(lowered, "tl.dist_local_row_route")) == 4
+    assert len(collect_calls(lowered, "tl.dist_signal_group_route")) == 4
 
 
 def test_alltoallv_auto_group_prefers_increment_flagreg_when_it_fits():
@@ -601,12 +604,41 @@ def test_alltoallv_single_signal_uses_inc_and_reaches_regular_wait_leaf():
     assert "pending_count" not in injected_script
 
 
-def test_alltoallv_single_signal_row_checks_local_barrier_participation():
-    func = alltoallv_single_signal_row_kernel_factory.get_tir(world_size=2)
-    # Each origin owns its count. A local cross-row transfer cannot
-    # put the two-party barrier under each row's independent count load.
-    with pytest.raises(tvm.error.InternalError, match="local cross-row barrier"):
-        lower_to_device_tir(func)
+@pytest.mark.parametrize("wait_mode", ["single", "any", "all"])
+def test_row_alltoallv_keeps_barriers_independent_of_counts(wait_mode):
+    if wait_mode == "single":
+        func = alltoallv_single_signal_row_kernel_factory.get_tir(world_size=2)
+    else:
+        kind = T.dist.SignalKind.SRAM_FLAGREG_VALUE if wait_mode == "all" else None
+        func = alltoallv_row_kernel_factory.get_tir(wait_mode=wait_mode, signal_kind=kind, world_size=2)
+    result = lower_to_device_tir(func, capture_passes="tl.LowerTileOp")
+    lowered = result.pass_snapshot("tl.LowerTileOp").mod
+    assert not collect_calls(lowered, "tl.dist_local_row_route")
+    # Each local directed edge uses the destination row to index the
+    # sender's counts, and the source row to index the receiver's counts.
+    hops = [c for c in collect_calls(lowered, "tl.broadcast_") if c.args[1].args[0].buffer.name == "dst"]
+    assert len(hops) == 12
+
+    def descendants(root, node_type):
+        nodes = []
+        tvm.tir.stmt_functor.post_order_visit(root, lambda n: nodes.append(n) if isinstance(n, node_type) else None)
+        return nodes
+
+    for hop in hops:
+        dst_row = int(hop.args[0].args[0].indices[1])
+        src_row = int(hop.args[1].args[0].indices[1])
+        assert src_row != dst_row
+        assert int(hop.args[6]) == 0b1111
+        for mask, name, row in ((hop.args[3], "send_counts", dst_row), (hop.args[4], "recv_counts", src_row)):
+            assert isinstance(mask, tvm.tir.Select) and int(mask.false_value) == 0
+            (count,) = descendants(mask.condition, tvm.tir.BufferLoad)
+            assert count.buffer.name == name and int(count.indices[1]) == row
+    for branch in collect_nodes(lowered, tvm.tir.IfThenElse):
+        nested = descendants(branch, tvm.tir.Call)
+        assert not any(n.same_as(hop) for n in nested for hop in hops)
+    assert len(collect_calls(result.device_mod, "tl.dist_put_")) == 16
+    wait = "tl.dist_wait_signal_" if wait_mode == "single" else "tl.dist_wait_any_"
+    assert collect_calls(result.device_mod, wait)
 
 
 def test_alltoallv_single_signal_infers_dram_increment_kind():
@@ -745,23 +777,25 @@ def test_alltoallv_supports_all_p2p_scope_combinations():
     assert device_script.count('"dram_flagreg_inc"') >= 2
 
 
-def test_alltoallv_row_wait_any_checks_local_barrier_participation():
-    func = alltoallv_row_kernel_factory.get_tir(wait_mode="any", world_size=2)
-    # Each origin owns its count. A local cross-row transfer cannot
-    # put the two-party barrier under each row's independent count load.
-    with pytest.raises(tvm.error.InternalError, match="local cross-row barrier"):
-        lower_to_device_tir(func)
+def test_row_alltoallv_rejects_nonuniform_enclosing_branch():
+    @tilelang.jit(target="sunmmio")
+    def guarded(world_size: int = 2):
+        @T.prim_func
+        def main(rank_id: T.dist.RankId):
+            with T.Kernel() as core:
+                shape = (world_size, 4, 32, 32)
+                src = T.alloc_shared(shape, T.float32)
+                dst = T.alloc_shared(shape, T.float32)
+                counts = T.alloc_shared((world_size, 4), T.int32)
+                signal = T.dist.signal()
+                if core // 4 == 0:
+                    T.dist.all_to_allv(src, dst, send_counts=counts, recv_counts=counts, signal=signal, domain="row", submit=True)
+                    T.dist.wait_signal(signal)
 
+        return main
 
-def test_alltoallv_row_value_group_checks_local_barrier_participation():
-    func = alltoallv_row_kernel_factory.get_tir(
-        signal_kind=T.dist.SignalKind.SRAM_FLAGREG_VALUE,
-        world_size=2,
-    )
-    # Each origin owns its count. A local cross-row transfer cannot
-    # put the two-party barrier under each row's independent count load.
     with pytest.raises(tvm.error.InternalError, match="local cross-row barrier"):
-        lower_to_device_tir(func)
+        lower_to_device_tir(guarded.get_tir())
 
 
 def test_alltoallv_rejects_count_shape_mismatch():

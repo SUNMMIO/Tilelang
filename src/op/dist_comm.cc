@@ -40,6 +40,8 @@ TIR_DEFINE_DIST_BUILTIN(dist_signal_ref, "tl.dist_signal_ref",
                         "dist_signal_ref", 2, kPure);
 TIR_DEFINE_DIST_BUILTIN(dist_signal_route, "tl.dist_signal_route",
                         "dist_signal_route", 2, kPure);
+TIR_DEFINE_DIST_BUILTIN(dist_local_row_route, "tl.dist_local_row_route",
+                        "dist_local_row_route", 2, kPure);
 TIR_DEFINE_DIST_BUILTIN(dist_signal_group_route, "tl.dist_signal_group_route",
                         "dist_signal_group_route", 4, kPure);
 TIR_DEFINE_DIST_BUILTIN(dist_barrier, "tl.dist_barrier", "dist_barrier", 2,

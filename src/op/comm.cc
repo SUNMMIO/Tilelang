@@ -429,6 +429,8 @@ TIR_REGISTER_TL_TILE_OP(BroadcastOp, comm_broadcast)
                                Integer(CallEffectKind::kOpaque));
 
 PutOp::PutOp(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
+  ICHECK(args.size() == 5 ||
+         (args.size() == 7 && annotations.count(kCommDistLocalRouteAttr)));
   ObjectPtr<PutOpNode> node = tvm::ffi::make_object<PutOpNode>();
   node->src_expr = args[0];
   node->dst_expr = args[1];
@@ -455,6 +457,11 @@ PutOp::PutOp(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
     node->validated_recv_mask = Downcast<PrimExpr>(recv_mask.value());
   }
   node->dist_local_route = annotations.count(kCommDistLocalRouteAttr) != 0;
+  if (args.size() == 7) {
+    ICHECK(args[5].dtype().is_bool() && args[6].dtype().is_bool());
+    node->send_enable = args[5];
+    node->recv_enable = args[6];
+  }
   data_ = std::move(node);
 }
 
@@ -556,6 +563,12 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
       masks.lane = MakeLocalSingleBit(analyzer->Simplify(
           PhysicalLaneIndex(bcast_src_core, direction, mesh_ncol)));
     }
+    if (send_enable.defined()) {
+      // Each side reads its own count. Even an empty slot participates in
+      // all three barriers with zero send and receive masks.
+      masks.send = Select(send_enable, masks.send, I64Imm(0));
+      masks.recv = Select(recv_enable, masks.recv, I64Imm(0));
+    }
     Array<PrimExpr> args;
     // All cores on the physical line configure and submit the link, even
     // when only one source and one destination carry payload.
@@ -570,6 +583,8 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
       annotations.Set(kCommBarrierMaskAttr,
                       analyzer->Simplify(validated_barrier_mask));
     } else if (dist_local_route) {
+      // A ROW slot may include a capacity axis in addition to its tile.
+      annotations.Set(kAttrAllowRank3Multicast, Bool(true));
       // Each routed hop is uniform along its line. Derive the global mask
       // from the current core so consecutive hops reuse the same barrier.
       PrimExpr columns = I64Imm(mesh_ncol);
@@ -668,7 +683,7 @@ Stmt PutOpNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
 }
 
 TIR_REGISTER_TL_TILE_OP(PutOp, comm_put)
-    .set_num_inputs(5)
+    .set_num_inputs(-1)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque));
 

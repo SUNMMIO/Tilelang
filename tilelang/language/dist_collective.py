@@ -331,7 +331,17 @@ def all_to_allv(
     group=None,
     submit: bool = False,
 ):
-    """Enqueue a fixed-capacity exchange; SignalList mode returns a completion."""
+    """Enqueue a fixed-capacity exchange. SignalList mode returns a completion.
+
+    A positive count transfers the entire slot. A zero count leaves the
+    destination unchanged. Callers must supply matching counts at both ends.
+    In the ROW domain, for each column, send_counts[dst_rank, dst_row] on
+    the sender must match recv_counts[src_rank, src_row] on the receiver.
+    This includes same-rank traffic. There is no runtime count handshake.
+
+    All rows in a column must execute the same collective sequence, even
+    for empty slots. Only active remote sources contribute to completion.
+    """
 
     if group is not None:
         raise NotImplementedError("T.dist.all_to_allv group is reserved for future subgroup support")

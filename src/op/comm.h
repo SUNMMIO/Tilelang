@@ -104,6 +104,7 @@ public:
   PrimExpr src_core, dst_core;
   PrimExpr validated_barrier_mask;
   PrimExpr validated_recv_mask;
+  PrimExpr send_enable, recv_enable;
   IntImm size;
   int validated_direction = -1;
   bool dist_local_route = false;
@@ -121,6 +122,8 @@ public:
         .def_ro("dst_core", &PutOpNode::dst_core)
         .def_ro("validated_barrier_mask", &PutOpNode::validated_barrier_mask)
         .def_ro("validated_recv_mask", &PutOpNode::validated_recv_mask)
+        .def_ro("send_enable", &PutOpNode::send_enable)
+        .def_ro("recv_enable", &PutOpNode::recv_enable)
         .def_ro("size", &PutOpNode::size)
         .def_ro("validated_direction", &PutOpNode::validated_direction)
         .def_ro("dist_local_route", &PutOpNode::dist_local_route);

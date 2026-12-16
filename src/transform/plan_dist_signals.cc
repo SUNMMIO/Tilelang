@@ -247,8 +247,16 @@ private:
   void VisitExpr_(const CallNode *call) final {
     if (call->op.same_as(DistPutOp::Get())) {
       ICHECK_EQ(call->args.size(), 6U);
-      RegisterUse(call->args[4], NormalizeToBufferRegion(call->args[1]),
-                  "T.dist.put");
+      const auto *route = call->args[4].as<CallNode>();
+      if (route && route->op.same_as(dist_local_row_route())) {
+        ICHECK(call->annotations.count(kDistCompilerRegionAttr));
+        ICHECK_EQ(route->args.size(), 2U);
+        ICHECK(route->args[0].dtype().is_bool() &&
+               route->args[1].dtype().is_bool());
+      } else {
+        RegisterUse(call->args[4], NormalizeToBufferRegion(call->args[1]),
+                    "T.dist.put");
+      }
     } else if (call->op.same_as(dist_wait_signal())) {
       ICHECK_EQ(call->args.size(), 1U);
       RegisterSignalWait(call->args[0], "T.dist.wait_signal");
@@ -873,6 +881,8 @@ private:
           << "T.dist.put_signal only supports a remote peer Rank; source Rank "
           << src_rank << " targets itself";
       if (dst_row_value != src_row) {
+        // Local row masks gate data, not participation. Still prove all
+        // enclosing branches and loop bounds uniform across the line.
         PrimExpr control = predicate_;
         if (const auto *ref = signal.as<CallNode>()) {
           if (ref->op.same_as(dist_signal_route()))
