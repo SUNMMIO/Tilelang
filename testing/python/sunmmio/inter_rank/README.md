@@ -34,6 +34,10 @@ SUVM MLIR 生成和 A4E 编译约束由[点对点 codegen 测试](../codegen/tes
 `lowering.py` 提供真实编译流水线和 pass 快照；`tir_test_utils.py` 提供公共 TIR 查询与单阶段 lowering。
 kernel factory 留在所属功能文件中，测试文件之间不相互导入。
 
+多 rank kernel 的 `T.dist.RankId` 取值范围为 `[0, world_size)`。编译器利用该范围消除可证明冗余的访存检查，普通整数参数不使用该范围。
+通过 `CommGroup` 启动时由适配器注入 RankId。直接启动时，调用方须传入范围内的整数，Sunsim 和 SuDeck 适配器会在启动前校验。
+[RankId 范围测试](test_dist_foundation.py) · [多芯片启动测试](../jit/test_multi_chip.py)
+
 多 rank kernel 在 DSL 检查 copy 区域、分配形状和 signal 数量时，以及在绑定 SunMMIO target 后的首次 TIR 化简前，使用同一套定宽规则。可证明保值的整数转换沿用原表达式。
 标量窄化显式保留目标宽度的低位。8、16、32、64 位的同宽符号转换保留位模式，扩宽同时改变符号时先按源类型扩展。
 需要回绕的动态向量窄化或无法证明为静态分配大小的回绕形状会在编译时诊断。

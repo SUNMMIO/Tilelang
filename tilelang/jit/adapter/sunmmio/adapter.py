@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import operator
 import os
 from pathlib import Path
 from typing import Any, Callable
@@ -136,6 +137,30 @@ class SunmmioKernelAdapter(BaseKernelAdapter):
             )
         raise ValueError(f"Sunmmio kernel expected {expected_public_args} arguments, got {len(args)}")
 
+    @property
+    def _world_size(self) -> int:
+        attrs = _require_primary_prim_func(self.ir_module).attrs
+        return int(attrs.get("tl.dist.world_size", 1)) if attrs else 1
+
+    def _prepare_explicit_args(self, args: Sequence[Any]) -> Sequence[Any]:
+        self._validate_abi_arg_count(args)
+        # Kernels that use RankId without SuComm can be launched directly.
+        # Enforce the range used by lowering before reordering public slots.
+        index = self.abi.rank_id_index
+        if index is None:
+            return args
+        world_size = self._world_size
+        value = args[index]
+        if isinstance(value, bool):
+            raise TypeError("Sunmmio RankId must be an integer, got bool.")
+        try:
+            rank = operator.index(value)
+        except TypeError as exc:
+            raise TypeError(f"Sunmmio RankId must be an integer, got {type(value).__name__}.") from exc
+        if not 0 <= rank < world_size:
+            raise ValueError(f"Sunmmio RankId must be in [0, {world_size}), got {rank}.")
+        return (*args[:index], rank, *args[index + 1 :])
+
     def get_kernel_source(self, kernel_only: bool = True) -> str:
         return self.device_kernel_source
 
@@ -182,7 +207,7 @@ class SunmmioKernelSuDeckAdapter(SunmmioKernelAdapter):
             pymodule = self.lib_generator.pymodule
             if pymodule is None:
                 raise RuntimeError("Sunmmio SuDeck launch module was not built; compile the kernel before calling it.")
-            self._validate_abi_arg_count(args)
+            args = self._prepare_explicit_args(args)
             runtime_args = self.abi.materialize_runtime_args(args, self._resolve_binding)
             call_args = []
             for dtype, value in zip(self.abi.device_param_dtypes, runtime_args):
@@ -263,8 +288,7 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
             raise TypeError("Multi-chip Sunmmio execution requires a sunsim.CommGroup.")
 
         rank_index = self.abi.rank_id_index
-        prim_func = _require_primary_prim_func(self.ir_module)
-        world_size = int(prim_func.attrs["tl.dist.world_size"]) if prim_func.attrs and "tl.dist.world_size" in prim_func.attrs else 1
+        world_size = self._world_size
         if world_size < 2 or rank_index is None:
             raise ValueError("A multi-chip kernel must be compiled with world_size > 1 and a T.dist.RankId parameter.")
         if len(group) != world_size or len(rank_args) != world_size:
@@ -418,7 +442,7 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
         return sunsim
 
     def _prepare_sunsim_args(self, args: Sequence[Any], sunsim) -> list[Any]:
-        self._validate_abi_arg_count(args)
+        args = self._prepare_explicit_args(args)
 
         marker_types = (sunsim.Input, sunsim.Output, sunsim.Inout)
         descriptor_type = sunsim.Descriptor

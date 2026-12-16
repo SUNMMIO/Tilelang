@@ -364,6 +364,27 @@ inline Optional<DistPassContext> GetDistPassContext(const PrimFunc &func) {
                          func->params[index]};
 }
 
+// A kernel may use T.dist.world_size() without declaring a RankId. Only
+// the annotated parameter has the launch-time range [0, world_size).
+inline void BindRankIdAccessBounds(const PrimFunc &func,
+                                   arith::Analyzer *analyzer) {
+  if (!func->GetAttr<Integer>("tl.dist.rank_id_param_index"))
+    return;
+  auto target = func->GetAttr<Target>(tvm::attr::kTarget);
+  if (!target || !TargetIsSunmmio(target.value()))
+    return;
+  if (auto context = GetDistPassContext(func)) {
+    const auto &rank = context.value().rank_id;
+    // Only feed constant bounds to access proofs. A full Analyzer::Bind
+    // also substitutes interval endpoints into unrelated let expressions,
+    // which cannot represent wrapping arithmetic such as uint8(0) - rank.
+    auto range = Range::FromMinExtent(
+        make_zero(rank.dtype()),
+        make_const(rank.dtype(), context.value().world_size));
+    analyzer->const_int_bound.Bind(rank, range);
+  }
+}
+
 class DistRouteMutatorBase : public arith::IRMutatorWithAnalyzer {
 public:
   DistRouteMutatorBase(arith::Analyzer *analyzer, Target target,

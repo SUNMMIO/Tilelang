@@ -21,6 +21,26 @@ from tilelang.jit.adapter.sunmmio import SunmmioSunsimKernelAdapter, SunmmioSuns
 
 
 @tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def gather_vectors(world_size: int = 2):
+    @T.prim_func
+    def main(
+        src: T.MeshTensor((256,), T.placement.replicated(), T.int32),
+        dst: T.MeshTensor((world_size * 256,), T.placement.replicated(), T.int32),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            local = T.alloc_shared((256,), T.int32)
+            gathered = T.alloc_shared((world_size * 256,), T.int32)
+            ready = T.dist.signal()
+            T.copy(src, local)
+            T.dist.all_gather(local, gathered, axis=0, signal=ready, submit=True)
+            T.dist.wait_signal(ready)
+            T.copy(gathered, dst)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
 def fill_by_rank(world_size: int = 2):
     @T.prim_func
     def main(dst: T.MeshTensor((256,), T.placement.replicated(), T.int32), rank_id: T.dist.RankId, bias: T.int32):
@@ -130,13 +150,44 @@ def mock_sunsim(monkeypatch):
     monkeypatch.setattr(tilelang.env, "TILELANG_DISABLE_CACHE", "1")
     monkeypatch.setattr(SunmmioSunsimLibraryGenerator, "compile_lib", compile_lib)
     monkeypatch.setattr(SunmmioSunsimLibraryGenerator, "load_lib", lambda self: None)
-    sunsim = SimpleNamespace(CommGroup=_CommGroup, commgroup=SimpleNamespace(GlobalTensor=_GlobalTensor))
+    sunsim = SimpleNamespace(
+        CommGroup=_CommGroup,
+        commgroup=SimpleNamespace(GlobalTensor=_GlobalTensor),
+        Input=_GlobalTensor,
+        Output=_GlobalTensor,
+        Inout=_GlobalTensor,
+        Descriptor=type(None),
+    )
     monkeypatch.setattr(SunmmioSunsimKernelAdapter, "_import_sunsim", staticmethod(lambda: sunsim))
+    return sunsim
 
 
 @pytest.fixture
 def mock_compiled_kernel(mock_sunsim):
     return fill_by_rank.compile(world_size=2)
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_allgather_local_copy_compiles_without_rank_assumptions(mock_sunsim, world_size):
+    assert gather_vectors.compile(world_size=world_size).adapter.abi.requires_sucomm
+
+
+def test_explicit_rank_checked_before_sunsim_launch(mock_compiled_kernel, mock_sunsim):
+    launches = []
+    mock_sunsim.run = lambda **kwargs: launches.append(kwargs["args"])
+    output = _GlobalTensor(0, 0)
+    for rank in (-1, 2, 2**32):
+        with pytest.raises(ValueError, match=r"RankId must be in \[0, 2\)"):
+            mock_compiled_kernel(output, rank, 42)
+    for rank in (True, 1.5):
+        with pytest.raises(TypeError, match="RankId must be an integer"):
+            mock_compiled_kernel(output, rank, 42)
+    assert not launches
+    for rank in (0, np.int32(1)):
+        mock_compiled_kernel(output, rank, 42)
+    names = mock_compiled_kernel.adapter.abi.device_param_names
+    assert [args[names.index("rank_id")] for args in launches] == [0, 1]
+    assert [args[names.index("bias")] for args in launches] == [42, 42]
 
 
 @pytest.mark.parametrize("shard_first", [True, False])
@@ -292,8 +343,8 @@ def sunsim_runtime(request, tmp_path, monkeypatch):
         monkeypatch.setattr(CacheState, "_enabled", True)
         monkeypatch.setattr(_dispatch_map["sunmmio_sunsim"], "_memory_cache", {})
 
-    def compile_kernel(factory):
-        kernel = factory.compile(world_size=2)
+    def compile_kernel(factory, world_size=2):
+        kernel = factory.compile(world_size=world_size)
         if not use_disk_cache:
             return kernel
 
@@ -304,9 +355,28 @@ def sunsim_runtime(request, tmp_path, monkeypatch):
 
         with monkeypatch.context() as cache_patch:
             cache_patch.setattr(SunmmioSunsimLibraryGenerator, "compile_lib", fail_compile)
-            return factory.compile(world_size=2)
+            return factory.compile(world_size=world_size)
 
     return sunsim, compile_kernel
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_allgather_vectors_in_rank_order(sunsim_runtime, tmp_path, world_size):
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(gather_vectors, world_size=world_size)
+    group = sunsim.CommGroup(devices=world_size)
+    inputs = [np.arange(256, dtype=np.int32) + (rank + 1) * 65536 for rank in range(world_size)]
+    expected = np.concatenate(inputs)
+    rank_args = [
+        (group[rank].global_tensor(data=data), group[rank].global_tensor(data=np.full_like(expected, -1)))
+        for rank, data in enumerate(inputs)
+    ]
+    result = kernel(group=group, rank_args=rank_args, timeout=120, working_dir=tmp_path / "gem5")
+    assert result.exit_code == 0
+    for _, output in rank_args:
+        np.testing.assert_array_equal(output.result, expected)
 
 
 @pytest.mark.sunmmio_sunsim
