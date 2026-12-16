@@ -59,8 +59,7 @@ def _stage_metadata(send_expert_counts, route_token_indices, route_weights, send
             token_weights: make_aligned_row_major(token_weights, T.float32, align_bytes=1024),
         }
     )
-    # Give each count copy a distinct constant destination for ODMA alias analysis.
-    for peer in T.unroll(send_counts.shape[0], explicit=True):
+    for peer in T.serial(send_counts.shape[0]):
         T.copy(send_expert_counts[peer, 0:1, :], send_counts[peer, 0:1, :])
     T.copy(route_token_indices, token_indices)
     T.copy(route_weights, token_weights)

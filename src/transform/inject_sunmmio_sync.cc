@@ -40,7 +40,6 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -845,14 +844,6 @@ public:
 
   Stmt operator()(Stmt body) {
     views_ = CollectMXViews(body);
-    PostOrderVisit(body, [&](const ObjectRef &node) {
-      if (const auto *call = node.as<CallNode>()) {
-        if (const auto *op = call->op.as<OpNode>()) {
-          has_dist_flow_ |= std::string_view(op->name.data(), op->name.size())
-                                .rfind("tl.dist_", 0) == 0;
-        }
-      }
-    });
     Stmt rewritten = VisitStmt(body);
     SunmmioSyncUnits pending_links = PendingUnits() & kLinkUnits;
     CompleteUnits(pending_links);
@@ -1078,6 +1069,11 @@ private:
     if (!AccessesShareStorage(producer, consumer)) {
       return false;
     }
+    // Check storage first so unrelated work issued before the loop can
+    // remain pending until its actual consumer.
+    if (RequiresTransferWait(producer)) {
+      return true;
+    }
     if (!producer.buffer.same_as(consumer.buffer) &&
         !StructuralEqual()(producer.buffer, consumer.buffer)) {
       return true;
@@ -1263,13 +1259,21 @@ private:
     return false;
   }
 
+  // SUVM can see the same tile view on successive iterations even when
+  // the induction variable selects disjoint rows. Until its alias analysis
+  // distinguishes iterations, only a verified transfer schedule may carry
+  // ODMA or link work across a backedge without an explicit wait.
+  static bool RequiresTransferWait(const UnitAccess &access) {
+    return (access.units & (kOdmaUnits | kLinkUnits)) != 0;
+  }
+
   bool CanAccumulateAcrossLoop(const UnitAccess &pending,
                                const std::vector<UnitAccess> &body_accesses,
                                const ForNode *loop) const {
-    // The ordinary loop path only accumulates disjoint tile-memory accesses.
-    // DMA, TC and link operations need a verified prologue and backedge plan.
-    if (pending.units != kTileMemoryUnits ||
-        pending.producer_kind == AccessProducerKind::kAsync) {
+    // TC and device library operations have independent resource hazards.
+    if (RequiresTransferWait(pending) || (pending.units & kSunmmioSyncTc) ||
+        (pending.units == kTileMemoryUnits &&
+         pending.producer_kind == AccessProducerKind::kAsync)) {
       return false;
     }
     if (!CanCoverLoop(loop)) {
@@ -2233,8 +2237,7 @@ private:
       const auto *loop = stmt.as<ForNode>();
       if (!reachable_) {
         rewritten = stmt;
-      } else if (loop && loop->loop_var.dtype().bits() < 64 &&
-                 !UseFlowLoop(loop->body)) {
+      } else if (loop && !UseFlowLoop(loop)) {
         rewritten = TryPlanCarriedLoop(loop, sequence);
       }
       if (!rewritten.defined()) {
@@ -2631,22 +2634,23 @@ private:
     return delayed;
   }
 
-  // Keep the dedicated local transfer scheduler for multicast loops. Dist
-  // loops and loops with explicit control transfer need reachable flow states
-  // and finite-width bounds to carry waits across arbitrary iteration
-  // distances.
-  bool UseFlowLoop(const Stmt &body) const {
-    bool multicast = false;
+  // Jumps require separate reachable states for each exit. Ordinary loops
+  // keep the local transfer scheduler regardless of other ops in the kernel.
+  static bool HasLoopControlTransfer(const Stmt &body) {
     bool jumps = false;
     PostOrderVisit(body, [&](const ObjectRef &node) {
       if (const auto *call = node.as<CallNode>()) {
-        multicast |= call->op.same_as(broadcast_());
         jumps |= call->op.same_as(builtin::break_loop()) ||
                  call->op.same_as(builtin::continue_loop()) ||
                  call->op.same_as(builtin::ret());
       }
     });
-    return jumps || (has_dist_flow_ && !multicast);
+    return jumps;
+  }
+
+  static bool UseFlowLoop(const ForNode *loop) {
+    return loop->loop_var.dtype().bits() == 64 ||
+           HasLoopControlTransfer(loop->body);
   }
 
   Stmt RewriteLoop(const Stmt &original_body, const ForNode *for_loop,
@@ -2715,7 +2719,7 @@ private:
   }
 
   Stmt VisitStmt_(const ForNode *op) final {
-    if (op->loop_var.dtype().bits() == 64 || UseFlowLoop(op->body)) {
+    if (UseFlowLoop(op)) {
       return RewriteLoop(op->body, op, nullptr);
     }
     auto entry_launches = std::exchange(loop_entry_launches_, kSunmmioSyncNone);
@@ -2769,8 +2773,7 @@ private:
     if (!HasAtMostOneIteration(op)) {
       backedge_units |= summary.forced_units & body_exit_units;
       for (const UnitAccess &access : summary.exit_state) {
-        if ((access.units & kLinkUnits) != 0 ||
-            !CanAccumulateAcrossLoop(access, summary.accesses, op)) {
+        if (!CanAccumulateAcrossLoop(access, summary.accesses, op)) {
           backedge_units |= access.units;
         }
       }
@@ -2805,7 +2808,7 @@ private:
   }
 
   Stmt VisitStmt_(const WhileNode *op) final {
-    if (UseFlowLoop(op->body)) {
+    if (HasLoopControlTransfer(op->body)) {
       return RewriteLoop(op->body, nullptr, op);
     }
     std::vector<UnitAccess> condition_loads;
@@ -2848,7 +2851,6 @@ private:
   }
 
   std::vector<UnitAccess> pending_;
-  bool has_dist_flow_{false};
   bool reachable_{true};
   std::vector<LoopFrame> loop_stack_;
   std::vector<Var> active_allocations_;

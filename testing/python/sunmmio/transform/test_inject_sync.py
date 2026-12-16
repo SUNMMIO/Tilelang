@@ -995,11 +995,13 @@ def test_disjoint_dma_for_keeps_required_backedge_wait():
 
 
 @pytest.mark.parametrize("extent, use_plan", [(0, False), (1, False), (3, True), (4, True)])
-def test_dma_loop_with_prologue_proves_positive_static_trip_count(extent, use_plan):
+@pytest.mark.parametrize("dist_consumer", [False, True])
+def test_dma_loop_with_prologue_proves_positive_static_trip_count(extent, use_plan, dist_consumer):
     def body(src, dst):
         i = tvm.tir.Var("i", "int32")
         loop = tvm.tir.For(i, 0, extent, tvm.tir.ForKind.SERIAL, _dma(src, dst))
-        return [_dma(src, dst), loop, _dma(dst, src, unit="odma1")]
+        consumer = _dist_put(dst, src) if dist_consumer else _dma(dst, src, unit="odma1")
+        return [_dma(src, dst), loop, consumer]
 
     result = _apply(_make_module(body))
     assert ("tl.sunmmio_loop_carried_sync" in result.script()) == use_plan
@@ -1112,21 +1114,50 @@ def _jump(name):
 
 
 @pytest.mark.parametrize("step", [1, 2])
-def test_independent_loop_copies_wait_only_before_external_consumer(step):
+@pytest.mark.parametrize("unit,mask", [("odma0", 1), ("odma1", 2)])
+@pytest.mark.parametrize("index_dtype,with_continue", [("int32", False), ("int64", False), ("int32", True)])
+@pytest.mark.parametrize("dist_consumer", [False, True])
+def test_disjoint_dma_waits_on_each_backedge(step, unit, mask, index_dtype, with_continue, dist_consumer):
     def body(src, dst):
-        i = tvm.tir.Var("i", "int32")
+        i = tvm.tir.Var("i", index_dtype)
         copy = _dma_regions(
             _region_at(src, 1, 0, 0, 16, 32),
             _region_at(dst, 2, i * (16 // step), 0, 16, 32),
+            unit=unit,
         )
-        loop = tvm.tir.For(i, 0, 2 * step, tvm.tir.ForKind.SERIAL, copy, step=tvm.tir.const(step, "int32"))
-        return [loop, _dist_put(dst, src)]
+        loop = tvm.tir.For(
+            i,
+            tvm.tir.const(0, index_dtype),
+            tvm.tir.const(2 * step, index_dtype),
+            tvm.tir.ForKind.SERIAL,
+            tvm.tir.SeqStmt([copy, _jump("continue")]) if with_continue else copy,
+            step=tvm.tir.const(step, index_dtype),
+        )
+        return [loop, _dist_put(dst, src)] if dist_consumer else loop
+
+    mod = _apply(_make_module(body))
+    loop = _nodes(mod, tvm.tir.For)[0]
+    assert _sync_masks(loop.body) == [mask]
+    assert _sync_masks(mod) == [mask]
+    script = mod.script()
+    wait = script.index(f"T.sunmmio_sync({mask})")
+    assert script.index("T.dma_copy") < wait
+    if dist_consumer:
+        assert wait < script.index("T.dist_put_")
+    if with_continue:
+        assert wait < script.index("T.continue_loop")
+
+
+def test_continue_does_not_drain_unrelated_incoming_dma():
+    def body(src, dst):
+        loop = tvm.tir.For(tvm.tir.Var("i", "int32"), 0, 3, tvm.tir.ForKind.SERIAL, _jump("continue"))
+        return [_dma(src, dst), loop, _dist_put(dst, src)]
 
     mod = _apply(_make_module(body))
     assert _sync_masks(_nodes(mod, tvm.tir.For)[0].body) == []
     assert _sync_masks(mod) == [1]
     script = mod.script()
-    assert script.index("T.dma_copy") < script.index("T.sunmmio_sync(1)") < script.index("T.dist_put_")
+    assert script.index("T.continue_loop") < script.index("T.sunmmio_sync(1)") < script.index("T.dist_put_")
 
 
 def test_loop_invariant_producer_is_waited_once_before_loop():
@@ -1197,12 +1228,12 @@ def test_dependency_two_iterations_later_is_not_missed():
     mod = tvm.IRModule({"main": tvm.tir.PrimFunc([*func.params, output.data], func.body, attrs=func.attrs)})
     mod = _apply(mod)
     loop = _nodes(mod, tvm.tir.For)[0]
-    # Iteration i writes a slot read at i + 2. Adjacent iterations alone are
-    # insufficient to prove independence. The two DMAs within one round do not
-    # conflict, so ODMA0 is waited at the backedge and ODMA1 at the final read.
-    assert _sync_masks(loop.body) == [1]
+    # Iteration i writes a slot read at i + 2. Keep the ODMA0 dependency
+    # and complete ODMA1's disjoint writes at the same backedge. Neither
+    # transfer needs an extra wait within the iteration or after the loop.
+    assert _sync_masks(loop.body) == [3]
     assert loop.body.seq[-1].value.op.name == "tl.sunmmio_sync"
-    assert _sync_masks(mod) == [1, 2]
+    assert _sync_masks(mod) == [3]
 
 
 def test_same_iteration_producer_wait_stays_before_consumer():
