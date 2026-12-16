@@ -24,6 +24,7 @@
 #include "common/remap_buffer_rewriter.h"
 
 #include "arith/ir_mutator_with_analyzer.h"
+#include "dist_transform_utils.h"
 #include "layout_reducer.h"
 #include "loop_partition.h"
 
@@ -130,6 +131,7 @@ public:
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     ICHECK(target.defined()) << "LowerTileOpPass: Require the target attribute";
     substituter.target_ = target.value();
+    dist_transform::BindRankIdAccessBounds(f, &analyzer);
     if (TargetIsSunmmio(target.value())) {
       if (auto layouts = f->GetAttr<Map<Buffer, Layout>>(attr::kLayoutMap))
         substituter.layout_map_ = layouts.value();

@@ -1,5 +1,7 @@
 """Floor division/remainder must not inherit truncation for signed operands."""
 
+from types import SimpleNamespace
+
 import pytest
 
 import tilelang.language as T
@@ -9,6 +11,7 @@ from testing.python.sunmmio.common.codegen_validation import (
     validate_sunmmio_codegen_with_npuir_opt,
     validate_suvm_mlir_with_npuir_opt,
 )
+from testing.python.sunmmio.common.suvm_trace import trace_suvm_control_flow
 
 
 @pytest.mark.parametrize("dtype", ["int32", "int64", "uint32"])
@@ -35,6 +38,21 @@ def test_integer_division_semantics(dtype, operation, tmp_path):
         assert f"arith.{opcode}{'ui' if unsigned else 'si'} " in source
         assert "arith.floordivsi" not in source
     validate_suvm_mlir_with_npuir_opt(source, tmp_path)
+
+
+@pytest.mark.parametrize("width", [32, 64])
+def test_signed_floor_mod_preserves_remainder_without_quotient_overflow(width):
+    dtype = f"int{width}"
+    a, b, expected = (tvm.tir.Var(name, dtype) for name in ("a", "b", "expected"))
+    remainder = tvm.tir.FloorMod(a, b)
+    body = tvm.tir.AssertStmt(remainder == expected, tvm.tir.StringImm("floor remainder"), tvm.tir.Evaluate(0))
+    func = tvm.tir.PrimFunc([a, b, expected], body).with_attr("global_symbol", "main")
+    func = func.with_attr("tl.dist.world_size", 1)
+    mod = tvm.IRModule({"main": func})
+    source = codegen_sunmmio_suvm_mlir(mod)
+    assert "arith.floordivsi" in source
+    for lhs, rhs in ((-(1 << (width - 1)), -1), (-7, 3), (7, -3), (-7, -3)):
+        trace_suvm_control_flow(SimpleNamespace(device_mod=mod), source, a=lhs, b=rhs, expected=lhs % rhs)
 
 
 @pytest.mark.parametrize(

@@ -301,6 +301,19 @@ SunMMIOValue SunmmioMlirExpr::Binary(const std::string &result_name,
   case BinaryOp::kFloorMod: {
     // Layout simplification can introduce negative residuals even for valid
     // nonnegative addresses. Preserve floor semantics for signed operands.
+    if (op == BinaryOp::kFloorMod &&
+        result_type.kind == SunMMIOType::Kind::kScalar) {
+      // Both 1 and -1 give a zero remainder. Using 1 avoids overflowing
+      // the intermediate quotient when the numerator is the signed minimum.
+      mlir::Value minus_one = mlir::arith::ConstantIntOp::create(
+          ctx_.builder, loc, result_mlir_type, -1);
+      mlir::Value is_minus_one = ctx_.builder.createOrFold<mlir::arith::CmpIOp>(
+          loc, mlir::arith::CmpIPredicate::eq, rhs, minus_one);
+      mlir::Value one = mlir::arith::ConstantIntOp::create(ctx_.builder, loc,
+                                                           result_mlir_type, 1);
+      rhs = ctx_.builder.createOrFold<mlir::arith::SelectOp>(loc, is_minus_one,
+                                                             one, rhs);
+    }
     mlir::Value quotient = mlir::arith::FloorDivSIOp::create(
         ctx_.builder, loc, result_mlir_type, lhs, rhs);
     if (op == BinaryOp::kFloorDiv) {

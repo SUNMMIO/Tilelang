@@ -1,3 +1,5 @@
+#pragma once
+
 /*!
  * \file attr.h
  * \brief Check attributes of the IR
