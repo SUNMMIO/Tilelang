@@ -5,8 +5,8 @@ import tilelang.language as T
 import tilelang.testing
 import tvm_ffi
 from tilelang.layout import (
-    make_nzz_layout,
-    make_zn_layout,
+    make_zzn_layout,
+    make_nz_layout,
     make_zz_layout,
     make_zzz_layout,
 )
@@ -179,9 +179,9 @@ def test_dynamic_named_layout_constructors_accept_symbolic_shapes():
 
     layouts = {
         "zz": make_zz_layout((M, K)),
-        "zn": make_zn_layout((M, K), [0, 1], (32, 32)),
+        "nz": make_nz_layout((M, K), [0, 1], (32, 32)),
         "zzz": make_zzz_layout((M, N), [0, 1], (32, 32), (2, 2)),
-        "nzz": make_nzz_layout((K, N), [0, 1], (32, 32), (2, 2)),
+        "zzn": make_zzn_layout((K, N), [0, 1], (32, 32), (2, 2)),
     }
     for name, layout in layouts.items():
         print_layout_info(name, layout)
@@ -221,7 +221,7 @@ def test_dynamic_zz_allocate_copy_mma_codegen_validates_with_npuir_opt(tmp_path)
         mlir_filename="dynamic_zz_allocate_copy_mma_suvm.mlir",
         expected_tokens=(
             "arith.addi",
-            "arith.divsi",
+            "arith.floordivsi",
             "suvm.bind_layout",
             "dynamic_shapes =",
             "dynamic_strides =",
@@ -239,7 +239,7 @@ def test_dynamic_allocate_copy_mma_codegen_validates_with_npuir_opt(tmp_path):
         expected_tokens=(
             "suvm.bind_layout",
             "suvm.alloc",
-            "suvm.mcast_async",
+            "suvm.mcast.config",
             "suvm.sync",
             "suvm.copy_async",
             "suvm.tc.mma",

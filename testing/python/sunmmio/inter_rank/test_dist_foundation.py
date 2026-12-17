@@ -6,6 +6,7 @@ import tilelang
 import tilelang.language as T
 from tilelang import tvm
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
+from testing.python.sunmmio.inter_rank.tir_test_utils import collect_nodes
 
 
 @tilelang.jit(target="sunmmio")
@@ -152,6 +153,19 @@ def test_world_size_partitions_the_jit_cache_and_rank_shape():
     assert _as_int_tuple(world_four.attrs["tensor_meta"]["A"]["rank_shape"]) == (5, 32)
 
 
+def test_eager_world_size_preserves_defaults_and_specialization():
+    @tilelang.jit(target="sunmmio")
+    def kernel(A, world_size: int = 2):
+        A: T.Tensor((world_size * 32,), T.int32)
+        with T.Kernel():
+            T.evaluate(A[0])
+
+    for kwargs, world_size in (({}, 2), ({"world_size": 4}, 4), ({}, 2)):
+        func = kernel.get_tir(**kwargs)
+        assert int(func.attrs["tl.dist.world_size"]) == world_size
+        assert _as_int_tuple(func.buffer_map[func.params[0]].shape) == (world_size * 32,)
+
+
 def test_world_size_builtin_defaults_to_one_without_compile_context():
     assert int(T.dist.world_size()) == 1
 
@@ -172,3 +186,62 @@ def test_world_and_rank_id_metadata_survive_to_device_tir():
     packed_script = result.pass_snapshot("tl.MakePackedAPI").mod.script()
     assert '"shape[0]", T.int64(5)' in packed_script
     assert '"shape[0]", T.int64(17)' not in packed_script
+
+
+@tilelang.jit(target="sunmmio")
+def rank_offset_copy(ordinary=False, shift=0, world_size: int = 2):
+    @T.prim_func
+    def main(
+        src: T.MeshTensor((256,), T.placement.replicated(), T.int32),
+        dst: T.MeshTensor((world_size * 256,), T.placement.replicated(), T.int32),
+        slot: T.dist.RankId,
+        rank: T.int32,
+    ):
+        with T.Kernel():
+            x = T.alloc_shared((256,), T.int32)
+            y = T.alloc_shared((world_size * 256,), T.int32)
+            T.copy(src, x)
+            T.fill(y, -1)
+            if ordinary:
+                T.copy(x, y[rank * 256 : (rank + 1) * 256])
+            else:
+                T.copy(x, y[slot * 256 + shift : (slot + 1) * 256 + shift])
+            T.copy(y, dst)
+
+    return main
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("ordinary,shift", [(False, 0), (True, 0), (False, 1)])
+def test_lower_tile_op_uses_only_proven_rank_bounds(world_size, ordinary, shift):
+    # The ordinary scalar is deliberately named rank. Only slot is a RankId.
+    func = rank_offset_copy.get_tir(ordinary, shift, world_size=world_size)
+    result = lower_to_device_tir(func, capture_passes="tl.LowerTileOp")
+    lowered = result.pass_snapshot("tl.LowerTileOp").mod["main"]
+    stores = collect_nodes(lowered, tvm.tir.BufferStore, lambda store: isinstance(store.value, tvm.tir.BufferLoad))
+    assert len(stores) == 1
+    guards = collect_nodes(lowered, tvm.tir.IfThenElse)
+    if not ordinary and shift == 0:
+        assert not guards
+    else:
+        # A one-element shift can overrun the last slot. An ordinary scalar
+        # can also be negative, so both bounds must remain in that case.
+        (guard,) = guards
+        assert guard.then_case.same_as(stores[0])
+        assert isinstance(guard.condition, tvm.tir.And if ordinary else tvm.tir.LT)
+
+
+def test_lower_tile_op_allows_world_size_without_rank_id():
+    @tilelang.jit(target="sunmmio")
+    def size_only(world_size: int = 2):
+        @T.prim_func
+        def main(dst: T.MeshTensor((256,), T.placement.replicated(), T.int32)):
+            with T.Kernel():
+                buf = T.alloc_shared((256,), T.int32)
+                T.fill(buf, T.dist.world_size())
+                T.copy(buf, dst)
+
+        return main
+
+    result = lower_to_device_tir(size_only.get_tir(world_size=2))
+    assert result.device_mod.get_global_vars()

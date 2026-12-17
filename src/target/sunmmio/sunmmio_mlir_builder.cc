@@ -7,6 +7,9 @@
 #include "sunmmio_mlir_memory.h"
 #include "sunmmio_mlir_tile_op.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -47,6 +50,15 @@ void SuvmSunmmioBuilder::BeginFunction(const std::string &name,
 void SuvmSunmmioBuilder::EndFunction() { function_->EndFunction(); }
 void SuvmSunmmioBuilder::EmitReturn() { function_->EmitReturn(); }
 
+void SuvmSunmmioBuilder::DistInit(const SunMMIOValue &heap_ctrl) {
+  dist_->Init(heap_ctrl);
+}
+
+void SuvmSunmmioBuilder::DistSignalReset(const SunMMIOValue &signal,
+                                         const SunMMIOValue &index) {
+  dist_->SignalReset(signal, index);
+}
+
 SunMMIOValue SuvmSunmmioBuilder::DistSignal(const std::string &name,
                                             const SunMMIOType &type) {
   return dist_->Signal(name, type);
@@ -75,6 +87,24 @@ void SuvmSunmmioBuilder::DistSignalWait(const SunMMIOValue &signal,
   dist_->SignalWait(signal, index, expected);
 }
 void SuvmSunmmioBuilder::DistFlush() { dist_->Flush(); }
+
+void SuvmSunmmioBuilder::CheckCondition(const SunMMIOValue &condition,
+                                        const std::string &message) {
+  // The NPU-IR kernel pipeline accepts llvm.intr.trap inside structured
+  // control flow. It rejects cf.assert in SUVM kernel input.
+  ctx_.mlir_ctx.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+  SunmmioMlirType type(ctx_);
+  mlir::Value ok =
+      type.EnsureI1(type.ResolveValue(condition, ctx_.builder.getI1Type()));
+  auto loc =
+      mlir::NameLoc::get(ctx_.builder.getStringAttr(message), type.Loc());
+  auto truth = mlir::arith::ConstantIntOp::create(ctx_.builder, loc, 1, 1);
+  auto failed = mlir::arith::XOrIOp::create(ctx_.builder, loc, ok, truth);
+  auto guard = mlir::scf::IfOp::create(ctx_.builder, loc, failed, false);
+  mlir::OpBuilder::InsertionGuard restore(ctx_.builder);
+  ctx_.builder.setInsertionPointToStart(guard.thenBlock());
+  mlir::LLVM::Trap::create(ctx_.builder, loc);
+}
 
 SunMMIOValue SuvmSunmmioBuilder::DistSignalFetch(const std::string &name,
                                                  const SunMMIOValue &signal,
@@ -105,6 +135,13 @@ SunMMIOValue SuvmSunmmioBuilder::Cast(const std::string &result_name,
     return tile_->Cast(result_name, v, dst_type, dst_dtype);
   }
   return expr_->Cast(result_name, v, dst_type, dst_dtype);
+}
+
+SunMMIOValue SuvmSunmmioBuilder::TileBitcast(const std::string &result_name,
+                                             const SunMMIOValue &value,
+                                             const SunMMIOType &result_type,
+                                             DataType dtype) {
+  return tile_->TileBitcast(result_name, value, result_type, dtype);
 }
 
 SunMMIOValue SuvmSunmmioBuilder::Binary(const std::string &result_name,
@@ -358,9 +395,12 @@ SunMMIOValue SuvmSunmmioBuilder::RegionCall(
     const std::string &result_name, const std::string &buffer_handle,
     const std::vector<SunMMIOValue> &mins, const std::vector<int64_t> &extents,
     DataType ret_dtype, const SunMMIOType &ret_type, int64_t byte_offset,
-    bool preserve_unit_dims) {
+    bool preserve_region_rank, bool allow_rank3,
+    const std::optional<std::vector<int64_t>> &planned_tiled_dims,
+    const std::optional<std::vector<int64_t>> &planned_view_shape) {
   return call_->RegionCall(result_name, buffer_handle, mins, extents, ret_dtype,
-                           ret_type, byte_offset, preserve_unit_dims);
+                           ret_type, byte_offset, preserve_region_rank,
+                           allow_rank3, planned_tiled_dims, planned_view_shape);
 }
 
 std::pair<SunMMIOValue, SunMMIOValue> SuvmSunmmioBuilder::MXUnpack(
@@ -419,11 +459,6 @@ void SuvmSunmmioBuilder::BeginWhileBody(const SunMMIOValue &cond) {
 }
 
 void SuvmSunmmioBuilder::EndWhile() { function_->EndWhile(); }
-
-void SuvmSunmmioBuilder::EmitAssert(const SunMMIOValue &cond,
-                                    const std::string &msg_text) {
-  function_->EmitAssert(cond, msg_text);
-}
 
 SunMMIOValue SuvmSunmmioBuilder::GetCoreId(const std::string &result_name,
                                            DataType dtype) {

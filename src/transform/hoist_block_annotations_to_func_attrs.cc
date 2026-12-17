@@ -131,6 +131,25 @@ PrimFunc HoistBlockAnnotationsToFuncAttrs(PrimFunc f) {
         value = MergeAnnotationValue((*it).second, kv.second);
       }
     }
+    if (key == attr::kGlobalLayoutMap) {
+      // Block-local view layouts are useful during tile lowering. At the
+      // device ABI boundary only the parameter describes the backing storage.
+      if (auto layouts = value.try_cast<Map<ffi::Any, ffi::Any>>()) {
+        Map<Var, Buffer> backing;
+        for (const auto &[_, buffer] : f->buffer_map)
+          if (layouts->count(buffer))
+            backing.Set(buffer->data, buffer);
+        auto storage_layouts = *layouts;
+        for (const auto &[entry, _] : *layouts) {
+          if (auto view = entry.try_cast<Buffer>()) {
+            auto source = backing.Get(view.value()->data);
+            if (source && !source.value().same_as(view.value()))
+              storage_layouts.erase(entry);
+          }
+        }
+        value = storage_layouts;
+      }
+    }
     f = WithAttr(std::move(f), key, value);
   }
   auto device_func_attr_keys = MergeDeviceFuncAttrKeys(f);

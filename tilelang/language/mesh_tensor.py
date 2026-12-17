@@ -443,6 +443,9 @@ class MeshTensorProxy:
         meta_data["global_layout"] = global_layout
         meta_data["rank_layout"] = rank_layout
         meta_data["sharded_layout"] = sharded_layout
+        # Used after mesh specialization to diagnose mandatory per-core DRAM
+        # padding that changes an explicitly supplied physical layout.
+        meta_data["layout_explicit"] = layout is not None
 
         buf = tir_buffer(
             sharded_shape,

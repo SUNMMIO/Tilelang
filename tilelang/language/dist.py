@@ -289,15 +289,15 @@ def _resolve_signal_count(count) -> int:
     if isinstance(count, int) and not isinstance(count, bool):
         return count
     if isinstance(count, tir.PrimExpr):
-        from tilelang.language.comm import get_target_mesh_shape
+        from tilelang.utils.target import get_sunmmio_target_mesh_config
         from tilelang.language.mesh_symbols import _mesh_ncols_symbol, _mesh_nrows_symbol
 
-        mesh = get_target_mesh_shape()
+        nrows, ncols = get_sunmmio_target_mesh_config()
         resolved = tir.stmt_functor.substitute(
             count,
             {
-                _mesh_nrows_symbol(): tir.IntImm("int32", mesh["nrow"]),
-                _mesh_ncols_symbol(): tir.IntImm("int32", mesh["ncol"]),
+                _mesh_nrows_symbol(): tir.IntImm("int32", nrows),
+                _mesh_ncols_symbol(): tir.IntImm("int32", ncols),
             },
         )
         from tilelang.language.frame import resolve_let_bound_expr
@@ -535,7 +535,9 @@ def wait_signal(signal: Signal, *, expected_delta=None):
         if isinstance(expected_delta, int):
             if expected_delta < 0:
                 raise ValueError("expected_delta must be non-negative")
-            expected_delta = tir.IntImm("int32", expected_delta)
+            if expected_delta > 0xFFFFFFFF:
+                raise ValueError("expected_delta must fit in uint32")
+            expected_delta = tir.IntImm("int32" if expected_delta < 2**31 else "uint32", expected_delta)
         elif not (str(expected_delta.dtype).startswith("int") or str(expected_delta.dtype).startswith("uint")):
             raise TypeError("expected_delta must have integer dtype")
         return tir.call_intrin(

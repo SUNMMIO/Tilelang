@@ -2,9 +2,10 @@ import math
 import pytest
 
 import tilelang.language as T
-from tilelang.language.mesh_symbols import mesh_ncols, mesh_nrows
+from tilelang.language.eager.builder import Builder
+from tilelang.language.mesh_symbols import _MESH_NCOLS_ATTR, _MESH_NROWS_ATTR, mesh_ncols, mesh_nrows
 from tilelang.language.mesh_tensor import MeshTensorProxy, MeshShardingPolicy, MeshReplicationType
-from tilelang.layout import make_zz_layout, make_zn_layout
+from tilelang.layout import make_zz_layout, make_nz_layout
 from tvm import tir
 
 
@@ -288,14 +289,14 @@ class TestLayoutParam:
         assert int(sharded_ms[2]) == 32  # block dim1
         assert int(sharded_ms[3]) == 2  # grid dim1
 
-    def test_zn_layout(self):
-        """ZN layout is stored and sharded correctly."""
+    def test_nz_layout(self):
+        """NZ layout is stored and sharded correctly."""
         proxy = MeshTensorProxy()
         shape = (128, 128)
         policy = MeshShardingPolicy(y=0, x=1, replicate=MeshReplicationType.NONE)
         device_mesh = (2, 2)
 
-        layout = make_zn_layout(shape, [0, 1], (32, 32))
+        layout = make_nz_layout(shape, [0, 1], (32, 32))
         tensor = proxy(shape, policy, device_mesh, layout=layout)
 
         import tvm_ffi
@@ -307,7 +308,7 @@ class TestLayoutParam:
         global_dl = _dim_levels(meta["global_layout"])
         assert tuple(int(v) for v in global_dl) == (2, 2)
 
-        # ZN has column-major inner block — stride pattern differs from ZZ
+        # NZ has column-major inner block — stride pattern differs from ZZ
         global_strides = _mode_stride(meta["global_layout"])
         sharded_strides = _mode_stride(meta["sharded_layout"])
 
@@ -369,6 +370,39 @@ class TestLayoutParam:
 
 
 # ─── Kernel integration test ────────────────────────────────────────────
+
+
+def test_mesh_aliases_preserve_symbols_across_kernels():
+    @T.prim_func
+    def original():
+        with T.Kernel(1, threads=128):
+            scratch = T.alloc_shared((T.mesh_nrows(), T.mesh_ncols()), T.float32)
+            scratch[0, 0] = 0.0
+
+    before = original.script()
+
+    @T.prim_func
+    def aliased():
+        with T.Kernel(1, threads=128):
+            rows = T.mesh_nrows()
+            cols = T.ncols()
+            scratch = T.alloc_shared((rows, cols), T.float32)
+            scratch[0, 0] = 0.0
+
+    for key, name in ((_MESH_NROWS_ATTR, "mesh_nrows"), (_MESH_NCOLS_ATTR, "mesh_ncols")):
+        assert aliased.attrs[key].same_as(original.attrs[key])
+        assert original.attrs[key].name == name
+    assert original.script() == before
+
+
+def test_immutable_binding_preserves_only_shared_mesh_symbols():
+    builder = Builder()
+    shared = mesh_nrows()
+    local = tir.SizeVar("mesh_nrows", "int32")
+    assert builder.bind_immutable("rows", shared).same_as(shared)
+    assert shared.name == "mesh_nrows"
+    assert builder.bind_immutable("local_rows", local).same_as(local)
+    assert local.name == "local_rows"
 
 
 def test_mesh_tensor_in_kernel():

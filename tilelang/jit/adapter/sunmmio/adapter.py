@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import operator
 import os
+from pathlib import Path
 from typing import Any, Callable
 from collections.abc import Sequence
 
@@ -12,8 +14,9 @@ from tilelang.engine.param import KernelParam
 from tilelang.jit.adapter.base import BaseKernelAdapter
 from tilelang.utils.target import determine_target, target_is_sunmmio
 
-from .abi import RuntimeScalarSourceKind, SunmmioKernelABI
+from .abi import RuntimeScalarSourceKind, SunmmioKernelABI, _require_primary_prim_func, resolve_dimension
 from .libgen import (
+    SunmmioKernelArtifact,
     SunmmioLibraryGenerator,
     SunmmioSuDeckLibraryGenerator,
     SunmmioSunsimLibraryGenerator,
@@ -134,6 +137,30 @@ class SunmmioKernelAdapter(BaseKernelAdapter):
             )
         raise ValueError(f"Sunmmio kernel expected {expected_public_args} arguments, got {len(args)}")
 
+    @property
+    def _world_size(self) -> int:
+        attrs = _require_primary_prim_func(self.ir_module).attrs
+        return int(attrs.get("tl.dist.world_size", 1)) if attrs else 1
+
+    def _prepare_explicit_args(self, args: Sequence[Any]) -> Sequence[Any]:
+        self._validate_abi_arg_count(args)
+        # Kernels that use RankId without SuComm can be launched directly.
+        # Enforce the range used by lowering before reordering public slots.
+        index = self.abi.rank_id_index
+        if index is None:
+            return args
+        world_size = self._world_size
+        value = args[index]
+        if isinstance(value, bool):
+            raise TypeError("Sunmmio RankId must be an integer, got bool.")
+        try:
+            rank = operator.index(value)
+        except TypeError as exc:
+            raise TypeError(f"Sunmmio RankId must be an integer, got {type(value).__name__}.") from exc
+        if not 0 <= rank < world_size:
+            raise ValueError(f"Sunmmio RankId must be in [0, {world_size}), got {rank}.")
+        return (*args[:index], rank, *args[index + 1 :])
+
     def get_kernel_source(self, kernel_only: bool = True) -> str:
         return self.device_kernel_source
 
@@ -147,6 +174,8 @@ class SunmmioKernelSuDeckAdapter(SunmmioKernelAdapter):
     """Adapter for the real Sunmmio runtime path backed by SuDeck."""
 
     def _make_lib_generator(self, verbose: bool) -> SunmmioSuDeckLibraryGenerator:
+        if self.abi.requires_sucomm:
+            raise NotImplementedError("Sunmmio inter-rank launches currently require the sunmmio_sunsim backend.")
         lib_generator = SunmmioSuDeckLibraryGenerator(self.target, self.kernel_name, verbose)
         lib_generator.update_launcher_specs(self._build_launcher_specs())
         return lib_generator
@@ -178,7 +207,7 @@ class SunmmioKernelSuDeckAdapter(SunmmioKernelAdapter):
             pymodule = self.lib_generator.pymodule
             if pymodule is None:
                 raise RuntimeError("Sunmmio SuDeck launch module was not built; compile the kernel before calling it.")
-            self._validate_abi_arg_count(args)
+            args = self._prepare_explicit_args(args)
             runtime_args = self.abi.materialize_runtime_args(args, self._resolve_binding)
             call_args = []
             for dtype, value in zip(self.abi.device_param_dtypes, runtime_args):
@@ -201,10 +230,19 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
     This adapter intentionally accepts native sunsim markers instead of wrapping
     NumPy arrays implicitly. Outputs must be passed explicitly; out_idx-based
     auto-allocation is reserved for a later runtime TensorSpec path.
+
+    For multi-chip execution, call the compiled kernel with ``group=`` and
+    ``rank_args=``. The compiled ``world_size`` must match the number of chips
+    in the group. Tuple ``rank_args[r]`` goes to ``group[r]`` and the adapter inserts
+    ``r`` at the parameter annotated with ``T.dist.RankId``. Supply the other
+    arguments in signature order. Allocate tensors on each chip in the same
+    order with ``group[r].global_tensor`` and bind each peer-writable DRAM
+    parameter to the same address across ranks. Read each output's ``result``
+    after the group runs successfully.
     """
 
     def _make_lib_generator(self, verbose: bool) -> SunmmioSunsimLibraryGenerator:
-        return SunmmioSunsimLibraryGenerator(self.target, self.kernel_name, verbose)
+        return SunmmioSunsimLibraryGenerator(self.target, self.kernel_name, verbose, requires_sucomm=self.abi.requires_sucomm)
 
     def _convert_torch_func(self) -> Callable[..., Any]:
         if self.result_idx:
@@ -213,19 +251,183 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
                 "Do not pass out_idx; use sunsim.Output or sunsim.Inout at the call site."
             )
 
-        def func(*args: Any, **kwargs: Any):
+        def func(*args: Any, group: Any = None, rank_args: Sequence[Sequence[Any]] | None = None, **kwargs: Any):
             sunsim = self._import_sunsim()
-            runtime_args = self._prepare_sunsim_args(args, sunsim)
             artifact = self.lib_generator.artifact
             if artifact is None:
                 raise RuntimeError(
                     "Sunmmio sunsim adapter was created without a materialized ELF artifact. "
                     "Materialize the artifact through SunmmioSunsimLibraryGenerator before constructing the adapter."
                 )
+            if group is not None or rank_args is not None:
+                if args or group is None or rank_args is None:
+                    raise ValueError("Pass both group and rank_args without positional kernel arguments for a multi-chip launch.")
+                return self._run_group(sunsim, artifact, group, rank_args, **kwargs)
+
+            if self.abi.requires_sucomm:
+                raise ValueError("Pass group and rank_args to launch a Sunmmio inter-rank kernel.")
+            runtime_args = self._prepare_sunsim_args(args, sunsim)
             kwargs.setdefault("kernel_name", artifact.runtime_kernel_name)
             return sunsim.run(elf=artifact.elf_path, args=runtime_args, **kwargs)
 
         return func
+
+    def _run_group(
+        self,
+        sunsim: Any,
+        artifact: SunmmioKernelArtifact,
+        group: Any,
+        rank_args: Sequence[Sequence[Any]],
+        *,
+        timeout: float = 600.0,
+        working_dir: str | os.PathLike[str] | None = None,
+    ) -> Any:
+        if not hasattr(sunsim, "CommGroup"):
+            raise RuntimeError("Multi-chip Sunmmio execution requires a sunsim version with CommGroup support.")
+        if not isinstance(group, sunsim.CommGroup):
+            raise TypeError("Multi-chip Sunmmio execution requires a sunsim.CommGroup.")
+
+        rank_index = self.abi.rank_id_index
+        world_size = self._world_size
+        if world_size < 2 or rank_index is None:
+            raise ValueError("A multi-chip kernel must be compiled with world_size > 1 and a T.dist.RankId parameter.")
+        if len(group) != world_size or len(rank_args) != world_size:
+            raise ValueError(
+                f"Kernel world_size={world_size} requires {world_size} chips and argument tuples, "
+                f"got {len(group)} chips and {len(rank_args)} tuples."
+            )
+        mesh_features = {str(feature) for feature in self.target.attrs.get("mattr", ())}
+        if not {"device_mesh_nrow_4", "device_mesh_ncol_4"} <= mesh_features:
+            raise ValueError("Sunmmio CommGroup requires a 4x4 mesh on each chip.")
+
+        workdir = Path(working_dir) if working_dir is not None else None
+        device_args = self._prepare_group_args(sunsim.commgroup.GlobalTensor, group, rank_args, rank_index)
+
+        if self.abi.requires_sucomm:
+            # Codegen appends this address after the normal TIR device arguments.
+            for args, address in zip(device_args, self._stage_sucomm_heaps(group, sunsim), strict=True):
+                args.append(address)
+        for rank, args in enumerate(device_args):
+            group[rank].compute.launch(artifact.elf_path, artifact.runtime_kernel_name, args=args)
+        return group.run(timeout=timeout, working_dir=workdir)
+
+    def _prepare_group_args(
+        self,
+        global_tensor_type: type,
+        group: Any,
+        rank_args: Sequence[Sequence[Any]],
+        rank_index: int,
+    ) -> list[list[Any]]:
+        tensor_ids = set()
+        if any(not param.is_scalar() for param in self.params):
+            # CommGroup keeps the allocation records for its GlobalTensor objects.
+            tensors = getattr(group, "_tensors", None)
+            if tensors is None:
+                raise RuntimeError("Sunmmio tensor validation requires Sunsim CommGroup tensor allocation records.")
+            tensor_ids = {id(tensor) for tensor in tensors}
+
+        func = _require_primary_prim_func(self.ir_module)
+        tensor_meta = func.attrs.get("tensor_meta", {}) if func.attrs else {}
+        device_args = []
+        rank_bindings = []
+        for rank, values in enumerate(rank_args):
+            args = list(values)
+            args.insert(rank_index, rank)
+            self._validate_abi_arg_count(args)
+            for index, param in enumerate(self.params):
+                value = args[index]
+                if param.is_scalar():
+                    if isinstance(value, global_tensor_type):
+                        raise TypeError(f"Sunmmio chip {rank} argument {index} is a scalar slot, got a GlobalTensor.")
+                elif not isinstance(value, global_tensor_type) or value.device != rank:
+                    raise TypeError(
+                        f"Sunmmio chip {rank} argument {index} must be a GlobalTensor allocated with group[{rank}].global_tensor."
+                    )
+                elif id(value) not in tensor_ids:
+                    raise ValueError(
+                        f"Sunmmio chip {rank} argument {index} must belong to the launch CommGroup. "
+                        f"Allocate it with group[{rank}].global_tensor."
+                    )
+            runtime_args = self.abi.materialize_runtime_args(args, self._resolve_sunsim_marker_dim)
+            device_args.append(runtime_args)
+            rank_bindings.append(self._bind_rank_shapes(rank, tensor_meta, args, runtime_args))
+
+        for target in self.abi.peer_writable_dram:
+            index = target.index
+            name = self.abi.device_param_names[index]
+            addresses = [args[index].addr for args in device_args]
+            if len(set(addresses)) != 1:
+                rank_addresses = ", ".join(f"rank {rank}={addr:#x}" for rank, addr in enumerate(addresses))
+                raise ValueError(
+                    f"Sunmmio remote-writable DRAM argument {name!r} must use the same address on every rank. Got {rank_addresses}."
+                )
+
+            # Each sender computes the peer address using its own launch
+            # scalars. Every potential receiver must cover the largest span.
+            required = max(target.required_bytes(bindings) for bindings in rank_bindings)
+            for rank, args in enumerate(device_args):
+                tensor = args[index]
+                label = f"Sunmmio rank {rank} remote-writable DRAM argument {name!r}"
+                dtype = getattr(tensor, "dtype", None)
+                if str(dtype) != target.dtype:
+                    raise TypeError(f"{label} requires dtype {target.dtype}, got {dtype}.")
+                capacity = getattr(tensor, "local_bytes", None)
+                if capacity is None or capacity < required:
+                    raise ValueError(f"{label} requires at least {required} bytes per core, got {capacity}.")
+
+        return device_args
+
+    def _bind_rank_shapes(self, rank: int, tensor_meta: Any, args: Sequence[Any], runtime_args: Sequence[Any]) -> dict[str, Any]:
+        # CommGroup bypasses the host packed API. Validate the same dynamic
+        # dimensions, even if a scalar was projected out of the device ABI.
+        bindings = dict(zip(self.abi.device_param_names, runtime_args, strict=True))
+        dimensions = []
+        for index, name in enumerate(self.abi.public_param_names):
+            if name not in tensor_meta:
+                bindings.setdefault(name, args[index])
+                continue
+            for dim, expr in enumerate(tensor_meta[name].get("rank_shape", ())):
+                if isinstance(expr, tir.IntImm):
+                    continue
+                actual = self._resolve_sunsim_marker_dim(args[index], "shape", dim)
+                if isinstance(expr, tir.Var):
+                    bindings.setdefault(expr.name, actual)
+                dimensions.append((name, dim, expr, actual))
+
+        for name, dim, expr, actual in dimensions:
+            expected = resolve_dimension(expr, bindings)
+            if actual != expected:
+                raise ValueError(f"Sunmmio rank {rank} argument {name!r} shape[{dim}] must be {expected}, got {actual}.")
+        return bindings
+
+    @staticmethod
+    def _stage_sucomm_heaps(group, sunsim) -> list[int]:
+        from ctypes import c_int64
+
+        import numpy as np
+
+        make_blocks = tvm.ffi.get_global_func("tl.MakeSuCommControlBlocks")
+        # The FFI transports signed integers. Preserve the full aperture bit pattern.
+        apertures = [c_int64(subdevice.north_pcie_aperture).value for rank in range(len(group)) for subdevice in group[rank].subdevices]
+        core_count = sunsim.commgroup.MESH_CORES
+
+        def blocks(rank, heaps):
+            packed = make_blocks(rank, heaps, apertures)
+            return np.frombuffer(packed, dtype=np.uint8).reshape(core_count, -1)
+
+        # CommGroup stages every declared tensor, so retain one heap per rank
+        # on the group and repack the control blocks for each launch.
+        heaps = getattr(group, "_tilelang_sucomm_heaps", None)
+        if heaps is None:
+            shape = blocks(0, [0] * len(group)).shape
+            heaps = [group[rank].global_tensor(shape, np.uint8, placement=sunsim.S16(0)) for rank in range(len(group))]
+        addresses = [heap.addr for heap in heaps]
+        if len(set(addresses)) != 1:
+            raise ValueError("SuComm heaps must share one device address. Declare tensors in matching order on every chip.")
+        for rank, heap in enumerate(heaps):
+            heap.array = blocks(rank, addresses)
+        group._tilelang_sucomm_heaps = heaps
+        return addresses
 
     @staticmethod
     def _import_sunsim():
@@ -240,7 +442,7 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
         return sunsim
 
     def _prepare_sunsim_args(self, args: Sequence[Any], sunsim) -> list[Any]:
-        self._validate_abi_arg_count(args)
+        args = self._prepare_explicit_args(args)
 
         marker_types = (sunsim.Input, sunsim.Output, sunsim.Inout)
         descriptor_type = sunsim.Descriptor

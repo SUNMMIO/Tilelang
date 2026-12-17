@@ -1246,15 +1246,25 @@ private:
         PrimExpr src =
             MakeRegionExpr(op->src, src_slot_range, /*access_mask=*/1);
         PrimExpr active = count > make_zero(count.dtype());
-        PrimExpr signal =
-            single_signal ? Call(DataType::Handle(), dist_signal_route(),
-                                 {op->signal_resource, active})
-                          : Call(DataType::Handle(), dist_signal_group_route(),
-                                 {op->signal_resource, source_index,
-                                  generation_index, active});
+        PrimExpr route;
+        if (row_domain && offset == 0) {
+          // Local hops have no remote notification. The receiver indexes
+          // its own counts by the origin row, specialized by LowerDistRouting.
+          PrimExpr received = CountLoad(op->recv_counts, op->recv_counts_range,
+                                        rank_id_, current_row, true);
+          route = Call(DataType::Handle(), dist_local_row_route(),
+                       {active, received > make_zero(received.dtype())});
+        } else if (single_signal) {
+          route = Call(DataType::Handle(), dist_signal_route(),
+                       {op->signal_resource, active});
+        } else {
+          route = Call(
+              DataType::Handle(), dist_signal_group_route(),
+              {op->signal_resource, source_index, generation_index, active});
+        }
         schedule.push_back(Evaluate(
             Call(DataType::Handle(), DistPutOp::Get(),
-                 {src, dst_slot, dst_rank, dst_row, signal, op->current_core},
+                 {src, dst_slot, dst_rank, dst_row, route, op->current_core},
                  CompilerRegionAnnotations())));
       }
     }

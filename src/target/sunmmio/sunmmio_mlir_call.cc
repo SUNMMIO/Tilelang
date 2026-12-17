@@ -1,18 +1,22 @@
 #include "sunmmio_mlir_call.h"
 
+#include "../../layout/cute_layout.h"
 #include "../sunmmio_utils.h"
+#include "sunmmio_mlir_function.h"
 #include "sunmmio_mlir_type.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/Verifier.h"
 #include "npuir/Dialect/SUVM/IR/Attributes.h"
 #include "npuir/Dialect/SUVM/IR/Dialect.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
 #include "npuir/Dialect/SUVM/IR/Types.h"
 
+#include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/logging.h>
 
 #include <algorithm>
@@ -28,14 +32,17 @@ namespace codegen {
 namespace {
 
 std::string MapMemoryScopeName(mlir::suvm::MemorySpace space) {
-  switch (space) {
-  case mlir::suvm::MemorySpace::global:
+  using mlir::suvm::symbolizeMemorySpace;
+  if (space == symbolizeMemorySpace("global").value()) {
     return "global";
-  case mlir::suvm::MemorySpace::asram:
+  }
+  if (space == symbolizeMemorySpace("asram").value()) {
     return "shared.asram";
-  case mlir::suvm::MemorySpace::wsram:
+  }
+  if (space == symbolizeMemorySpace("wsram").value()) {
     return "shared.wsram";
-  case mlir::suvm::MemorySpace::rsram:
+  }
+  if (space == symbolizeMemorySpace("rsram").value()) {
     return "shared.rsram";
   }
   LOG(FATAL) << "Unsupported SUVM memory space";
@@ -45,38 +52,6 @@ std::string MapMemoryScopeName(mlir::suvm::MemorySpace space) {
 template <typename OpType> void VerifyAsyncOp(OpType op, const char *callee) {
   ICHECK(llvm::succeeded(op.verify()))
       << callee << " generated an invalid SUVM operation";
-}
-
-template <typename OpType>
-void VerifyA4EMulticastOp(OpType op, const char *callee) {
-  VerifyAsyncOp(op, callee);
-  ICHECK(llvm::succeeded(op.verifyWithDeviceArch(mlir::suvm::DeviceArch::a4e)))
-      << callee << " violates A4E multicast data-path constraints";
-}
-
-SunmmioMlirContext::SyncUnitMask MapSyncUnits(int64_t mask) {
-  constexpr tl::SunmmioSyncUnits kKnownUnits =
-      tl::kSunmmioSyncOdma0 | tl::kSunmmioSyncOdma1 | tl::kSunmmioSyncTc |
-      tl::kSunmmioSyncHlink | tl::kSunmmioSyncVlink | tl::kSunmmioSyncVector |
-      tl::kSunmmioSyncRsram;
-  ICHECK_GE(mask, 0) << "Sunmmio sync unit mask must be non-negative";
-  ICHECK_EQ(static_cast<tl::SunmmioSyncUnits>(mask) & ~kKnownUnits, 0U)
-      << "Sunmmio sync unit mask contains unsupported bits: " << mask;
-
-  SunmmioMlirContext::SyncUnitMask units = SunmmioMlirContext::kNoSyncUnits;
-  auto add = [&](tl::SunmmioSyncUnits bit, mlir::suvm::SyncUnits unit) {
-    if ((static_cast<tl::SunmmioSyncUnits>(mask) & bit) != 0) {
-      units |= SunmmioMlirContext::ToSyncUnitMask(unit);
-    }
-  };
-  add(tl::kSunmmioSyncOdma0, mlir::suvm::SyncUnits::odma0);
-  add(tl::kSunmmioSyncOdma1, mlir::suvm::SyncUnits::odma1);
-  add(tl::kSunmmioSyncTc, mlir::suvm::SyncUnits::tc);
-  add(tl::kSunmmioSyncHlink, mlir::suvm::SyncUnits::hlink);
-  add(tl::kSunmmioSyncVlink, mlir::suvm::SyncUnits::vlink);
-  add(tl::kSunmmioSyncVector, mlir::suvm::SyncUnits::vector);
-  add(tl::kSunmmioSyncRsram, mlir::suvm::SyncUnits::rsram);
-  return units;
 }
 
 SunMMIOType ConvertMemTensorType(mlir::suvm::MemTensorType memtensor_type,
@@ -120,7 +95,9 @@ SunMMIOValue SunmmioMlirCall::RegionCall(
     const std::string &result_name, const std::string &buffer_handle,
     const std::vector<SunMMIOValue> &mins, const std::vector<int64_t> &extents,
     DataType ret_dtype, const SunMMIOType &ret_type, int64_t byte_offset,
-    bool preserve_unit_dims) {
+    bool preserve_region_rank, bool allow_rank3,
+    const std::optional<std::vector<int64_t>> &planned_tiled_dims,
+    const std::optional<std::vector<int64_t>> &planned_view_shape) {
   SunmmioMlirType type(ctx_);
 
   mlir::Value source = ctx_.LookupMLIRValue(buffer_handle);
@@ -161,21 +138,65 @@ SunMMIOValue SunmmioMlirCall::RegionCall(
   mlir::SmallVector<int64_t, 4> shape;
   mlir::SmallVector<int64_t, 4> tiled_dims;
 
-  shape.reserve(extents.size());
-  for (int64_t i = 0; i < static_cast<int64_t>(extents.size()); ++i) {
-    if (preserve_unit_dims || extents[i] != 1) {
-      shape.push_back(extents[i]);
-      tiled_dims.push_back(i);
+  if (planned_tiled_dims.has_value()) {
+    ICHECK(planned_view_shape.has_value());
+    ICHECK_EQ(planned_tiled_dims->size(), planned_view_shape->size());
+    ICHECK(!planned_tiled_dims->empty() && planned_tiled_dims->size() <= 2)
+        << "Planned tl.tileop.region expects one or two tiled dimensions";
+
+    std::vector<int64_t> seen_dims;
+    for (size_t i = 0; i < planned_tiled_dims->size(); ++i) {
+      int64_t dim = (*planned_tiled_dims)[i];
+      int64_t extent = (*planned_view_shape)[i];
+      ICHECK_GE(dim, 0);
+      ICHECK_LT(dim, static_cast<int64_t>(extents.size()));
+      ICHECK_GT(extent, 0);
+      ICHECK(std::find(seen_dims.begin(), seen_dims.end(), dim) ==
+             seen_dims.end())
+          << "Planned tl.tileop.region contains duplicate tiled dim " << dim;
+      seen_dims.push_back(dim);
+      ICHECK_EQ(extents[dim], extent)
+          << "Planned tl.tileop.region view extent " << extent
+          << " does not match region extent " << extents[dim] << " at dim "
+          << dim;
+      shape.push_back(extent);
+      tiled_dims.push_back(dim);
+    }
+  } else {
+    ICHECK(!planned_view_shape.has_value());
+    shape.reserve(extents.size());
+    bool preserve_exact_rank = preserve_region_rank && extents.size() <= 3;
+    bool collapse_single_matrix_view = preserve_exact_rank &&
+                                       extents.size() == 3 && extents[0] == 1 &&
+                                       memtensor_ty.getShape()[0] != 1;
+    for (int64_t i = 0; i < static_cast<int64_t>(extents.size()); ++i) {
+      bool preserve_dim =
+          preserve_exact_rank && !(collapse_single_matrix_view && i == 0);
+      if (preserve_dim || extents[i] != 1) {
+        int64_t view_extent = extents[i];
+        if (preserve_dim && extents[i] == memtensor_ty.getShape()[i]) {
+          // MMA must cover each tiled layout dimension completely, including
+          // any padded carrier allocated for the logical buffer shape.
+          view_extent = memtensor_ty.getLayout().getDimSize(i);
+          ICHECK_GE(view_extent, extents[i])
+              << "tl.mma_sunmmio layout extent cannot be smaller than its "
+                 "logical buffer extent";
+        }
+        shape.push_back(view_extent);
+        tiled_dims.push_back(i);
+      }
+    }
+    if (shape.empty()) {
+      ICHECK(!extents.empty())
+          << "tl.tileop.region expects at least one region dimension";
+      shape.push_back(1);
+      tiled_dims.push_back(0);
     }
   }
-  if (shape.empty()) {
-    ICHECK(!extents.empty())
-        << "tl.tileop.region expects at least one region dimension";
-    shape.push_back(1);
-    tiled_dims.push_back(0);
-  }
-  ICHECK(mlir::suvm::SUVMDialect::isSupportedTileViewRank(shape.size()))
-      << "tl.tileop.region exceeds the SUVM tile_view rank limit, got "
+  ICHECK(shape.size() == 1 || shape.size() == 2 ||
+         (allow_rank3 && shape.size() == 3))
+      << "tl.tileop.region expects one or two tiled dimensions, or three for "
+         "operations that support rank-3 views, but got "
       << shape.size();
 
   mlir::Type elem_ty = memtensor_ty.getElementType();
@@ -248,6 +269,9 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
                                    DataType ret_dtype,
                                    const SunMMIOType &ret_type) {
   SunmmioMlirType type(ctx_);
+  if (callee != "tl.broadcast_") {
+    ctx_.SubmitPreparedMcasts(type.MakeDebugLoc("broadcast_submit"));
+  }
   auto get_int_attr = [&](const char *key) -> std::optional<int64_t> {
     auto it = attrs.find(key);
     if (it == attrs.end()) {
@@ -266,6 +290,13 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     ICHECK(value) << "SunMMIO call attr `" << key << "` must be bool";
     return *value;
   };
+  bool close_mcast =
+      get_bool_attr(SunMMIOCallAttrKey::kCloseMcast).value_or(false);
+  if (close_mcast && callee != "tl.sunmmio_sync") {
+    ctx_.CloseCompletedMcastsBeforeBoundary(
+        type.MakeDebugLoc("multicast_post_barrier"),
+        /*close_drained_links=*/true);
+  }
   auto get_string_attr = [&](const char *key) -> std::optional<std::string> {
     auto it = attrs.find(key);
     if (it == attrs.end()) {
@@ -384,11 +415,11 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     ctx_.barrier_by_mask[key] = barrier_op.getBarrier();
     return barrier_op.getBarrier();
   };
-  auto emit_barrier_arrive_and_wait = [&](mlir::Value barrier) {
+  auto emit_raw_barrier_arrive_and_wait = [&](mlir::Value barrier) {
     (void)mlir::suvm::BarrierArriveAndWaitOp::create(
         ctx_.builder, type.MakeDebugLoc("barrier_arrive_and_wait"), barrier);
   };
-  auto emit_candidate_barrier_wait =
+  auto emit_raw_candidate_barrier_wait =
       [&](mlir::Value dynamic_mask, const std::vector<int64_t> &candidates) {
         ICHECK(dynamic_mask) << "dynamic barrier mask is missing";
         ICHECK(!candidates.empty())
@@ -411,19 +442,90 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
 
           mlir::Block &then_block = if_op.getThenRegion().front();
           ctx_.builder.setInsertionPointToStart(&then_block);
-          emit_barrier_arrive_and_wait(
+          emit_raw_barrier_arrive_and_wait(
               lookup_static_barrier_for_mask(candidate));
 
           mlir::Block &else_block = if_op.getElseRegion().front();
           ctx_.builder.setInsertionPointToStart(&else_block);
           if (index + 1 < candidates.size()) {
             emit_case(index + 1);
+          } else {
+            mlir::LLVM::Trap::create(ctx_.builder, type.Loc());
           }
 
           ctx_.builder.setInsertionPointAfter(if_op);
         };
 
         emit_case(0);
+      };
+  auto emit_raw_planned_barrier_wait =
+      [&](const std::string &barrier_key,
+          const std::optional<int64_t> &participant_mask,
+          const std::vector<int64_t> &candidates, mlir::Value dynamic_mask) {
+        if (!candidates.empty()) {
+          emit_raw_candidate_barrier_wait(dynamic_mask, candidates);
+          return;
+        }
+        auto barrier_it = ctx_.barrier_by_mask.find(barrier_key);
+        ICHECK(barrier_it != ctx_.barrier_by_mask.end() && barrier_it->second)
+            << "planned multicast barrier participant_mask="
+            << (participant_mask ? std::to_string(*participant_mask)
+                                 : barrier_key)
+            << " has no corresponding tl.barrier_init.";
+        emit_raw_barrier_arrive_and_wait(barrier_it->second);
+      };
+
+  const auto link_units =
+      SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::hlink) |
+      SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vlink);
+  auto emit_sync = [&](SunmmioMlirContext::SyncUnitMask requested_units) {
+    SunmmioMlirContext::SyncUnitMask units_mask =
+        requested_units & ctx_.PendingSyncUnits();
+    if (units_mask == SunmmioMlirContext::kNoSyncUnits) {
+      return;
+    }
+    mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
+    mlir::suvm::SyncOp::create(
+        ctx_.builder, type.MakeDebugLoc("sunmmio_sync"),
+        mlir::suvm::SyncUnitsAttr::get(&ctx_.mlir_ctx, units));
+    ctx_.CompletePendingSyncUnits(units_mask);
+  };
+
+  auto drain_pending_before_barrier =
+      [&](SunmmioMlirContext::SyncUnitMask shared_link =
+              SunmmioMlirContext::kNoSyncUnits,
+          SunmmioMlirContext::SyncUnitMask deferred_units =
+              SunmmioMlirContext::kNoSyncUnits) {
+        emit_sync(ctx_.PendingSyncUnits() & ~deferred_units);
+        ctx_.CloseCompletedMcastEpochs(
+            link_units & ~shared_link,
+            type.MakeDebugLoc("multicast_post_barrier"));
+        ICHECK_EQ(ctx_.PendingSyncUnits() & ~deferred_units,
+                  SunmmioMlirContext::kNoSyncUnits)
+            << "barrier reached with pending asynchronous operations";
+      };
+
+  auto odma_sync_unit = [&](mlir::suvm::Unit unit) {
+    ICHECK(unit == mlir::suvm::Unit::Odma0 || unit == mlir::suvm::Unit::Odma1);
+    return SunmmioMlirContext::ToSyncUnitMask(
+        unit == mlir::suvm::Unit::Odma0 ? mlir::suvm::SyncUnits::odma0
+                                        : mlir::suvm::SyncUnits::odma1);
+  };
+
+  auto complete_mcast_using_odma =
+      [&](SunmmioMlirContext::SyncUnitMask sending_odma) {
+        SunmmioMlirContext::SyncUnitMask links =
+            SunmmioMlirContext::kNoSyncUnits;
+        for (const auto *epoch :
+             {&ctx_.pending_hlink_epoch, &ctx_.pending_vlink_epoch}) {
+          if (epoch->has_value() &&
+              (epoch->value().sending_odma & sending_odma) != 0) {
+            links |= epoch->value().link;
+          }
+        }
+        emit_sync(links);
+        ctx_.CloseCompletedMcastEpochs(
+            links, type.MakeDebugLoc("multicast_post_barrier"));
       };
 
   if (callee == "tl.barrier_init") {
@@ -467,7 +569,8 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
         dynamic_mask =
             type.ResolveValue(operands[0], ctx_.builder.getI64Type());
       }
-      emit_candidate_barrier_wait(dynamic_mask, candidates);
+      drain_pending_before_barrier();
+      emit_raw_candidate_barrier_wait(dynamic_mask, candidates);
     } else {
       auto barrier_it = ctx_.barrier_by_mask.find(barrier_key);
       ICHECK(barrier_it != ctx_.barrier_by_mask.end() && barrier_it->second)
@@ -475,22 +578,50 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
           << (participant_mask ? std::to_string(*participant_mask)
                                : barrier_key)
           << " has no corresponding tl.barrier_init.";
-      emit_barrier_arrive_and_wait(barrier_it->second);
+      drain_pending_before_barrier();
+      emit_raw_barrier_arrive_and_wait(barrier_it->second);
     }
     return SunMMIOValue{ret_dtype, result_name, ret_type};
   } else if (callee == "tl.sunmmio_sync") {
     int64_t mask = get_int_attr(SunMMIOCallAttrKey::kSyncUnits).value_or(0);
-    SunmmioMlirContext::SyncUnitMask units_mask = MapSyncUnits(mask);
+    SunmmioMlirContext::SyncUnitMask units_mask =
+        SunmmioMlirContext::MapSyncUnits(mask);
     ICHECK_NE(units_mask, SunmmioMlirContext::kNoSyncUnits)
         << "tl.sunmmio_sync requires at least one hardware unit";
-    if (!ctx_.HasPendingSyncUnits(units_mask)) {
-      return SunMMIOValue{ret_dtype, result_name, ret_type};
+    if (close_mcast) {
+      ICHECK_EQ(ctx_.PendingSyncUnits(), units_mask)
+          << "planned multicast completion does not match pending operations";
+      drain_pending_before_barrier();
+    } else {
+      emit_sync(units_mask);
     }
-    mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
-    mlir::suvm::SyncOp::create(
-        ctx_.builder, type.MakeDebugLoc("sunmmio_sync"),
-        mlir::suvm::SyncUnitsAttr::get(&ctx_.mlir_ctx, units));
-    ctx_.CompletePendingSyncUnits(units_mask);
+    return SunMMIOValue{ret_dtype, result_name, ret_type};
+  } else if (callee.rfind("tl.device_lib.", 0) == 0) {
+    // Check the actual emitted view shapes, after layout/rank adaptation.
+    // topk's implementation loops over input rows and ignores output rows.
+    auto input_type = mlir::cast<mlir::suvm::TileViewType>(
+        ctx_.LookupValue(operands[0], "device_lib_input").getType());
+    bool topk = callee == "tl.device_lib.topk";
+    for (size_t i = 1; i < (topk ? 3U : 2U); ++i) {
+      auto output_type = mlir::cast<mlir::suvm::TileViewType>(
+          ctx_.LookupValue(operands[i], "device_lib_output").getType());
+      ICHECK_EQ(input_type.getShape()[0], output_type.getShape()[0])
+          << "Device library input/output view row counts must match";
+      if (!topk)
+        ICHECK(input_type.getShape() == output_type.getShape())
+            << "Device library unary input/output view shapes must match";
+    }
+    mlir::OperationState state(type.MakeDebugLoc("device_lib"),
+                               "suvm.device_lib." + callee.substr(14));
+    for (const auto &operand : operands)
+      state.addOperands(ctx_.LookupValue(operand, "device_lib_operand"));
+    auto *operation = ctx_.builder.create(state);
+    ICHECK(mlir::succeeded(mlir::verify(operation)))
+        << "Invalid device library call: " << callee;
+    ctx_.AddPendingSyncOperation(
+        operation,
+        SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vector) |
+            SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::rsram));
     return SunMMIOValue{ret_dtype, result_name, ret_type};
   } else if (callee == "tl.dma_copy") {
     ICHECK_GE(operands.size(), 2)
@@ -508,9 +639,10 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     auto dst_ty = mlir::dyn_cast<mlir::suvm::TileViewType>(dst.getType());
     ICHECK(dst_ty) << "tl.dma_copy expects destination to be a suvm.tile_view";
 
+    mlir::suvm::Unit unit = require_odma_unit();
+    complete_mcast_using_odma(odma_sync_unit(unit));
     auto copy_op = mlir::suvm::CopyAsyncOp::create(
-        ctx_.builder, type.MakeDebugLoc("dma_copy"), src, dst,
-        require_odma_unit());
+        ctx_.builder, type.MakeDebugLoc("dma_copy"), src, dst, unit);
     VerifyAsyncOp(copy_op, "tl.dma_copy");
     ctx_.AddPendingSyncOperation(
         copy_op.getOperation(), SunmmioMlirContext::ToSyncUnitMask(
@@ -539,9 +671,11 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     ICHECK(dst_ty) << "tl.sunmmio_layout_transform expects destination to be a "
                       "suvm.tile_view";
 
+    mlir::suvm::Unit unit = require_odma_unit();
+    complete_mcast_using_odma(odma_sync_unit(unit));
     auto transform_op = mlir::suvm::TransformAsyncOp::create(
         ctx_.builder, type.MakeDebugLoc("sunmmio_layout_transform"), src, dst,
-        mlir::suvm::PadModeAttr{}, require_odma_unit());
+        mlir::suvm::PadModeAttr{}, unit);
     VerifyAsyncOp(transform_op, "tl.sunmmio_layout_transform");
     ctx_.AddPendingSyncOperation(
         transform_op.getOperation(),
@@ -567,9 +701,10 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     ICHECK(dst_ty)
         << "tl.sunmmio_transpose expects destination to be a suvm.tile_view";
 
+    mlir::suvm::Unit unit = require_odma_unit();
+    complete_mcast_using_odma(odma_sync_unit(unit));
     auto transpose_op = mlir::suvm::TransposeAsyncOp::create(
-        ctx_.builder, type.MakeDebugLoc("sunmmio_transpose"), src, dst,
-        require_odma_unit());
+        ctx_.builder, type.MakeDebugLoc("sunmmio_transpose"), src, dst, unit);
     VerifyAsyncOp(transpose_op, "tl.sunmmio_transpose");
     ctx_.AddPendingSyncOperation(
         transpose_op.getOperation(),
@@ -577,9 +712,15 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
 
     return SunMMIOValue{ret_dtype, result_name, ret_type};
   } else if (callee == "tl.broadcast_") {
-    ICHECK(operands.size() == 3 || operands.size() == 4)
-        << "tl.broadcast_ expects src, dst, mask, and optional src_core "
-           "operands";
+    bool has_lane_mask =
+        get_bool_attr(SunMMIOCallAttrKey::kHasLaneMask).value_or(false);
+    bool has_dynamic_participant =
+        get_bool_attr(SunMMIOCallAttrKey::kHasDynamicParticipantMask)
+            .value_or(false);
+    size_t expected_operands = 4U + static_cast<size_t>(has_lane_mask) +
+                               static_cast<size_t>(has_dynamic_participant);
+    ICHECK_EQ(operands.size(), expected_operands)
+        << "tl.broadcast_ has inconsistent lane/participant-mask operands";
 
     mlir::Value src = ctx_.LookupMLIRValue(operands[0].value);
     ICHECK(src) << "Missing MLIR source tile view for tl.broadcast_ `"
@@ -594,11 +735,41 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     ICHECK(dst_ty)
         << "tl.broadcast_ expects destination to be a suvm.tile_view";
 
-    mlir::Value mask = ctx_.LookupMLIRValue(operands[2].value);
-    if (!mask) {
-      mask = type.ResolveValue(operands[2], ctx_.builder.getI64Type());
+    mlir::Value send_mask = ctx_.LookupMLIRValue(operands[2].value);
+    if (!send_mask) {
+      send_mask = type.ResolveValue(operands[2], ctx_.builder.getI64Type());
     }
-    mask = ensure_i64(mask, "tl.broadcast_ mask");
+    send_mask = ensure_i64(send_mask, "tl.broadcast_ send_mask");
+
+    mlir::Value recv_mask = ctx_.LookupMLIRValue(operands[3].value);
+    if (!recv_mask) {
+      recv_mask = type.ResolveValue(operands[3], ctx_.builder.getI64Type());
+    }
+    recv_mask = ensure_i64(recv_mask, "tl.broadcast_ recv_mask");
+
+    mlir::Value lane_mask;
+    size_t next_operand = 4;
+    if (has_lane_mask) {
+      lane_mask = ctx_.LookupMLIRValue(operands[next_operand].value);
+      if (!lane_mask) {
+        lane_mask = type.ResolveValue(operands[next_operand],
+                                      ctx_.builder.getI64Type());
+      }
+      lane_mask = ensure_i64(lane_mask, "tl.broadcast_ lane_mask");
+      ++next_operand;
+    }
+
+    mlir::Value dynamic_participant_mask;
+    if (has_dynamic_participant) {
+      dynamic_participant_mask =
+          ctx_.LookupMLIRValue(operands[next_operand].value);
+      if (!dynamic_participant_mask) {
+        dynamic_participant_mask = type.ResolveValue(operands[next_operand],
+                                                     ctx_.builder.getI64Type());
+      }
+      dynamic_participant_mask = ensure_i64(dynamic_participant_mask,
+                                            "tl.broadcast_ participant_mask");
+    }
 
     std::string direction_name =
         get_string_attr(SunMMIOCallAttrKey::kDirection).value_or("");
@@ -607,55 +778,127 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     auto direction = direction_name == "row" ? mlir::suvm::McastDirection::row
                                              : mlir::suvm::McastDirection::col;
 
-    auto create_mcast = [&]() {
-      auto mcast_op = mlir::suvm::MulticastAsyncOp::create(
-          ctx_.builder, type.MakeDebugLoc("broadcast"), src, dst, mask,
-          direction, require_odma_unit());
-      VerifyA4EMulticastOp(mcast_op, "tl.broadcast_");
-      return mcast_op;
-    };
-    auto emit_link_sync = [&]() {
-      mlir::suvm::SyncUnits link = direction == mlir::suvm::McastDirection::row
-                                       ? mlir::suvm::SyncUnits::hlink
-                                       : mlir::suvm::SyncUnits::vlink;
-      mlir::suvm::SyncOp::create(
-          ctx_.builder, type.MakeDebugLoc("broadcast_sync"),
-          mlir::suvm::SyncUnitsAttr::get(&ctx_.mlir_ctx, link));
+    std::string barrier_key = parse_barrier_mask_key();
+    std::optional<int64_t> participant_mask =
+        get_int_attr(SunMMIOCallAttrKey::kParticipantMask);
+    std::vector<int64_t> candidates = parse_candidate_masks();
+
+    mlir::suvm::Unit sending_unit = require_odma_unit();
+    SunmmioMlirContext::SyncUnitMask sending_odma =
+        odma_sync_unit(sending_unit);
+    mlir::suvm::SyncUnits link = direction == mlir::suvm::McastDirection::row
+                                     ? mlir::suvm::SyncUnits::hlink
+                                     : mlir::suvm::SyncUnits::vlink;
+    SunmmioMlirContext::SyncUnitMask link_mask =
+        SunmmioMlirContext::ToSyncUnitMask(link);
+    auto direction_attr =
+        mlir::suvm::McastDirectionAttr::get(&ctx_.mlir_ctx, direction);
+    auto unit_attr = mlir::suvm::UnitAttr::get(&ctx_.mlir_ctx, sending_unit);
+    auto create_config = [&](mlir::UnitAttr pinned) {
+      return mlir::suvm::MulticastConfigOp::create(
+          ctx_.builder, type.MakeDebugLoc("broadcast_config"), src, dst,
+          send_mask, recv_mask, lane_mask, direction_attr, unit_attr, pinned);
     };
 
-    if (operands.size() == 4) {
-      mlir::Value src_core = ctx_.LookupMLIRValue(operands[3].value);
-      if (!src_core) {
-        src_core = type.ResolveValue(operands[3], ctx_.builder.getI64Type());
+    if (get_bool_attr(SunMMIOCallAttrKey::kPutBroadcast).value_or(false)) {
+      ctx_.SubmitPreparedMcasts(type.MakeDebugLoc("broadcast_submit"));
+      drain_pending_before_barrier();
+      mlir::scf::IfOp if_op;
+      if (participant_mask) {
+        auto loc = type.Loc();
+        auto core = mlir::suvm::GetCoreIdOp::create(ctx_.builder, loc,
+                                                    ctx_.builder.getI64Type());
+        auto one = mlir::arith::ConstantIntOp::create(ctx_.builder, loc, 1, 64);
+        auto core_bit =
+            mlir::arith::ShLIOp::create(ctx_.builder, loc, one, core);
+        auto mask = mlir::arith::ConstantIntOp::create(ctx_.builder, loc,
+                                                       *participant_mask, 64);
+        auto member_bit =
+            mlir::arith::AndIOp::create(ctx_.builder, loc, core_bit, mask);
+        auto member = mlir::arith::CmpIOp::create(
+            ctx_.builder, loc, mlir::arith::CmpIPredicate::eq, member_bit,
+            core_bit);
+        if_op = mlir::scf::IfOp::create(ctx_.builder, loc, member,
+                                        /*withElseRegion=*/false);
+        ctx_.builder.setInsertionPointToStart(&if_op.getThenRegion().front());
       }
-      src_core = ensure_i64(src_core, "tl.broadcast_ src_core");
+      emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
+                                    dynamic_participant_mask);
+      auto config_op = create_config(ctx_.builder.getUnitAttr());
+      emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
+                                    dynamic_participant_mask);
+      ctx_.AddPreparedMcast(config_op.getConfig(),
+                            {link_mask, sending_odma, false, barrier_key,
+                             participant_mask, candidates,
+                             dynamic_participant_mask});
+      ctx_.SubmitPreparedMcasts(type.MakeDebugLoc("broadcast_submit"));
+      emit_sync(link_mask);
+      ctx_.CloseCompletedMcastEpochs(
+          link_mask, type.MakeDebugLoc("multicast_post_barrier"));
+      if (if_op) {
+        ctx_.builder.setInsertionPointAfter(if_op);
+      }
+      return SunMMIOValue{ret_dtype, result_name, ret_type};
+    }
 
-      mlir::Value core_id = mlir::suvm::GetCoreIdOp::create(
-                                ctx_.builder, type.MakeDebugLoc("get_core_id"))
-                                .getResult();
-      core_id = ensure_i64(core_id, "suvm.get_core_id result");
-      mlir::Value is_src = mlir::arith::CmpIOp::create(
-          ctx_.builder, type.Loc(), mlir::arith::CmpIPredicate::eq, core_id,
-          src_core);
-
-      auto if_op = mlir::scf::IfOp::create(ctx_.builder, type.Loc(),
-                                           mlir::TypeRange{}, is_src,
-                                           /*withElseRegion=*/false);
-
-      mlir::Block &then_block = if_op.getThenRegion().front();
-      ctx_.builder.setInsertionPointToStart(&then_block);
-      (void)create_mcast();
-      emit_link_sync();
-
-      ctx_.builder.setInsertionPointAfter(if_op);
-    } else {
-      auto mcast_op = create_mcast();
-      ctx_.AddPendingSyncOperation(
-          mcast_op.getOperation(),
-          SunmmioMlirContext::ToSyncUnitMask(
-              direction == mlir::suvm::McastDirection::row
-                  ? mlir::suvm::SyncUnits::hlink
-                  : mlir::suvm::SyncUnits::vlink));
+    if ((ctx_.PreparedMcastLinks() & link_mask) != 0 ||
+        (ctx_.PreparedMcastOdmas() & sending_odma) != 0) {
+      SunmmioMlirContext::SyncUnitMask prepared_links =
+          ctx_.PreparedMcastLinks();
+      ctx_.SubmitPreparedMcasts(type.MakeDebugLoc("broadcast_submit"));
+      emit_sync(prepared_links);
+      ctx_.CloseCompletedMcastEpochs(
+          prepared_links, type.MakeDebugLoc("multicast_post_barrier"));
+    }
+    bool uses_hlink = direction == mlir::suvm::McastDirection::row;
+    auto &previous =
+        uses_hlink ? ctx_.pending_hlink_epoch : ctx_.pending_vlink_epoch;
+    const auto &other =
+        uses_hlink ? ctx_.pending_vlink_epoch : ctx_.pending_hlink_epoch;
+    auto planned_other_link =
+        get_int_attr(SunMMIOCallAttrKey::kSharedMcastBarrier);
+    bool share_barrier =
+        planned_other_link && ctx_.prepared_mcast_epochs.empty() && previous &&
+        previous->link_complete && previous->sending_odma == sending_odma &&
+        previous->barrier_key == barrier_key &&
+        previous->participant_mask == participant_mask &&
+        previous->candidate_masks == candidates &&
+        (!other ||
+         (!other->link_complete && other->sending_odma != sending_odma)) &&
+        SunmmioMlirContext::MapSyncUnits(*planned_other_link) ==
+            (other ? other->link : SunmmioMlirContext::kNoSyncUnits);
+    if (!share_barrier) {
+      complete_mcast_using_odma(sending_odma);
+    }
+    emit_sync(sending_odma);
+    auto config_op = create_config(mlir::UnitAttr{});
+    // The previous transfer has released its configuration slot. Its peers
+    // will rendezvous at the new pre-barrier after configuring this transfer.
+    // Keep only the local work that TIR proved independent of this broadcast.
+    int64_t deferred =
+        get_int_attr(SunMMIOCallAttrKey::kMcastDeferredSync).value_or(0);
+    constexpr int64_t local_units =
+        tl::kSunmmioSyncOdma0 | tl::kSunmmioSyncOdma1 | tl::kSunmmioSyncTc;
+    ICHECK_EQ(deferred & ~local_units, 0)
+        << "only local TC and ODMA waits can be deferred past a multicast";
+    drain_pending_before_barrier(
+        share_barrier ? link_mask : SunmmioMlirContext::kNoSyncUnits,
+        SunmmioMlirContext::MapSyncUnits(deferred));
+    emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
+                                  dynamic_participant_mask);
+    if (share_barrier) {
+      previous.reset();
+    }
+    SunmmioMlirContext::PendingMcastEpoch epoch{link_mask,
+                                                sending_odma,
+                                                false,
+                                                barrier_key,
+                                                participant_mask,
+                                                candidates,
+                                                dynamic_participant_mask};
+    ctx_.AddPreparedMcast(config_op.getConfig(), std::move(epoch));
+    if (get_bool_attr(SunMMIOCallAttrKey::kMcastBatchEnd).value_or(true)) {
+      ctx_.SubmitPreparedMcasts(type.MakeDebugLoc("broadcast_submit"));
     }
 
     return SunMMIOValue{ret_dtype, result_name, ret_type};
@@ -696,7 +939,6 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
         require_bool_attr(SunMMIOCallAttrKey::kTransB, "tl.mma_sunmmio transB");
     mlir::UnitAttr trans_attr =
         trans_b ? ctx_.builder.getUnitAttr() : mlir::UnitAttr();
-
     auto mma_op = mlir::suvm::TcMmaOp::create(
         ctx_.builder, type.MakeDebugLoc("mma_sunmmio"), c, a, w, c, accumulate,
         trans_attr);
@@ -735,6 +977,72 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
                << ")";
     TVM_FFI_UNREACHABLE();
   }
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def(
+      "tl.sunmmio.InferMXFieldDescriptors",
+      [](Target target, tir::Buffer parent, tl::Layout layout) {
+        // Query the dialect's type inference in an isolated, non-executable
+        // module.
+        (void)tl::GetSunmmioTileProcessorConfig(target);
+        SunmmioMlirContext ctx;
+        SunmmioMlirFunction function(ctx);
+        function.BeginModule();
+        SunMMIOType type;
+        type.kind = SunMMIOType::Kind::kMemTensor;
+        type.dtype = parent->dtype;
+        type.shape.assign(parent->shape.begin(), parent->shape.end());
+        type.memory_scope = "shared.rsram";
+        const auto *cute = layout.as<tl::CuteLayoutNode>();
+        ICHECK(cute) << "MX view requires a concrete CuteLayout";
+        auto hs = cute->GetModeShape();
+        auto st = cute->GetModeStride();
+        arith::Analyzer analyzer;
+        for (const auto &values : {hs, st}) {
+          for (const PrimExpr &value : values) {
+            ICHECK(analyzer.Simplify(value).as<IntImmNode>())
+                << "MX view requires a fully static parent layout";
+          }
+        }
+        type.layout_hshape.assign(hs.begin(), hs.end());
+        type.layout_hstride.assign(st.begin(), st.end());
+        for (auto level : cute->GetDimLevels())
+          type.layout_dim_levels.push_back(level.IntValue());
+        SunmmioMlirType types(ctx);
+        mlir::OperationState state(types.Loc(), "suvm.alloc");
+        state.addTypes(types.MapType(type));
+        mlir::Value source = ctx.builder.create(state)->getResult(0);
+        mlir::SmallVector<mlir::Type, 2> results;
+        ICHECK(mlir::succeeded(mlir::suvm::UnpackOp::inferReturnTypes(
+            &ctx.mlir_ctx, types.Loc(), mlir::ValueRange{source},
+            mlir::DictionaryAttr(), mlir::PropertyRef(), mlir::RegionRange(),
+            results)))
+            << "Cannot infer MX view fields from the parent layout";
+        ffi::Array<ffi::Map<ffi::String, ObjectRef>> descriptors;
+        for (int index : {1, 0}) {
+          auto field = mlir::cast<mlir::suvm::MemTensorType>(results[index]);
+          auto ints = [](llvm::ArrayRef<int64_t> values) {
+            ffi::Array<PrimExpr> out;
+            for (int64_t v : values)
+              out.push_back(IntImm(DataType::Int(32), v));
+            return out;
+          };
+          auto shape = ints(field.getShape());
+          auto fl = field.getLayout();
+          ffi::Array<Integer> levels;
+          for (auto level : fl.getDimLevels())
+            levels.push_back(Integer(level));
+          tl::CuteLayout field_layout(shape, ints(fl.getFlattenedHShape()),
+                                      ints(fl.getFlattenedHStride()), levels);
+          descriptors.push_back(
+              {{"shape", shape},
+               {"layout", field_layout},
+               {"byte_offset", Integer(field.getByteOffset())}});
+        }
+        return descriptors;
+      });
 }
 
 } // namespace codegen

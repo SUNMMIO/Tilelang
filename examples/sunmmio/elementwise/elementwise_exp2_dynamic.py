@@ -2,8 +2,8 @@ import argparse
 
 import tilelang
 import tilelang.language as T
-from tilelang.carver.arch import driver
 from tilelang.layout import make_zz_layout
+from tilelang.utils.target import get_sunmmio_target_mesh_config
 
 
 def ref_program(x):
@@ -60,12 +60,12 @@ def main(M=1024, N=1024):
     )
 
     placement = [sunsim.S(0), sunsim.S(1)]
-    layout = sunsim.Layout.zz(block_dims=(0, 1))
+    layout = sunsim.layout.blockwise(dims=(0, 1))
     b = sunsim.Output((M, N), np.float32, placement=placement, layout=layout)
     result = kernel(
         sunsim.Input(a, placement=placement, layout=layout),
         b,
-        mesh=driver.get_sunmmio_device_mesh_config(),
+        mesh=get_sunmmio_target_mesh_config("sunmmio"),
         timeout=240.0,
     )
 

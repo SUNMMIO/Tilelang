@@ -1,12 +1,17 @@
 import json
 
+import pytest
 import tilelang as tl
 import tilelang.language as T
 from tilelang import tvm
 from tilelang.engine.phase import should_force_let_inline
 from tilelang.layout import make_zz_layout
 from tilelang.utils.target import SUNMMIO_TARGET_DESC
-from testing.python.sunmmio.common.compile_pipeline import target
+from testing.python.sunmmio.common.codegen_validation import (
+    codegen_sunmmio_suvm_mlir,
+    validate_suvm_mlir_with_npuir_opt,
+)
+from testing.python.sunmmio.common.compile_pipeline import compile_test, target
 from tvm import tir
 
 
@@ -119,6 +124,26 @@ def _lower_ffn():
         ):
             mod = pipeline_pass(mod)
     return tl.transform.IfStmtBinding()(mod)
+
+
+@pytest.mark.parametrize("pipeline_mode", ("greedy", "ilp"))
+def test_ffn_pipeline_codegen_validates_with_npuir(tmp_path, pipeline_mode):
+    _, device_mod = compile_test(
+        mesh_ffn_new(num_stages=2),
+        target=tvm.target.Target(SUNMMIO_TARGET_DESC),
+        pass_configs={tl.PassConfigKey.TL_SUNMMIO_PIPELINE_MODE: pipeline_mode},
+        remove_header=True,
+    )
+    src = codegen_sunmmio_suvm_mlir(
+        device_mod,
+        expected_tokens=("suvm.mcast.submit", "suvm.sync"),
+    )
+    validate_suvm_mlir_with_npuir_opt(
+        src,
+        tmp_path,
+        mlir_filename=f"ffn_pipeline_{pipeline_mode}.mlir",
+        opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
+    )
 
 
 def _pipeline_loops(stmt):

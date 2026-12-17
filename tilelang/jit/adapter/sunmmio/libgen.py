@@ -22,9 +22,13 @@ SUNMMIO_CLANG_CFLAGS = (
     "--target=riscv64-sunmmio-elf",
     "-mno-relax",
     "-O2",
+    "-flto=full",
 )
 SUNMMIO_LDFLAGS = (
     "-fuse-ld=lld",
+    "-Wl,--defsym=_su_kernarg_addr=DTCM_KERNARGS_START",
+    # CommGroup can relocate the RSRAM arena in a copy of the ELF.
+    "-Wl,--emit-relocs,--no-relax",
     "-Wl,--no-warn-mismatch,--gc-sections",
     "-lnosys",
 )
@@ -444,6 +448,29 @@ __device static inline void pwln_init() {{
 """
 
 
+def _write_sunsim_pwln_linker_script(out_path: Path) -> Path:
+    out_path.write_text(
+        """\
+MEMORY
+{
+    PWLN_COEFFICIENTS (r) : ORIGIN = RSRAM_BASE,
+                          LENGTH = R_SRAM_STACK_START - RSRAM_BASE
+}
+
+SECTIONS
+{
+    .r.sram.common RSRAM_BASE :
+    {
+        KEEP(*(.r.sram.common))
+    } > PWLN_COEFFICIENTS
+}
+INSERT BEFORE .r.sram.stack;
+""",
+        encoding="utf-8",
+    )
+    return out_path
+
+
 def _render_sunsim_main_thunk(kernel_name: str) -> str:
     if not _C_IDENTIFIER_RE.match(kernel_name):
         raise ValueError(f"Sunmmio kernel name must be a C identifier for sunsim main thunk generation: {kernel_name!r}")
@@ -458,14 +485,13 @@ def _render_sunsim_main_thunk(kernel_name: str) -> str:
 
 extern "C" {{
 
-__attribute__((used, section(".kernargs"), aligned(8))) volatile unsigned char _kernel_arg_start[4096] = {{1}};
-__attribute__((used, section(".descriptors"), aligned(8))) volatile unsigned char _descriptor_start[4096] = {{1}};
+extern unsigned char _su_kernarg_addr[];
 
-void {kernel_name}(void *args);
+__device void {kernel_name}(void *args);
 
-int main(void) {{
+__device int main(void) {{
   pwln_init();
-  {kernel_name}(const_cast<unsigned char *>(_kernel_arg_start));
+  {kernel_name}(_su_kernarg_addr);
   return 0;
 }}
 
@@ -695,9 +721,10 @@ class SunmmioSuDeckLibraryGenerator(SunmmioLibraryGenerator):
 class SunmmioSunsimLibraryGenerator(SunmmioLibraryGenerator):
     """Build a sunsim-loadable ELF from Sunmmio LLVM IR."""
 
-    def __init__(self, target: Target, kernel_name: str, verbose: bool = False):
+    def __init__(self, target: Target, kernel_name: str, verbose: bool = False, *, requires_sucomm: bool = False):
         super().__init__(target, verbose)
         self.runtime_kernel_name = kernel_name
+        self.requires_sucomm = requires_sucomm
 
     def compile_lib(
         self,
@@ -717,7 +744,18 @@ class SunmmioSunsimLibraryGenerator(SunmmioLibraryGenerator):
         self._mlir_to_llvm_ir(mlir_path, llvm_path)
 
         thunk_path = self._write_main_thunk(build_dir)
-        kernel_obj = self._compile_kernel_obj(sunmmio_toolchain, llvm_path, build_dir, timeout)
+        kernel_ir = llvm_path
+        if self.requires_sucomm:
+            device_ir = find_npuir_tool("npuir-compile").with_name("suvm_device.ll")
+            if not device_ir.is_file():
+                raise FileNotFoundError(f"SuComm kernels require the NPU-IR device library at {device_ir}. Rebuild with SUNMMIO_TOOLCHAIN.")
+            kernel_ir = build_dir / "kernel.linked.ll"
+            _run_command(
+                [sunmmio_toolchain.root / "clang/bin/llvm-link", "-S", "-o", kernel_ir, llvm_path, device_ir],
+                description="Link Sunmmio kernel with the SuComm device library",
+                timeout=timeout,
+            )
+        kernel_obj = self._compile_kernel_obj(sunmmio_toolchain, kernel_ir, build_dir, timeout)
         thunk_obj = self._compile_thunk_obj(sunmmio_toolchain, thunk_path, build_dir, timeout)
         elf_path = self._link_elf(sunmmio_toolchain, kernel_obj, thunk_obj, build_dir, timeout)
 
@@ -770,8 +808,22 @@ class SunmmioSunsimLibraryGenerator(SunmmioLibraryGenerator):
         timeout: float | None,
     ) -> Path:
         elf_path = build_dir / SUNMMIO_KERNEL_ELF_FILE
+        device_linker_script = toolchain.resolve_device_ld(_target_mcpu(self.target))
+        linker_flags = [f"-Wl,-T,{device_linker_script}"]
+        if ".r.sram.common" not in device_linker_script.read_text(encoding="utf-8"):
+            pwln_linker_script = _write_sunsim_pwln_linker_script(build_dir / "pwln.ld")
+            linker_flags.append(f"-Wl,-T,{pwln_linker_script}")
         _run_command(
-            [toolchain.clangxx, *self._compile_flags(toolchain), kernel_obj, thunk_obj, *SUNMMIO_LDFLAGS, "-o", elf_path],
+            [
+                toolchain.clangxx,
+                *self._compile_flags(toolchain),
+                kernel_obj,
+                thunk_obj,
+                *SUNMMIO_LDFLAGS,
+                *linker_flags,
+                "-o",
+                elf_path,
+            ],
             description="Sunmmio sunsim ELF link",
             timeout=timeout,
         )

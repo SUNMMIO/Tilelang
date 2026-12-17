@@ -155,3 +155,7 @@ device TIR 和 MLIR。需要布局完整 metadata 时增加 `show_meta=True`；�
 
 输入需预先按 expert 和目标 Rank 打包。当前使用 identity compute 代替专家 MLP；
 非零 count 发送固定容量，零 count 跳过，用于验证通信数据通路。
+
+路由索引、路由权重和发送计数使用 1024 字节对齐的行主序布局。当前每个核负责 32 个路由条目，
+每行实际占用 256 个 32 位元素。调用方需按分片后的行距准备数据，专家数量和路由容量保持原值。
+编译测试还会执行 SUVM 到 LLVM 的 lowering，以检查 DRAM 拷贝和 ODMA 同步。

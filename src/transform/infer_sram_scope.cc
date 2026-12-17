@@ -30,6 +30,7 @@
 #include "arith/ir_visitor_with_analyzer.h"
 #include "common/attr.h"
 #include "common/loop_fusion_utils.h"
+#include "common/mx_view.h"
 #include "common/remap_buffer_rewriter.h"
 #include "common/union_find.h"
 #include "layout_reducer.h"
@@ -93,6 +94,14 @@ public:
     substituter.phase_ = Phase::kCollectInfo;
     fptr->body = substituter.VisitStmt(f->body);
 
+    // A gathered panel used in different operand banks needs readable
+    // storage. Stage each use from the live panel, including after partial
+    // or conditional gathers, instead of replaying a prior copy.
+    for (const Buffer &panel : substituter.gather_destinations_) {
+      if (substituter.conflicting_operands_.count(panel->data))
+        substituter.copy_source_buffers_.insert(panel);
+    }
+    substituter.PinCopySourcesToRsram();
     substituter.InferUnspecifiedBuffer();
 
     // Phase 2 inserts GEMM-local compact copies on the original IR. This must
@@ -112,6 +121,15 @@ public:
   }
 
 private:
+  Stmt VisitStmt_(const LetStmtNode *op) final {
+    if (IsMXFieldHandle(op->value) || HasMXShapePlaceholder(op->value)) {
+      // Scope inference revisits the body while replacing allocation handles.
+      // Address bindings are not arithmetic facts for its persistent analyzer.
+      return StmtExprMutator::VisitStmt_(op);
+    }
+    return IRMutatorWithAnalyzer::VisitStmt_(op);
+  }
+
   InferSramScopePass(arith::Analyzer *analyzer, Target target)
       : arith::IRMutatorWithAnalyzer(analyzer), target_(std::move(target)) {}
 
@@ -131,6 +149,11 @@ private:
     }
 
   private:
+    void VisitStmt_(const BlockRealizeNode *) final {
+      // Nested blocks own their allocations. Their uses are collected when
+      // RewriteBlockBuffers processes that block directly.
+    }
+
     void VisitStmt_(const BufferStoreNode *op) final {
       used_buffer_vars_.insert(op->buffer->data.get());
       StmtExprVisitor::VisitStmt_(op);
@@ -306,7 +329,11 @@ private:
   void CollectOperandScope(const BufferRegion &region,
                            const std::string &expected_scope) {
     Buffer buffer = region->buffer;
+    gemm_operand_vars_.insert(buffer->data);
     if ((buffer.scope() == "shared") || (buffer.scope() == "shared.dyn")) {
+      if (buffer_remap_.count(buffer) &&
+          buffer_remap_[buffer].scope() != expected_scope)
+        conflicting_operands_.insert(buffer->data);
       if (!buffer_remap_.count(buffer)) {
         buffer_remap_.Set(buffer, RemapBufferScope(buffer, expected_scope));
       }
@@ -345,35 +372,36 @@ private:
                          const std::string &expected_scope, Array<Stmt> *seq,
                          std::unordered_map<std::string, PrimExpr> *new_args) {
     Buffer buffer = region->buffer;
-    if ((buffer.scope() == "shared") || (buffer.scope() == "shared.dyn")) {
-      if (!buffer_remap_.count(buffer)) {
+    bool inferred_scope =
+        buffer.scope() == "shared" || buffer.scope() == "shared.dyn";
+    if (!buffer_remap_.count(buffer)) {
+      if (inferred_scope)
         return;
-      }
-      std::string current_scope = buffer_remap_[buffer].scope();
-      if (current_scope != expected_scope) {
-        auto transfer_region = MakeCompactRegion(region->region);
-        auto transfer_buffer =
-            MakeCompactBufferLike(buffer, region->region, current_scope);
-        PrimExpr src_region =
-            MakeConflictCopySource(buffer, region->region, current_scope,
-                                   expected_scope, operand_name);
-        PrimExpr dst_region =
-            MakeRegionExpr(transfer_buffer, transfer_region, /*access_mask=*/2);
-        Call copy_call =
-            Call(DataType::Handle(), Copy::Get(), {src_region, dst_region}, {});
-        seq->push_back(Evaluate(copy_call));
-        buffer_remap_.Set(transfer_buffer,
-                          RemapBufferScope(transfer_buffer, expected_scope));
-        new_args->insert(
-            {operand_key, MakeRegionExpr(transfer_buffer, transfer_region, 1)});
+      if (buffer.scope() != expected_scope) {
+        ICHECK(0) << "Specify invalid scope " << buffer.scope() << " of "
+                  << buffer << " in GEMM Sunmmio.";
       }
       return;
     }
 
-    if (buffer.scope() != expected_scope) {
-      ICHECK(0) << "Specify invalid scope " << buffer.scope() << " of "
-                << buffer << " in GEMM Sunmmio.";
-    }
+    std::string current_scope = buffer_remap_[buffer].scope();
+    if (current_scope == expected_scope)
+      return;
+
+    auto transfer_region = MakeCompactRegion(region->region);
+    auto transfer_buffer =
+        MakeCompactBufferLike(buffer, region->region, current_scope);
+    PrimExpr src_region = MakeConflictCopySource(
+        buffer, region->region, current_scope, expected_scope, operand_name);
+    PrimExpr dst_region =
+        MakeRegionExpr(transfer_buffer, transfer_region, /*access_mask=*/2);
+    Call copy_call =
+        Call(DataType::Handle(), Copy::Get(), {src_region, dst_region}, {});
+    seq->push_back(Evaluate(copy_call));
+    buffer_remap_.Set(transfer_buffer,
+                      RemapBufferScope(transfer_buffer, expected_scope));
+    new_args->insert(
+        {operand_key, MakeRegionExpr(transfer_buffer, transfer_region, 1)});
   }
 
   void CollectGemmScopes(const CallNode *call) {
@@ -574,6 +602,33 @@ private:
 
   PrimExpr VisitExpr_(const CallNode *op) final {
     if (InInfoCollectionPhase()) {
+      if (op->op.same_as(Op::Get("tl.tileop.comm_allgather"))) {
+        // The destination is an address descriptor, not an on-chip load.
+        // Keep real source reads and descriptor-index reads checked normally.
+        VisitExpr(op->args[0]);
+        BufferRegion dst = NormalizeToBufferRegion(op->args[1]);
+        bool forward_from_dst = Downcast<IntImm>(op->args[2])->value == 2;
+        if (forward_from_dst) {
+          ICHECK(dst->buffer.scope() != kSunmmioScopeASRAM &&
+                 dst->buffer.scope() != kSunmmioScopeWSRAM)
+              << "Full-mesh AllGather forwards data from the destination; "
+                 "gather into RSRAM before copying to a GEMM operand";
+        }
+        if (dst->buffer.scope() == "shared" ||
+            dst->buffer.scope() == "shared.dyn") {
+          gather_destinations_.insert(dst->buffer);
+          if (forward_from_dst)
+            copy_source_buffers_.insert(dst->buffer);
+          buffers_to_infer.insert(dst->buffer);
+        }
+        for (const Range &range : dst->region) {
+          VisitExpr(range->min);
+          VisitExpr(range->extent);
+        }
+        for (size_t i = 2; i < op->args.size(); ++i)
+          VisitExpr(op->args[i]);
+        return tvm::ffi::GetRef<Call>(op);
+      }
       auto tile_op = ParseOperator(tvm::ffi::GetRef<Call>(op));
       if (auto *copy = tile_op.as<CopyNode>()) {
         if (copy->dst.defined() && copy->src.defined() &&
@@ -581,11 +636,17 @@ private:
           buffer_source_map_[copy->dst] =
               BufferSourceInfo{copy->src, copy->src_range, copy->dst_range};
         }
+        if (copy->src.defined() && (copy->src.scope() == "shared" ||
+                                    copy->src.scope() == "shared.dyn" ||
+                                    IsSunmmioSramScope(copy->src.scope()))) {
+          copy_source_buffers_.insert(copy->src);
+        }
         return tvm::ffi::GetRef<Call>(op);
       }
     }
-    auto expr = StmtExprMutator::VisitExpr_(op);
-    return expr;
+    auto call = Downcast<Call>(StmtExprMutator::VisitExpr_(op));
+    return RewriteMXCopyAnnotations(
+        call, [&](const PrimExpr &x) { return VisitExpr(x); });
   }
 
   PrimExpr VisitExpr_(const VarNode *op) final {
@@ -616,6 +677,39 @@ private:
                   buffer->offset_factor, buffer->buffer_type);
   }
 
+  bool FeedsGemmOperand(const Buffer &buffer) const {
+    for (const auto &[dst, info] : buffer_source_map_) {
+      if (info.src_buffer->data.same_as(buffer->data) &&
+          gemm_operand_vars_.count(dst->data)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void PinCopySourcesToRsram() {
+    for (const Buffer &buffer : copy_source_buffers_) {
+      if (buffer.scope() == kSunmmioScopeRSRAM)
+        continue;
+      bool inferred_scope =
+          buffer.scope() == "shared" || buffer.scope() == "shared.dyn";
+      bool gemm_related =
+          gemm_operand_vars_.count(buffer->data) || FeedsGemmOperand(buffer);
+      if (!inferred_scope && !gemm_related)
+        continue;
+      const auto *ptr_type =
+          TVM_TYPE_AS(buffer->data->type_annotation, PointerTypeNode);
+      Type new_type = PointerType(ptr_type->element_type, kSunmmioScopeRSRAM);
+      Var new_var(buffer->data->name_hint, new_type);
+      var_remap_.Set(buffer->data, new_var);
+      buffer_remap_.Set(buffer,
+                        Buffer(new_var, buffer->dtype, buffer->shape, {},
+                               buffer->elem_offset, buffer->name,
+                               buffer->data_alignment, buffer->offset_factor,
+                               buffer->buffer_type));
+    }
+  }
+
   void InferUnspecifiedBuffer() {
     for (const auto &buffer : buffers_to_infer) {
       if (!buffer_remap_.count(buffer)) {
@@ -629,7 +723,13 @@ private:
   Map<Var, Var> var_remap_;
   std::unordered_map<Buffer, BufferSourceInfo, ObjectPtrHash, ObjectPtrEqual>
       buffer_source_map_;
+  std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
+      copy_source_buffers_;
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> gemm_operand_vars_;
 
+  std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
+      gather_destinations_;
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> conflicting_operands_;
   std::set<Buffer> buffers_to_infer;
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       original_alloc_buffers_;

@@ -10,6 +10,8 @@ class SunmmioMlirDist {
 public:
   explicit SunmmioMlirDist(SunmmioMlirContext &ctx) : ctx_(ctx), type_(ctx) {}
 
+  void Init(const SunMMIOValue &heap_ctrl);
+  void SignalReset(const SunMMIOValue &signal, const SunMMIOValue &index);
   SunMMIOValue Signal(const std::string &name, const SunMMIOType &type);
   SunMMIOValue BatchBegin(const std::string &name);
   void BatchPut(const SunMMIOValue &batch, const SunMMIOValue &peer,

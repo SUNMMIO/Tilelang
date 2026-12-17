@@ -861,6 +861,23 @@ def _queue_loop(loop_kind, body):
     )
 
 
+@pytest.mark.parametrize("loop_kind", ["for", "while"])
+def test_statically_empty_loop_submit_is_removed(loop_kind):
+    loop = _queue_loop(loop_kind, _dist_leaf("dist_submit_"))
+    body = tvm.tir.SeqStmt([loop, _queued_signal_put(), _dist_leaf("dist_submit_")])
+    names = collect_op_names(_inject_queue_body(body))
+    assert names.count("tl.dist_submit_") == 1
+    assert names.count("tl.dist_signal_put_") == 1
+
+
+@pytest.mark.parametrize("loop_kind", ["for", "while"])
+def test_empty_loop_submit_retains_wait_for_an_inflight_send(loop_kind):
+    loop = _queue_loop(loop_kind, _dist_leaf("dist_submit_"))
+    body = tvm.tir.SeqStmt([_queued_signal_put(), _dist_leaf("dist_submit_"), loop])
+    names = collect_op_names(_inject_queue_body(body))
+    assert names.count("tl.dist_submit_") == 2
+
+
 @pytest.mark.parametrize("jump", ["break", "continue"])
 @pytest.mark.parametrize("submit_after_loop", [False, True])
 def test_loop_jump_submission_is_rejected_at_production_entry(jump, submit_after_loop):

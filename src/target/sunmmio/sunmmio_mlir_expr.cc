@@ -165,6 +165,9 @@ SunMMIOValue SunmmioMlirExpr::ConstantInt(const std::string &result_name,
       << "MLIR module must be initialized before lowering Sunmmio expressions";
 
   mlir::Type value_type = MapMlirType(ctx_, type);
+  if (mlir::isa<mlir::FloatType>(value_type)) {
+    return ConstantFloat(result_name, std::to_string(v), type, dtype);
+  }
   mlir::TypedAttr value_attr;
   if (value_type.isIndex()) {
     value_attr = ctx_.builder.getIndexAttr(v);
@@ -294,6 +297,35 @@ SunMMIOValue SunmmioMlirExpr::Binary(const std::string &result_name,
                          .getResult();
     }
     break;
+  case BinaryOp::kFloorDiv:
+  case BinaryOp::kFloorMod: {
+    // Layout simplification can introduce negative residuals even for valid
+    // nonnegative addresses. Preserve floor semantics for signed operands.
+    if (op == BinaryOp::kFloorMod &&
+        result_type.kind == SunMMIOType::Kind::kScalar) {
+      // Both 1 and -1 give a zero remainder. Using 1 avoids overflowing
+      // the intermediate quotient when the numerator is the signed minimum.
+      mlir::Value minus_one = mlir::arith::ConstantIntOp::create(
+          ctx_.builder, loc, result_mlir_type, -1);
+      mlir::Value is_minus_one = ctx_.builder.createOrFold<mlir::arith::CmpIOp>(
+          loc, mlir::arith::CmpIPredicate::eq, rhs, minus_one);
+      mlir::Value one = mlir::arith::ConstantIntOp::create(ctx_.builder, loc,
+                                                           result_mlir_type, 1);
+      rhs = ctx_.builder.createOrFold<mlir::arith::SelectOp>(loc, is_minus_one,
+                                                             one, rhs);
+    }
+    mlir::Value quotient = mlir::arith::FloorDivSIOp::create(
+        ctx_.builder, loc, result_mlir_type, lhs, rhs);
+    if (op == BinaryOp::kFloorDiv) {
+      binary_value = quotient;
+    } else {
+      mlir::Value product = mlir::arith::MulIOp::create(
+          ctx_.builder, loc, result_mlir_type, quotient, rhs);
+      binary_value = mlir::arith::SubIOp::create(
+          ctx_.builder, loc, result_mlir_type, lhs, product);
+    }
+    break;
+  }
   case BinaryOp::kMod:
     if (flavor == ArithmeticFlavor::kFloat) {
       binary_value = mlir::arith::RemFOp::create(ctx_.builder, loc,

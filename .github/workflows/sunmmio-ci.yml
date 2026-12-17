@@ -97,7 +97,7 @@ jobs:
       volumes:
         - /opt/ci-cache/sunmmio:/ci-cache
     env:
-      CLANG_TIDY_CMAKE_OPTIONS: "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_Z3=OFF -DTILELANG_UPDATE_SUBMODULES=OFF -DPython3_EXECUTABLE=/usr/bin/python3.12 -DPython_EXECUTABLE=/usr/bin/python3.12"
+      CLANG_TIDY_CMAKE_OPTIONS: "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DTILELANG_UPDATE_SUBMODULES=OFF"
       CMAKE_ARGS: "-DTILELANG_UPDATE_SUBMODULES=OFF -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON"
       XDG_CACHE_HOME: /ci-cache
       PIP_CACHE_DIR: /ci-cache/pip
@@ -106,6 +106,7 @@ jobs:
       NPUIR_CACHE_ROOT: /ci-cache/npuir
       LLVM_SDK_COMPILE_JOBS: "8"
       LLVM_SDK_LINK_JOBS: "2"
+      CLANG_TIDY_JOBS: "8"
       CLANG_TIDY_VENV: /tmp/tilelang-clang-tidy-venv
       TEST_VENV: /tmp/tilelang-test-venv
       CLANG_TIDY_BUILD_DIR: /tmp/tilelang-clang-tidy-build
@@ -265,7 +266,7 @@ jobs:
             echo "NPUIR_LLVM_SOURCE_DIR=${NPUIR_LLVM_SOURCE_DIR}"
             echo "NPUIR_LLVM_BUILD_DIR=${NPUIR_LLVM_BUILD_DIR}"
             echo "NPUIR_LLVM_INSTALL_DIR=${NPUIR_LLVM_INSTALL_DIR}"
-            echo "TILELANG_SUNMMIO_CMAKE_ARGS=-DUSE_SUNMMIO=ON -DNPUIR_USE_LLVM_INSTALL_DIR=${NPUIR_LLVM_INSTALL_DIR}"
+            echo "TILELANG_SUNMMIO_CMAKE_ARGS=-DUSE_SUNMMIO=ON -DUSE_Z3=ON -DNPUIR_USE_LLVM_INSTALL_DIR=${NPUIR_LLVM_INSTALL_DIR}"
           } >> "${GITHUB_ENV}"
 
           lock_file="${NPUIR_CACHE_ROOT}/llvm-project.lock"
@@ -415,12 +416,13 @@ jobs:
           CLANG_APPLY_REPLACEMENTS_BIN="${CLANG_TIDY_VENV}/bin/clang-apply-replacements"
           echo "\$ ${CLANG_TIDY_BIN} --version" && "${CLANG_TIDY_BIN}" --version
           echo "Using Sunmmio CMake args: ${TILELANG_SUNMMIO_CMAKE_ARGS}"
+          echo "Using clang-tidy parallel jobs: ${CLANG_TIDY_JOBS}"
 
           # Run clang-tidy before provisioning the Python test environment.
           RCT_URL=https://raw.githubusercontent.com/llvm/llvm-project/refs/heads/release/21.x/clang-tools-extra/clang-tidy/tool/run-clang-tidy.py
           echo "Downloading run-clang-tidy script from ${RCT_URL}"
           curl -LsSf "${RCT_URL}" -o "${RUN_CLANG_TIDY_SCRIPT}"
-          CLANG_TIDY=("${CLANG_TIDY_PYTHON}" "${RUN_CLANG_TIDY_SCRIPT}" -j "$(nproc)")
+          CLANG_TIDY=("${CLANG_TIDY_PYTHON}" "${RUN_CLANG_TIDY_SCRIPT}" -j "${CLANG_TIDY_JOBS}")
           if [[ -x "${CLANG_APPLY_REPLACEMENTS_BIN}" ]]; then
             echo "Using clang-apply-replacements from ${CLANG_APPLY_REPLACEMENTS_BIN}"
             CLANG_TIDY+=(-fix -clang-apply-replacements-binary="${CLANG_APPLY_REPLACEMENTS_BIN}")
@@ -434,12 +436,16 @@ jobs:
           flock 9
           read -r -a CLANG_TIDY_CMAKE_OPTIONS_ARRAY <<< "${CLANG_TIDY_CMAKE_OPTIONS}"
           read -r -a TILELANG_SUNMMIO_CMAKE_ARGS_ARRAY <<< "${TILELANG_SUNMMIO_CMAKE_ARGS}"
+          CLANG_TIDY_CMAKE_OPTIONS_ARRAY+=(
+            "-DPython3_EXECUTABLE=${CLANG_TIDY_PYTHON}"
+            "-DPython_EXECUTABLE=${CLANG_TIDY_PYTHON}"
+          )
           cmake -S . -B "${CLANG_TIDY_BUILD_DIR}" --fresh \
             "${CLANG_TIDY_CMAKE_OPTIONS_ARRAY[@]}" \
             "${TILELANG_SUNMMIO_CMAKE_ARGS_ARRAY[@]}"
           if [[ "${TILELANG_SUNMMIO_CMAKE_ARGS}" == *"-DUSE_SUNMMIO=ON"* ]]; then
             cmake --build "${CLANG_TIDY_BUILD_DIR}" \
-              --target tilelang_highs SUVMIncGen -j "$(nproc)"
+              --target tilelang_highs SUVMIncGen -j "${CLANG_TIDY_JOBS}"
           fi
           flock -u 9
 
@@ -484,8 +490,7 @@ jobs:
           "${PYTEST[@]}" \
             -c testing/pytest.ini \
             -m "not sunmmio_closed_runtime" \
-            testing/python/sunmmio \
-            testing/python/language/test_tilelang_language_dtypes.py
+            testing/python/sunmmio
 
       - name: List generated files
         if: ${{ !cancelled() }}

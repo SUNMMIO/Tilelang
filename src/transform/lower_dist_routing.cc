@@ -50,6 +50,26 @@ bool HasCompilerGeneratedRegion(const Call &call) {
   return call->annotations.count(kDistCompilerRegionAttr) != 0;
 }
 
+struct LocalRowEnables {
+  PrimExpr send;
+  PrimExpr recv;
+};
+
+// Use the same on-chip put for local payloads and cross-rank staging.
+// PlanDistSignals checks that local cross-row transfers execute uniformly.
+Stmt MakeDistLocalPut(const PrimExpr &src, const PrimExpr &dst,
+                      const PrimExpr &src_core, const PrimExpr &dst_core,
+                      const LocalRowEnables &enables = {}) {
+  Array<PrimExpr> args{src, dst, IntImm(DataType::Int(32), -1), src_core,
+                       dst_core};
+  if (enables.send.defined()) {
+    args.push_back(enables.send);
+    args.push_back(enables.recv);
+  }
+  return Evaluate(Call(DataType::Handle(), PutOp::Get(), args,
+                       {{kCommDistLocalRouteAttr, Integer(1)}}));
+}
+
 class DistRoutePredicateNormalizer : public StmtExprMutator {
 private:
   Optional<Stmt> RewriteManualConditional(const IfThenElseNode *op,
@@ -361,9 +381,12 @@ private:
 
   Stmt MakeLocalTransfer(const PrimExpr &src, const PrimExpr &dst,
                          const PrimExpr &current_core, const PrimExpr &src_core,
-                         const PrimExpr &dst_core) {
+                         const PrimExpr &dst_core,
+                         const LocalRowEnables &enables = {}) {
     BufferRegion dst_region = NormalizeToBufferRegion(dst);
     Stmt copy = Evaluate(Call(DataType::Handle(), Copy::Get(), {src, dst}));
+    if (enables.send.defined())
+      copy = IfThenElse(enables.send, copy);
     Stmt guarded_copy = GuardCopyToRow(copy, current_core, src_core);
 
     PrimExpr same_row =
@@ -380,15 +403,16 @@ private:
       PrimExpr stage_read = MakeRegionExpr(staging->buffer, staging->region,
                                            /*access_mask=*/1);
       Stmt comm_put =
-          Evaluate(Call(DataType::Handle(), PutOp::Get(),
-                        {src, stage_write, I32(-1), src_core, dst_core}));
+          MakeDistLocalPut(src, stage_write, src_core, dst_core, enables);
       Stmt write_back =
           Evaluate(Call(DataType::Handle(), Copy::Get(), {stage_read, dst}));
+      // A bypassed hop leaves staging untouched. Never write it back.
+      if (enables.recv.defined())
+        write_back = IfThenElse(enables.recv, write_back);
       cross_row = SeqStmt::Flatten(Array<Stmt>{
           comm_put, GuardCopyToRow(write_back, current_core, dst_core)});
     } else {
-      cross_row = Evaluate(Call(DataType::Handle(), PutOp::Get(),
-                                {src, dst, I32(-1), src_core, dst_core}));
+      cross_row = MakeDistLocalPut(src, dst, src_core, dst_core, enables);
     }
     if (analyzer_->CanProve(Not(same_row))) {
       return cross_row;
@@ -436,12 +460,22 @@ private:
         Downcast<Integer>(call->annotations.at(kDistPutLocality))->value;
     if (!locality)
       return Evaluate(0);
+    const auto *route = call->args[4].as<CallNode>();
+    bool paired = route && route->op.same_as(dist_local_row_route());
+    LocalRowEnables enables;
+    if (paired) {
+      ICHECK_EQ(locality, kPutLocal);
+      ICHECK(HasCompilerGeneratedRegion(call));
+      enables = {route->args[0], route->args[1]};
+    }
     auto cases = call->annotations.Get(kDistPutRowCases);
     if (!cases) {
       if (!(locality & kPutLocal))
         return Evaluate(call);
       Stmt copy = MakeLocalTransfer(call->args[0], call->args[1], current_core,
-                                    current_core, current_core);
+                                    current_core, current_core, enables);
+      if (paired)
+        return copy;
       Stmt transfer =
           SelectLocalOrRemote({true, bool(locality & kPutRemote)},
                               call->args[2] == rank_id_, copy, Evaluate(call));
@@ -455,7 +489,8 @@ private:
         continue;
       Array<Stmt> transfers;
       Array<Array<Integer>> remote;
-      for (const auto &row : Downcast<Array<Array<Integer>>>(entry[1])) {
+      auto rows = Downcast<Array<Array<Integer>>>(entry[1]);
+      for (const auto &row : rows) {
         int64_t src_row = row[0]->value, dst_row = row[1]->value;
         if (!row[2]->value) {
           remote.push_back(row);
@@ -465,14 +500,21 @@ private:
           ValidateCrossRowRegionOffsets(call->args[0], call->args[1],
                                         "T.dist.put");
         PrimExpr col = CurrentCol(current_core);
+        LocalRowEnables hop;
+        if (paired) {
+          // Specialize the logical origin, keeping the actual BufferLoads
+          // local to the executing sender and receiver respectively.
+          hop.send = RewriteForSource(enables.send, current_core, src_row);
+          hop.recv = RewriteForSource(enables.recv, current_core, src_row);
+        }
         Stmt local = MakeLocalTransfer(
             RewriteForSource(call->args[0], current_core, src_row),
             RewriteForSource(call->args[1], current_core, src_row),
             current_core, I32(src_row * mesh_ncols_) + col,
-            I32(dst_row * mesh_ncols_) + col);
+            I32(dst_row * mesh_ncols_) + col, hop);
         transfers.push_back(local);
       }
-      if (!transfers.empty()) {
+      if (!paired && !transfers.empty()) {
         Stmt local =
             GuardDynamicSignal(call->args[4], SeqStmt::Flatten(transfers));
         transfers = {local};
@@ -892,9 +934,8 @@ private:
                                   /*access_mask=*/1);
         PrimExpr src_core = I32(src_row * mesh_ncols_) + current_col;
         PrimExpr egress_core = route.dst_row * I32(mesh_ncols_) + current_col;
-        statements.push_back(Evaluate(
-            Call(DataType::Handle(), PutOp::Get(),
-                 {route_src, stage_write, I32(-1), src_core, egress_core})));
+        statements.push_back(
+            MakeDistLocalPut(route_src, stage_write, src_core, egress_core));
 
         BufferRegion active_stage = CreatePredicateStaging(src_row);
         PrimExpr active_write = MakeRegionExpr(
@@ -905,9 +946,8 @@ private:
             current_row == I32(src_row),
             BufferStore(active_stage->buffer,
                         Cast(DataType::Int(32), peer_active), {I32(0)})));
-        statements.push_back(Evaluate(
-            Call(DataType::Handle(), PutOp::Get(),
-                 {active_read, active_write, I32(-1), src_core, egress_core})));
+        statements.push_back(
+            MakeDistLocalPut(active_read, active_write, src_core, egress_core));
         peer_active = BufferLoad(active_stage->buffer, {I32(0)}) !=
                       IntImm(DataType::Int(32), 0);
       }
@@ -989,9 +1029,8 @@ private:
         PrimExpr current_col = CurrentCol(current_core);
         PrimExpr src_core = I32(src_row * mesh_ncols_) + current_col;
         PrimExpr egress_core = route.dst_row * I32(mesh_ncols_) + current_col;
-        local_puts.push_back(Evaluate(
-            Call(DataType::Handle(), PutOp::Get(),
-                 {route_src, stage_write, I32(-1), src_core, egress_core})));
+        local_puts.push_back(
+            MakeDistLocalPut(route_src, stage_write, src_core, egress_core));
       }
       peer_entries.push_back(Call(DataType::Handle(), dist_peer_route(),
                                   {route.dst_row, route.dst_rank}));

@@ -20,6 +20,7 @@ from tilelang.jit.adapter.sunmmio import (
     SunmmioSunsimLibraryGenerator,
 )
 from tilelang.jit.adapter.sunmmio import libgen as sunmmio_libgen
+from tilelang.jit.adapter.sunmmio.abi import SunmmioDramRequirement
 from tilelang.jit.adapter.sunmmio.libgen import (
     NpuirTools,
     SunmmioKernelArtifact,
@@ -28,6 +29,7 @@ from tilelang.jit.adapter.sunmmio.libgen import (
 from tilelang.jit.adapter.sunmmio.host_wrapper import SunmmioSuDeckSourceWrapper
 from tilelang.jit.execution_backend import allowed_backends_for_target, resolve_execution_backend
 from tilelang.layout import make_row_major, make_zz_layout
+from tilelang.layout.cute_layout import CuteLayout
 from tilelang.utils.target import determine_target, target_is_sunmmio
 
 
@@ -113,16 +115,18 @@ def test_sunmmio_jit_projects_eliminated_public_scalar(tmp_path, monkeypatch):
 
     # Exercise the real JIT, including ABI construction; stop at the
     # independently validated SUVM interface before toolchain/ELF creation.
-    monkeypatch.setattr(SunmmioSuDeckLibraryGenerator, "compile_lib", lambda self: None)
-    monkeypatch.setattr(SunmmioSuDeckLibraryGenerator, "load_lib", lambda self, lib_path=None: None)
-    compiled = unroll_window_kernel.compile(world_size=2, bounded=True)
+    monkeypatch.setattr(SunmmioSunsimLibraryGenerator, "compile_lib", lambda self: None)
+    monkeypatch.setattr(SunmmioSunsimLibraryGenerator, "load_lib", lambda self, lib_path=None: None)
+    func = unroll_window_kernel.get_tir(world_size=2, bounded=True)
+    compiled = tilelang.compile(func, target="sunmmio", execution_backend="sunmmio_sunsim")
     abi = compiled.adapter.abi
     assert abi.public_param_names == ("rank_id", "n") and abi.device_param_names == ("rank_id",)
     assert abi.materialize_runtime_args([1, 7], lambda *_: None) == [1]
+    assert abi.requires_sucomm
     loaded = SunmmioKernelABI.from_json_dict(abi.to_json_dict())
     assert loaded == abi
     source = compiled.get_kernel_source()
-    artifact = tilelang.lower(unroll_window_kernel.get_tir(world_size=2, bounded=True), target="sunmmio")
+    artifact = tilelang.lower(func, target="sunmmio")
     assert source.strip() == artifact.kernel_source.strip()
     validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-device-validate"))
 
@@ -144,6 +148,37 @@ def test_projected_public_args_keep_hidden_tensor_index_and_rank():
         data["device_param_names"] = names
         with pytest.raises(ValueError):
             SunmmioKernelABI.from_json_dict(data)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_remote_dram_abi_preserves_strided_footprint(dynamic):
+    rows = tvm.tir.Var("m", "int32") if dynamic else 3
+    buffer = tvm.tir.decl_buffer((rows, 4), "int32", elem_offset=3)
+    layout = CuteLayout([rows, 4], [rows, 4], [256, 1], [1, 1])
+    target = SunmmioDramRequirement.from_buffer(0, buffer, layout._inner)
+    abi = SunmmioKernelABI(
+        kernel_name="main",
+        public_arg_count=3,
+        public_param_names=("rank", "m", "dst"),
+        device_param_names=("dst", "rank", "m"),
+        device_param_dtypes=("handle", "int32", "int32"),
+        runtime_scalars=(),
+        requires_sucomm=True,
+        peer_writable_dram=(target,),
+    )
+    metadata = json.loads(json.dumps(abi.to_json_dict()))
+    restored = SunmmioKernelABI.from_json_dict(metadata)
+    assert restored == abi
+    requirement = restored.peer_writable_dram[0]
+    assert requirement.required_bytes({"m": 3}) == (3 + 2 * 256 + 4) * 4
+    if dynamic:
+        assert requirement.required_bytes({"m": 7}) == (3 + 6 * 256 + 4) * 4
+        with pytest.raises(ValueError, match="missing scalar"):
+            requirement.required_bytes({})
+    metadata["peer_writable_dram_indices"] = [0]
+    del metadata["peer_writable_dram"]
+    with pytest.raises(ValueError, match="missing required field.*peer_writable_dram"):
+        SunmmioKernelABI.from_json_dict(metadata)
 
 
 def test_sunmmio_abi_reorders_public_args_to_device_order():
@@ -767,17 +802,20 @@ def test_sunmmio_sudeck_compile_emits_kernel_elf_without_thunk(tmp_path, monkeyp
     assert len(commands) == 4
     assert commands[0][:2] == [str(fake_toolchain.clangxx), "-c"]
     assert "--target=riscv64-sunmmio-elf" in commands[0]
+    assert "-flto=full" in commands[0]
     assert all(not flag.startswith("--sysroot=") for command in commands for flag in command)
     assert str(tmp_path / "kernel.ll") in commands[0]
     assert str(tmp_path / "kernel.o") in commands[0]
     assert commands[1][0] == str(fake_toolchain.clangxx)
     assert "-c" not in commands[1]
+    assert "-flto=full" in commands[1]
     assert str(tmp_path / "kernel.o") in commands[1]
     assert str(tmp_path / "kernel.elf") in commands[1]
     assert "-nostartfiles" in commands[1]
     assert "-lnosys" in commands[1]
     assert commands[2][:5] == ["cmake", "-S", str(tmp_path), "-B", str(tmp_path / "sudeck_launcher_cmake")]
-    assert f"-DCMAKE_PREFIX_PATH={sudeck_root.resolve()}" in commands[2]
+    prefix_arg = next(arg for arg in commands[2] if arg.startswith("-DCMAKE_PREFIX_PATH="))
+    assert str(sudeck_root.resolve()) in prefix_arg.removeprefix("-DCMAKE_PREFIX_PATH=").split(";")
     assert commands[3] == [
         "cmake",
         "--build",
@@ -795,6 +833,72 @@ def test_sunmmio_sudeck_compile_emits_kernel_elf_without_thunk(tmp_path, monkeyp
     assert "/usr/include/sunmmio" not in cmake_lists
     for command in commands:
         assert "main_thunk.o" not in command
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def _sunsim_put_kernel(route):
+    @T.prim_func
+    def main(output: T.MeshTensor((4096,), T.placement.mesh_as_line(0), dtype=T.int32, device_mesh_config=(4, 4))):
+        with T.Kernel() as core:
+            src = T.alloc_shared((256,), T.int32)
+            dst = T.alloc_shared((256,), T.int32)
+            T.fill(src, 100 + core)
+            T.fill(dst, -1)
+            if route == "horizontal" or route == "horizontal-double":
+                T.comm.put(src, dst, (0, 0), (0, 1))
+                if route == "horizontal-double":
+                    T.comm.put(src, dst, (0, 1), (0, 2))
+            elif route == "diagonal":
+                T.comm.put(src, dst, (0, 0), (1, 1))
+            elif route == "row-pairs":
+                T.comm.put(src, dst, core, (core // 2) * 2 + 1 - core % 2)
+            elif route == "column-pairs":
+                row = core // 4
+                peer = ((row // 2) * 2 + 1 - row % 2) * 4 + core % 4
+                T.comm.put(src, dst, core, peer)
+            elif route == "vertical-guarded":
+                if core % 4 == 0:
+                    T.comm.put(src, dst, (0, 0), (1, 0))
+            else:
+                T.comm.put(src, dst, (0, 0), (1, 0))
+                if route == "vertical-double":
+                    T.comm.put(src, dst, (1, 0), (2, 0))
+            T.copy(dst, output)
+
+    return main
+
+
+@pytest.mark.sunmmio_toolchain
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize(
+    ("route", "written_cores"),
+    [
+        ("horizontal", {1: 100}),
+        ("horizontal-double", {1: 100, 2: 101}),
+        ("vertical", {4: 100}),
+        ("vertical-double", {4: 100, 8: 104}),
+        ("vertical-guarded", {4: 100}),
+        ("diagonal", {4: 100, 5: 100}),
+        ("row-pairs", {core: 100 + (core ^ 1) for core in range(16)}),
+        ("column-pairs", {core: 100 + (core ^ 4) for core in range(16)}),
+    ],
+)
+def test_sunmmio_sunsim_put_communication_lines(tmp_path, route, written_cores):
+    _require_sunmmio_codegen()
+    _require_npuir_tools()
+    _require_sunmmio_toolchain()
+    sunsim = pytest.importorskip("sunsim")
+    import numpy as np
+
+    output = sunsim.Output((4096,), np.int32, placement=sunsim.S16(0))
+    result = _sunsim_put_kernel.compile(route)(output, timeout=60, working_dir=tmp_path)
+    assert result.exit_code == 0
+
+    expected = np.full((16, 256), -1, dtype=np.int32)
+    for core, value in written_cores.items():
+        expected[core] = value
+    np.testing.assert_array_equal(output.data, expected.reshape(-1))
 
 
 @pytest.mark.sunmmio_toolchain
@@ -1284,6 +1388,9 @@ define void @elem_add_kernel(ptr addrspace(4) %0) #0 !sunmmio.kernel_meta !1 {
     def fake_mlir_to_llvm_ir(mlir_path, llvm_path):
         Path(llvm_path).write_text(llvm_source, encoding="utf-8")
 
+    device_ld = tmp_path / "sysroot" / "riscv64-unknown-elf" / "lib" / "sunmmio" / "sunmmio-a4e" / "device.ld"
+    device_ld.parent.mkdir(parents=True)
+    device_ld.write_text("SECTIONS {}\n", encoding="utf-8")
     fake_toolchain = SunmmioToolchain(root=tmp_path, clangxx=tmp_path / "clang++")
     commands = []
 
@@ -1308,14 +1415,22 @@ define void @elem_add_kernel(ptr addrspace(4) %0) #0 !sunmmio.kernel_meta !1 {
     thunk = (tmp_path / "main_thunk.cpp").read_text(encoding="utf-8")
 
     assert generator.runtime_kernel_name == "elem_add_kernel"
-    assert "void elem_add_kernel(void *args);" in thunk
-    assert "elem_add_kernel(const_cast<unsigned char *>(_kernel_arg_start));" in thunk
+    assert "__device void elem_add_kernel(void *args);" in thunk
+    assert "__device int main(void)" in thunk
+    assert "extern unsigned char _su_kernarg_addr[];" in thunk
+    assert "elem_add_kernel(_su_kernarg_addr);" in thunk
     assert '#include "pwln_setup.h"' not in thunk
     assert 'section(".r.sram.common")' in thunk
     assert "static inline void pwln_init()" in thunk
     assert len(commands) == 3
     assert all("--target=riscv64-sunmmio-elf" in command for command in commands)
+    assert all("-flto=full" in command for command in commands)
     assert all(not flag.startswith("--sysroot=") for command in commands for flag in command)
+    assert "-Wl,--defsym=_su_kernarg_addr=DTCM_KERNARGS_START" in commands[2]
+    assert "-Wl,--emit-relocs,--no-relax" in commands[2]
+    assert f"-Wl,-T,{device_ld}" in commands[2]
+    assert f"-Wl,-T,{tmp_path / 'pwln.ld'}" in commands[2]
+    assert ".r.sram.common RSRAM_BASE" in (tmp_path / "pwln.ld").read_text(encoding="utf-8")
 
 
 @tilelang.jit(target="sunmmio")
@@ -1404,7 +1519,9 @@ def test_sunmmio_jit_row_major_copy_lowers_to_llvm_ir(tmp_path):
     assert "suvm.device_arch" in kernel.get_kernel_source()
     assert "define void @copy_kernel" in llvm_ir
     assert "sunmmio.kernel_meta" in llvm_ir
-    assert "su_odma_submit_direct" in llvm_ir
+    # The copy into RSRAM and the copy back to DRAM each start and wait on ODMA0.
+    assert llvm_ir.count("call void @su_odma_start_odma0(") == 2
+    assert llvm_ir.count("call void @llvm.riscv.sunmmio.odma0.wait(") == 2
 
 
 @pytest.mark.sunmmio_toolchain

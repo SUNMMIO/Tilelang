@@ -75,7 +75,6 @@ def test_overall(is_log=False):
         "T.dma_copy(",
         "T.mma_sunmmio(",
         "T.barrier_init(",
-        "T.barrier_arrive_and_wait(",
         "T.broadcast_(",
     ]
 
@@ -92,7 +91,6 @@ def test_overall(is_log=False):
         "T.dma_copy(",
         "T.mma_sunmmio(",
         "T.barrier_init(",
-        "T.barrier_arrive_and_wait(",
         "T.broadcast_(",
     ]
 

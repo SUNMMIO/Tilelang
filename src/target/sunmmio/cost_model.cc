@@ -4,10 +4,12 @@
  */
 
 #include "cost_model.h"
+#include "../../op/builtin.h"
 #include "../../op/comm.h"
 #include "../../op/utils.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <tvm/ffi/container/array.h>
 #include <tvm/runtime/logging.h>
@@ -55,6 +57,30 @@ struct VectorCoreCost {
     kFlopsPerCycle = 250,
   };
 };
+
+constexpr int kMXFP8CustomTypeCode = DataType::kCustomBegin;
+constexpr int kMXFP4CustomTypeCode = DataType::kCustomBegin + 1;
+
+bool IsMXFP8DType(DataType dtype) {
+  return dtype.code() == kMXFP8CustomTypeCode && dtype.bits() == 8 &&
+         dtype.lanes() == 1;
+}
+
+bool IsMXFP4DType(DataType dtype) {
+  return dtype.code() == kMXFP4CustomTypeCode && dtype.bits() == 4 &&
+         dtype.lanes() == 1;
+}
+
+bool IsMXDType(DataType dtype) {
+  return IsMXFP8DType(dtype) || IsMXFP4DType(dtype);
+}
+
+bool IsSupportedA4ETensorCorePair(DataType activation, DataType weight) {
+  if (activation.is_bfloat16()) {
+    return weight.is_bfloat16() || IsMXDType(weight);
+  }
+  return IsMXDType(activation) && IsMXDType(weight);
+}
 
 static bool ContainsExpr(const tvm::ffi::Array<PrimExpr> &exprs,
                          const PrimExpr &expr) {
@@ -240,17 +266,6 @@ float CostModel::EstimateTensorCoreDelay(const tir::Stmt &stmt) {
   ICHECK(call->op.same_as(Op::Get("tl.mma_sunmmio")))
       << "TensorCore command must call tl.mma_sunmmio: " << stmt;
 
-  const auto *A = call->args[0].as<CallNode>();
-  const auto *B = call->args[1].as<CallNode>();
-  ICHECK(A) << "TensorCore lhs fragment must be a CallNode: " << stmt;
-  ICHECK(B) << "TensorCore rhs fragment must be a CallNode: " << stmt;
-  ICHECK(A->args[2].as<IntImmNode>())
-      << "TensorCore row size must be IntImm: " << stmt;
-  ICHECK(B->args[3].as<IntImmNode>())
-      << "TensorCore col size must be IntImm: " << stmt;
-  ICHECK(A->args[3].as<IntImmNode>())
-      << "TensorCore reduction size must be IntImm: " << stmt;
-
   BufferRegion a_region = NormalizeToBufferRegion(call->args[0]);
   BufferRegion b_region = NormalizeToBufferRegion(call->args[1]);
   BufferRegion c_region = NormalizeToBufferRegion(call->args[2]);
@@ -258,24 +273,51 @@ float CostModel::EstimateTensorCoreDelay(const tir::Stmt &stmt) {
   DataType rhs_dtype = b_region->buffer->dtype;
   DataType output_dtype = c_region->buffer->dtype;
 
-  ICHECK(input_dtype.is_bfloat16())
-      << "Only bf16 TensorCore input is supported in current cost model: "
-      << stmt;
-  ICHECK(rhs_dtype == input_dtype)
-      << "TensorCore input dtypes must match for current cost model: " << stmt;
+  ICHECK(IsSupportedA4ETensorCorePair(input_dtype, rhs_dtype))
+      << "Unsupported TensorCore input dtypes in current cost model: "
+      << input_dtype << " x " << rhs_dtype << "; " << stmt;
 
-  auto row_size = A->args[2].as<IntImmNode>()->value;
-  auto col_size = B->args[3].as<IntImmNode>()->value;
-  auto acc_size = A->args[3].as<IntImmNode>()->value;
+  auto static_extent = [&](const BufferRegion &region, int axis,
+                           const char *operand) {
+    int rank = static_cast<int>(region->region.size());
+    ICHECK(rank == 2 || rank == 3) << "TensorCore " << operand
+                                   << " region must have rank 2 or 3: " << stmt;
+    int normalized_axis = axis < 0 ? rank + axis : axis;
+    const auto *extent =
+        region->region[normalized_axis]->extent.as<IntImmNode>();
+    ICHECK(extent) << "TensorCore " << operand
+                   << " region extent must be IntImm on axis "
+                   << normalized_axis << ": " << stmt;
+    return static_cast<int>(extent->value);
+  };
+
+  int row_size = static_extent(c_region, -2, "output");
+  int col_size = static_extent(c_region, -1, "output");
+  int acc_size = static_extent(a_region, -1, "activation");
+  int batch_size = 1;
+  for (const auto &[region, operand] :
+       {std::pair{a_region, "activation"}, std::pair{b_region, "weight"},
+        std::pair{c_region, "output"}}) {
+    if (region->region.size() != 3)
+      continue;
+    int extent = static_extent(region, 0, operand);
+    if (extent <= 1)
+      continue;
+    ICHECK(batch_size == 1 || batch_size == extent)
+        << "TensorCore batch extents must match: " << stmt;
+    batch_size = extent;
+  }
 
   /**
-   * For bf16 TensorCore MMA, the effective inner-loop gap is bounded by both
-   * the reduction depth and a minimum block count implied by the tile shape.
-   * The accumulator dtype contributes a small fixed latency difference between
+   * The effective inner-loop gap is bounded by the activation path's reduction
+   * throughput and a minimum block count implied by the tile shape. The
+   * accumulator dtype contributes a small fixed latency difference between
    * bf16 accumulation and fp32 accumulation.
    */
   int min_blk_num = (row_size <= 16 && col_size <= 32) ? 1 : 4;
-  int gap = std::max(ceil_div(acc_size, 32), min_blk_num);
+  int reduction_elems_per_cycle = IsMXDType(input_dtype) ? 128 : 32;
+  int gap =
+      std::max(ceil_div(acc_size, reduction_elems_per_cycle), min_blk_num);
   int st_dtype_delay = 0;
   if (output_dtype.is_bfloat16()) {
     st_dtype_delay = 8;
@@ -295,7 +337,7 @@ float CostModel::EstimateTensorCoreDelay(const tir::Stmt &stmt) {
    */
   float delay = 11 + 5 + 5 + st_dtype_delay +
                 ceil_div(row_size, 16) * ceil_div(col_size, 32) * gap + 70;
-  return delay;
+  return batch_size * delay;
 }
 
 float CostModel::EstimateODMADelay(const tir::Stmt &stmt) {
@@ -394,8 +436,8 @@ float CostModel::EstimateODMADelay(const tir::Stmt &stmt) {
 }
 
 struct VectorStmtFlopCost {
-  float repeated{0.0f};
-  float once{0.0f};
+  double repeated{0.0f};
+  double once{0.0f};
 };
 
 /**
@@ -410,7 +452,7 @@ struct VectorStmtFlopCost {
  */
 class VectorCoreFlopAnalyzer {
 public:
-  float Analyze(const Stmt &stmt) {
+  double Analyze(const Stmt &stmt) {
     VectorStmtFlopCost cost = AnalyzeStmt(stmt);
     return cost.once + cost.repeated;
   }
@@ -475,12 +517,46 @@ private:
     return cost;
   }
 
-  static float AnalyzeEvaluate(const EvaluateNode &eval) {
+  static double AnalyzeEvaluate(const EvaluateNode &eval) {
     const auto *call = eval.value.as<CallNode>();
     ICHECK(call) << "VectorCore Evaluate must wrap a CallNode.";
+    if (call->op.same_as(sunmmio_cumsum())) {
+      auto source = NormalizeToBufferRegion(call->args[0]);
+      // Each element is loaded and stored once. Each 128-lane segment
+      // executes seven scan adds and one carry add.
+      int64_t length = Downcast<IntImm>(source->region.back()->extent)->value;
+      return length * (8 * VectorCoreCost::kAddSubFlops +
+                       VectorCoreCost::kFirstLoadFlops +
+                       VectorCoreCost::kBufferStoreBaseFlops);
+    }
+    if (call->op.same_as(Op::Get("tl.device_lib"))) {
+      auto input = NormalizeToBufferRegion(call->args[1]);
+      double elements = 1;
+      for (const auto &range : input->region) {
+        const auto *extent = range->extent.as<IntImmNode>();
+        ICHECK(extent) << "Device library cost requires static region extents";
+        elements *= extent->value;
+      }
+      if (call->args[0].as<StringImmNode>()->value == "topk") {
+        const auto *k = call->args[4].as<IntImmNode>();
+        // Conservative scan-per-selection estimate; the library can reuse
+        // chunk summaries. Dynamic k uses the output capacity as an upper
+        // bound.
+        auto output = NormalizeToBufferRegion(call->args[2]);
+        double rounds =
+            k ? k->value
+              : output->region.back()->extent.as<IntImmNode>()->value;
+        return elements * rounds * VectorCoreCost::kReduceMinMaxFlops;
+      }
+      // A scheduling weight for a PWL refinement, not a measured latency.
+      return elements *
+             (2 * VectorCoreCost::kExp2Flops + 4 * VectorCoreCost::kMulFlops +
+              VectorCoreCost::kAddSubFlops + VectorCoreCost::kCompareFlops +
+              VectorCoreCost::kFirstLoadFlops +
+              VectorCoreCost::kBufferStoreBaseFlops);
+    }
     ICHECK(call->op == Op::Get("tl.vector_core_in_tile_reduce"))
-        << "An intrinsic on VectorCore should be "
-           "tl.vector_core_in_tile_reduce.";
+        << "Unsupported VectorCore intrinsic in cost model: " << call->op;
     const auto *reduce_kind = call->args[0].as<StringImmNode>();
     ICHECK(reduce_kind)
         << "VectorCore Evaluate call must carry a StringImm reduce kind.";
@@ -522,7 +598,7 @@ private:
       // branch together with the condition.
       VectorStmtFlopCost cond_cost = AnalyzeExpr(if_stmt->condition);
       VectorStmtFlopCost then_cost = AnalyzeStmt(if_stmt->then_case);
-      float branch_cost = then_cost.once + then_cost.repeated;
+      double branch_cost = then_cost.once + then_cost.repeated;
       if (if_stmt->else_case.defined()) {
         VectorStmtFlopCost else_cost = AnalyzeStmt(if_stmt->else_case.value());
         branch_cost =
@@ -543,8 +619,7 @@ private:
   tvm::ffi::Array<PrimExpr> materialized_constants_;
 };
 
-float CostModel::EstimateVectorCoreDelay(const tir::Stmt &stmt) {
-  auto ceil_div = [](int a, int b) { return (a + b - 1) / b; };
+double CostModel::EstimateVectorCoreDelay(const tir::Stmt &stmt) {
   /**
    * VectorCore delay is modeled from flop workload only. The recursive
    * analyzer walks both plain BufferStore loops and reduce blocks, and applies
@@ -555,11 +630,11 @@ float CostModel::EstimateVectorCoreDelay(const tir::Stmt &stmt) {
    * - generic cross-stmt expression reuse is intentionally not modeled yet
    */
   VectorCoreFlopAnalyzer analyzer;
-  float flops_cost = analyzer.Analyze(stmt);
-  return ceil_div(flops_cost, VectorCoreCost::kFlopsPerCycle);
+  return std::ceil(analyzer.Analyze(stmt) /
+                   static_cast<int>(VectorCoreCost::kFlopsPerCycle));
 }
 
-float CostModel::EstimateDelay(DeviceType device_type, const tir::Stmt &stmt) {
+double CostModel::EstimateDelay(DeviceType device_type, const tir::Stmt &stmt) {
   if (device_type == DeviceType::TensorCore) {
     return EstimateTensorCoreDelay(stmt);
   } else if (device_type == DeviceType::ODMA) {

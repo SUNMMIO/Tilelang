@@ -19,7 +19,6 @@ from testing.python.sunmmio.common.suvm_trace import trace_suvm_control_flow as 
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import collect_calls, collect_nodes, single_prim_func
 
-tilelang.env.disable_cache()
 os.environ.setdefault("SUNMMIO_TEST_PRINT", "0")
 os.environ.setdefault("SUNMMIO_TEST_LOG_IR", "0")
 
@@ -394,6 +393,39 @@ def integer_reconstruction_kernel(mode="narrow", extent=96, width=32, destinatio
             T.dist.wait_signal(ready, expected_delta=1)
 
     return main
+
+
+@tilelang.jit(target="sunmmio")
+def unrolled_batch_kernel(payload, submission, world_size: int = 1):
+    @T.prim_func
+    def main(rank: T.dist.RankId):
+        with T.Kernel():
+            src = T.alloc_shared((256,), T.int32)
+            dst = T.alloc_shared((256,), T.int32)
+            ready = T.dist.signal(kind=T.dist.SignalKind.SRAM_FLAGREG_INC, expect="manual")
+            T.fill(src, 7)
+            for _ in T.unroll(3, explicit=True):
+                if payload:
+                    T.dist.put(src, dst, (rank + 1) % world_size, signal=ready, submit=submission == "inline")
+                else:
+                    T.dist.put_signal(ready, (rank + 1) % world_size, submit=submission == "inline")
+                if submission == "explicit":
+                    T.dist.submit()
+            if submission == "grouped":
+                T.dist.submit()
+            T.dist.wait_signal(ready, expected_delta=3)
+
+    return main
+
+
+@pytest.mark.parametrize("payload", [False, True])
+@pytest.mark.parametrize("submission", ["inline", "explicit", "grouped"])
+def test_unrolled_batch_boundaries(tmp_path, payload, submission):
+    result, source = generate(unrolled_batch_kernel, tmp_path, payload=payload, submission=submission)
+    batches = 1 if submission == "grouped" else 3
+    assert len(collect_calls(result.device_mod, "tl.dist_submit_")) == batches
+    assert source.count("suvm.dist.batch_begin") == source.count("suvm.dist.batch_submit") == batches
+    assert source.count("suvm.dist.batch_signal") == 3
 
 
 def generate(factory, tmp_path, **kwargs):

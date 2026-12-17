@@ -30,6 +30,7 @@ try:
 except ImportError:  # Python < 3.11 for Self, < 3.10 for ParamSpec
     from typing_extensions import ParamSpec, Self
 from .. import dtypes as dt
+from ..mesh_symbols import _is_mesh_symbol
 from ..mesh_tensor import MeshTensorValue, TensorWithMeta, _unwrap_mesh_tensor
 from . import utils
 from tilelang.jit.exceptions import JITNoBuilderError, EagerJITBuildError
@@ -539,10 +540,11 @@ class Builder(BaseBuilder):
         if isinstance(value, MeshTensorValue):
             return value
         if isinstance(value, (Var, Buffer)):
-            # Bind TVM Var/Buffer names and also record scope so reusing the same
-            # Python name (e.g., loop vars like `i`) across different for-frames
-            # works without triggering out-of-scope errors.
-            IRBuilder.name(name, value)
+            # IRBuilder.name mutates the object, so a local alias must not
+            # rename mesh symbols shared by other PrimFuncs.
+            if not _is_mesh_symbol(value):
+                IRBuilder.name(name, value)
+            # Track the local binding's scope even for shared symbols.
             if name != "_":
                 frame = self.find_frame_idx(TIR_VAR_SCOPE_FRAME)
                 assert frame is not None, f"Variable `{name}` is not defined inside any control flow."
@@ -608,7 +610,8 @@ class Builder(BaseBuilder):
         elif isinstance(value, MeshTensorValue):
             return value
         elif isinstance(value, (Buffer, tir.IterVar, tir.Var)):
-            IRBuilder.name(name, value)
+            if not _is_mesh_symbol(value):
+                IRBuilder.name(name, value)
             return value
         elif isinstance(value, (PrimExpr, BufferRegion)):
             frame = tir.LetStmt(value)
@@ -1248,11 +1251,12 @@ class TirTemplate(Generic[_P, _T]):
             return self.prim_func
         values = self._parse_phase2_key(**given_tensor_args, **kwargs)
         subs = {name.orig_name: value for name, value in zip(self.matcher, values)}
-        builder = Builder()
-        builder.eager_jit = "phase2"
-        builder.eager_jit_subs = subs
-        with _dist_world_context_from_arguments(kwargs), builder.prim_func(self.name):
-            builder.instantiate_body(self.ir_gen)(**tensor_args, **kwargs)
+        with _dist_world_context_from_arguments(kwargs):
+            builder = Builder()
+            builder.eager_jit = "phase2"
+            builder.eager_jit_subs = subs
+            with builder.prim_func(self.name):
+                builder.instantiate_body(self.ir_gen)(**tensor_args, **kwargs)
         pf = builder.get()
         pf = builder.attach_metadata(pf)
         if builder.out_idx:
@@ -1291,6 +1295,10 @@ class JITFunc(Generic[_P, _T]):
 
     def _parse_phase1_key(self, *args, **kwargs):
         kwargs.update({k: v for k, v in zip(self.arg_names, args)})
+        if self.mode == "eager" and "world_size" in self.arg_names and "world_size" not in kwargs:
+            parameter = inspect.signature(self.orig_func).parameters["world_size"]
+            if parameter.default is not inspect.Parameter.empty:
+                kwargs["world_size"] = parameter.default
         tensor_args = {}
         for k in self.tensor_args:
             if k in kwargs:
@@ -1343,24 +1351,25 @@ class JITFunc(Generic[_P, _T]):
 
     def _build_tir_template(self, *args, **kwargs) -> TirTemplate[_P, _T]:
         """Build TIR template based on the execution mode."""
-        with _dist_world_context_for_call(self.orig_func, args, kwargs):
-            if self.mode == "lazy":
-                # lazy: function returns PrimFunc directly
+        if self.mode == "lazy":
+            with _dist_world_context_for_call(self.orig_func, args, kwargs):
                 return TirTemplate.from_lazy_style(self.orig_func.__name__, self.orig_func(*args, **kwargs))
-            elif self.mode == "eager":
-                # eager: trace function body through Builder to construct TIR
-                builder = Builder()
-                builder.eager_jit = "phase1"
-                with builder.prim_func(self.orig_func.__name__):
-                    builder.instantiate_body(self.ir_gen)(**self.tensor_args, **kwargs)
-                pf = builder.get()
-                pf = builder.attach_metadata(pf)
-                pf.orig_func = self.orig_func
-                if builder.out_idx:
-                    pf.out_idx_override = builder.out_idx
-                return TirTemplate.create(self.orig_func.__name__, pf, builder.constexpr_var, self.ir_gen)
-            else:
-                raise ValueError(f"Invalid jit mode: {self.mode}, expected 'lazy' or 'eager'")
+        if self.mode != "eager":
+            raise ValueError(f"Invalid jit mode: {self.mode}, expected 'lazy' or 'eager'")
+
+        # Eager template arguments omit tensors and can include T.const values.
+        # Use the compile-time world size without rebinding the Python signature.
+        with _dist_world_context_from_arguments(kwargs):
+            builder = Builder()
+            builder.eager_jit = "phase1"
+            with builder.prim_func(self.orig_func.__name__):
+                builder.instantiate_body(self.ir_gen)(**self.tensor_args, **kwargs)
+        pf = builder.get()
+        pf = builder.attach_metadata(pf)
+        pf.orig_func = self.orig_func
+        if builder.out_idx:
+            pf.out_idx_override = builder.out_idx
+        return TirTemplate.create(self.orig_func.__name__, pf, builder.constexpr_var, self.ir_gen)
 
     def parse_args(self, *args, **kwargs):
         """Parse arguments and return cache key and tensor args."""

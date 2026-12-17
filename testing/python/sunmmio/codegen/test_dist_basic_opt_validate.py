@@ -20,7 +20,6 @@ from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import collect_calls
 from testing.python.sunmmio.common.suvm_trace import trace_suvm_control_flow
 
-tilelang.env.disable_cache()
 os.environ.setdefault("SUNMMIO_TEST_PRINT", "0")
 os.environ.setdefault("SUNMMIO_TEST_LOG_IR", "0")
 
@@ -302,8 +301,8 @@ def test_signal_resources_and_widths(tmp_path, kind):
         assert "] =" not in update
     else:
         assert "] =" in update
-        assert (", i64" if kind.value.endswith("memory") else ", i8") in update
-    assert ", i64" in wait if kind.value.endswith("memory") else ", i8" in wait
+        assert ", i64" in update
+    assert ", i64" in wait
 
 
 def test_multiple_peers_share_one_batch(tmp_path):

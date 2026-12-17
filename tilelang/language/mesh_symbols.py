@@ -21,6 +21,11 @@ def _mesh_ncols_symbol() -> PrimExpr:
     return _mesh_ncols_var
 
 
+def _is_mesh_symbol(value: object) -> bool:
+    """Identify the shared mesh variables without marking the current kernel."""
+    return isinstance(value, tir.SizeVar) and (value.same_as(_mesh_nrows_var) or value.same_as(_mesh_ncols_var))
+
+
 def _current_builder():
     from tilelang.language.eager.builder import Builder
 

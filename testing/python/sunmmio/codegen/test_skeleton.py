@@ -9,14 +9,21 @@ from tilelang import tvm as tvm
 from tilelang.utils.target import determine_target
 
 from testing.python.sunmmio.common.compile_pipeline import target
-from testing.python.sunmmio.common.codegen_validation import print_sunmmio_codegen_debug
+from testing.python.sunmmio.common.codegen_validation import (
+    print_sunmmio_codegen_debug,
+    validate_suvm_mlir_with_npuir_opt,
+)
 
 # os.environ["SUNMMIO_TEST_LOG_IR"] = "1"
 os.environ.setdefault("SUNMMIO_TEST_PRINT", "0")
 
 
 def _to_device_kernel_func(func):
-    return func.with_attr("global_symbol", "main").with_attr("calling_conv", int(tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH))
+    return (
+        func.with_attr("global_symbol", "main")
+        .with_attr("calling_conv", int(tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH))
+        .with_attr("tir.is_global_func", True)
+    )
 
 
 def _primfunc_from_stmt(stmt):
@@ -28,16 +35,18 @@ def _resolve_transfer_units(mod, target):
     return tilelang.transform.ResolveSunmmioUnit()(mod)
 
 
-def build_sunmmio_module_without_compile(func):
+def build_sunmmio_module_without_compile(func, *, inject_sync=False):
     target = determine_target("Sunmmio", return_object=True)
     mod = tvm.IRModule({"main": _to_device_kernel_func(func)})
     mod = _resolve_transfer_units(mod, target)
+    if inject_sync:
+        mod = tilelang.transform.InjectSunmmioSync()(mod)
     builder = tvm.ffi.get_global_func("target.build.tilelang_sunmmio_without_compile")
     return builder(mod, target, "suvm")
 
 
-def build_sunmmio_source_without_compile(func):
-    src = build_sunmmio_module_without_compile(func).inspect_source()
+def build_sunmmio_source_without_compile(func, *, inject_sync=False):
+    src = build_sunmmio_module_without_compile(func, inject_sync=inject_sync).inspect_source()
     print_sunmmio_codegen_debug(label="TVM Kernel", ir_obj=func, mlir_src=src)
     return src
 
@@ -248,6 +257,9 @@ def make_dynamic_broadcast_mask_kernel():
             region(src_buf, 1),
             region(dst_buf, 2),
             tvm.tir.IntImm("int32", 0),
+            mask,
+            mask,
+            tvm.tir.IntImm("int64", -1),
             mask,
             tvm.tir.IntImm("int32", 0),
             bx,
@@ -460,6 +472,18 @@ def test_sunmmio_codegen_lowers_dynamic_barrier_mask():
     assert src.count("suvm.barrier.arrive_and_wait") == 1
 
 
+def test_sunmmio_dynamic_barrier_mask_emits_i64_kernel_abi(tmp_path):
+    src = build_sunmmio_source_without_compile(make_dynamic_barrier_kernel())
+    result = validate_suvm_mlir_with_npuir_opt(
+        src,
+        tmp_path,
+        mlir_filename="dynamic_barrier_i64_abi.mlir",
+        opt_args=("--verify-each", "--suvm-emit-kernel-abi"),
+    )
+
+    assert 'suvm.kernel_arg_meta<type = "long long"' in result.stdout
+
+
 def test_sunmmio_codegen_lowers_dynamic_barrier_candidates():
     src = build_sunmmio_source_without_compile(make_dynamic_barrier_candidates_kernel())
     for mask in [15, 240, 3840, 61440]:
@@ -473,10 +497,10 @@ def test_sunmmio_codegen_lowers_dynamic_barrier_candidates():
 
 
 def test_sunmmio_codegen_lowers_dynamic_broadcast_mask():
-    src = build_sunmmio_source_without_compile(make_dynamic_broadcast_mask_kernel())
+    src = build_sunmmio_source_without_compile(make_dynamic_broadcast_mask_kernel(), inject_sync=True)
     assert "arith.shli" in src
     assert "arith.ori" in src
-    assert "suvm.mcast_async" in src
+    assert "suvm.mcast.config" in src
     assert "suvm.sync hlink" in src
     assert "sunmmio.fake" not in src
 

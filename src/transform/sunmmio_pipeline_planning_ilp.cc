@@ -7,6 +7,8 @@
 #include "../target/sunmmio/cost_model.h"
 #include "../target/sunmmio/hardware_types.h"
 #include "common/ast_traverser.h"
+#include "common/mx_view.h"
+#include "common/sunmmio_lowered_alias.h"
 #include "common/sunmmio_pipeline_utils.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "sunmmio_pipeline_planning/resource_types_for_ilp.h"
@@ -64,6 +66,7 @@ struct AccessInfo {
   BufferRegion region;
   bool is_write{false};
   int iter_offset{0};
+  const CallNode *shift_identity{nullptr};
 
   const Buffer &buffer() const { return region->buffer; }
 };
@@ -213,7 +216,7 @@ long long EdgeKey(int i, int j) {
 
 int CeilDiv(int a, int b) {
   ICHECK_GT(b, 0);
-  return (a + b - 1) / b;
+  return a / b + (a % b > 0);
 }
 
 int FloorDiv(int a, int b) {
@@ -1146,6 +1149,7 @@ void DedupAccesses(std::vector<AccessInfo> *accesses) {
     for (const AccessInfo &old : deduped) {
       if (access.is_write != old.is_write ||
           access.iter_offset != old.iter_offset ||
+          access.shift_identity != old.shift_identity ||
           !access.region->buffer.same_as(old.region->buffer)) {
         continue;
       }
@@ -1181,11 +1185,12 @@ public:
   }
 
 private:
-  void AddAccess(const BufferRegion &region, bool is_write) {
-    accesses_.push_back(
-        AccessInfo{region, is_write,
-                   DetectPipelineIterOffsetFromRegion(
-                       region, pipeline_loop_var_, &analyzer_)});
+  void AddAccess(const BufferRegion &region, bool is_write,
+                 const CallNode *shift_identity = nullptr) {
+    accesses_.push_back(AccessInfo{region, is_write,
+                                   DetectPipelineIterOffsetFromRegion(
+                                       region, pipeline_loop_var_, &analyzer_),
+                                   shift_identity});
   }
 
   void VisitStmt_(const BufferStoreNode *op) final {
@@ -1200,13 +1205,28 @@ private:
   void VisitStmt_(const EvaluateNode *op) final {
     if (const auto *call = op->value.as<CallNode>()) {
       if (call->op.same_as(dma_copy())) {
+        ICHECK_GE(call->args.size(), 3U);
+        AddAccess(NormalizeToBufferRegion(call->args[0]), false,
+                  SunmmioLoweredShiftIdentity(call, call->args[2]));
+        AddAccess(NormalizeToBufferRegion(call->args[1]), true);
+        return;
+      }
+      if (call->op.same_as(sunmmio_layout_transform()) ||
+          call->op.same_as(sunmmio_cumsum())) {
         AddAccess(NormalizeToBufferRegion(call->args[0]), false);
         AddAccess(NormalizeToBufferRegion(call->args[1]), true);
         return;
       }
-      if (call->op.same_as(sunmmio_layout_transform())) {
-        AddAccess(NormalizeToBufferRegion(call->args[0]), false);
-        AddAccess(NormalizeToBufferRegion(call->args[1]), true);
+      if (call->op.same_as(device_lib())) {
+        bool topk = call->args[0].as<StringImmNode>()->value == "topk";
+        AddAccess(NormalizeToBufferRegion(call->args[1]), false);
+        if (topk)
+          AddAccess(NormalizeToBufferRegion(call->args[1]), true);
+        const size_t region_end = topk ? 4 : 3;
+        for (size_t i = 2; i < region_end; ++i)
+          AddAccess(NormalizeToBufferRegion(call->args[i]), true);
+        for (size_t i = region_end; i < call->args.size(); ++i)
+          VisitExpr(call->args[i]);
         return;
       }
       if (call->op.same_as(mma_sunmmio())) {
@@ -1218,7 +1238,10 @@ private:
         return;
       }
       if (call->op.same_as(Op::Get("tl.broadcast_"))) {
-        AddAccess(NormalizeToBufferRegion(call->args[0]), false);
+        ICHECK_GE(call->args.size(), static_cast<size_t>(kBroadcastArgCount));
+        AddAccess(NormalizeToBufferRegion(call->args[kBroadcastArgSrc]), false,
+                  SunmmioLoweredShiftIdentity(
+                      call, call->args[kBroadcastArgSrcOffsetByte]));
         AddAccess(NormalizeToBufferRegion(call->args[1]), true);
         return;
       }
@@ -1242,6 +1265,7 @@ private:
       }
     }
     AddAccess(BufferRegion(op->buffer, region), false);
+    StmtExprVisitor::VisitExpr_(op);
   }
 
   void VisitExpr_(const CallNode *op) final {
@@ -1719,6 +1743,18 @@ std::string SummarizeStmtForName(const Stmt &stmt) {
         return "dma_copy(" + buffer_label(src->buffer) + "->" +
                buffer_label(dst->buffer) + ")";
       }
+      if (call->op.same_as(Op::Get("tl.broadcast_"))) {
+        BufferRegion src =
+            NormalizeToBufferRegion(call->args[kBroadcastArgSrc]);
+        BufferRegion dst =
+            NormalizeToBufferRegion(call->args[kBroadcastArgDst]);
+        bool shifted =
+            SunmmioLoweredShiftIdentity(
+                call, call->args[kBroadcastArgSrcOffsetByte]) != nullptr;
+        return std::string(shifted ? "broadcast_shifted(" : "broadcast(") +
+               buffer_label(src->buffer) + "->" + buffer_label(dst->buffer) +
+               ")";
+      }
     }
     return "evaluate";
   }
@@ -1726,15 +1762,39 @@ std::string SummarizeStmtForName(const Stmt &stmt) {
     if (const auto *eval = block->block->body.as<EvaluateNode>()) {
       if (const auto *call = eval->value.as<CallNode>()) {
         if (call->op.same_as(Op::Get("tl.mma_sunmmio"))) {
-          auto A = call->args[0].as<CallNode>();
-          auto B = call->args[1].as<CallNode>();
-          if (A && B && A->args.size() >= 4 && B->args.size() >= 4) {
-            return "mma_sunmmio(" +
-                   std::to_string(A->args[2].as<IntImmNode>()->value) + "x" +
-                   std::to_string(B->args[3].as<IntImmNode>()->value) + "x" +
-                   std::to_string(A->args[3].as<IntImmNode>()->value) + ")";
+          BufferRegion a = NormalizeToBufferRegion(call->args[0]);
+          BufferRegion b = NormalizeToBufferRegion(call->args[1]);
+          BufferRegion c = NormalizeToBufferRegion(call->args[2]);
+          auto static_extent = [](const BufferRegion &region,
+                                  int axis) -> std::optional<int64_t> {
+            int rank = static_cast<int>(region->region.size());
+            int normalized_axis = axis < 0 ? rank + axis : axis;
+            if (normalized_axis < 0 || normalized_axis >= rank)
+              return std::nullopt;
+            const auto *extent =
+                region->region[normalized_axis]->extent.as<IntImmNode>();
+            return extent ? std::optional<int64_t>(extent->value)
+                          : std::nullopt;
+          };
+          auto m = static_extent(c, -2);
+          auto n = static_extent(c, -1);
+          auto k = static_extent(a, -1);
+          if (!m || !n || !k)
+            return "mma_sunmmio";
+          int64_t batch = 1;
+          for (const BufferRegion &region : {a, b, c}) {
+            auto extent = static_extent(region, 0);
+            if (region->region.size() == 3 && extent && *extent > 1)
+              batch = *extent;
           }
-          return "mma_sunmmio";
+          std::string matrix = std::to_string(*m) + "x" + std::to_string(*n) +
+                               "x" + std::to_string(*k);
+          if (c->region.size() == 3)
+            return "mma_sunmmio(" + std::to_string(batch) + "x" + matrix + ")";
+          if (batch > 1)
+            return "mma_sunmmio(" + std::to_string(batch) + "x" + matrix +
+                   "->" + std::to_string(*m) + "x" + std::to_string(*n) + ")";
+          return "mma_sunmmio(" + matrix + ")";
         }
       }
     }
@@ -2663,6 +2723,12 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
                                    command.iter);
   };
 
+  auto force_may_alias_after_lowering = [](const AccessInfo &lhs,
+                                           const AccessInfo &rhs) {
+    return SunmmioLoweredShiftIdentitiesDiffer(lhs.shift_identity,
+                                               rhs.shift_identity);
+  };
+
   std::unordered_map<const BufferNode *, std::vector<AccessRecord>>
       buffer_access_history;
   buffer_access_history.reserve(versioned.size() + commands.size());
@@ -2697,13 +2763,16 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
            ++it) {
         const ExpandedCommand &src_cmd = expanded_commands[it->expanded_idx];
         const AccessInfo &src_access = src_cmd.cmd->accesses[it->access_idx];
-        if (versioned.count(buf) &&
+        bool force_may_alias =
+            force_may_alias_after_lowering(src_access, dst_access);
+        if (!force_may_alias && versioned.count(buf) &&
             access_version(buf, src_cmd, src_access, it->access_idx) !=
                 access_version(buf, curr_cmd, dst_access, dst_access_idx)) {
           continue;
         }
         if (it->type != AccessType::kWrite ||
-            !PipelineRegionIntersect(dst_region->region, it->region->region)) {
+            (!force_may_alias && !PipelineRegionIntersect(
+                                     dst_region->region, it->region->region))) {
           continue;
         }
         maybe_record_edge(src_cmd.template_id, curr_cmd.template_id,
@@ -2738,12 +2807,15 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
            ++it) {
         const ExpandedCommand &src_cmd = expanded_commands[it->expanded_idx];
         const AccessInfo &src_access = src_cmd.cmd->accesses[it->access_idx];
-        if (versioned.count(buf) &&
+        bool force_may_alias =
+            force_may_alias_after_lowering(src_access, dst_access);
+        if (!force_may_alias && versioned.count(buf) &&
             access_version(buf, src_cmd, src_access, it->access_idx) !=
                 access_version(buf, curr_cmd, dst_access, dst_access_idx)) {
           continue;
         }
-        if (!PipelineRegionIntersect(dst_region->region, it->region->region)) {
+        if (!force_may_alias &&
+            !PipelineRegionIntersect(dst_region->region, it->region->region)) {
           continue;
         }
         maybe_record_edge(src_cmd.template_id, curr_cmd.template_id,
@@ -3583,6 +3655,12 @@ private:
     SunmmioStmtAccessAnalyzer access_analyzer(func_);
     result.commands.reserve(pipeline_body_seq->seq.size());
 
+    // Leave room for latency bumps, the loop total and the solver horizon.
+    const int max_command_latency = std::max<int64_t>(
+        1, (std::numeric_limits<int>::max() - 10) /
+                   (static_cast<int64_t>(num_stages) + 3) /
+                   static_cast<int64_t>(pipeline_body_seq->seq.size()) -
+               1);
     std::set<int> resource_set;
     for (int i = 0; i < static_cast<int>(pipeline_body_seq->seq.size()); ++i) {
       const Stmt &stmt = pipeline_body_seq->seq[i];
@@ -3592,9 +3670,10 @@ private:
       traverser.traverse_stmt(stmt);
       cmd.type = HardwareMapper::Map(stmt);
       cmd.accesses = access_analyzer.Collect(stmt, loop->loop_var);
-      cmd.spec.latency =
-          static_cast<int>(std::ceil(CostModel::EstimateDelay(cmd.type, stmt)));
-      cmd.spec.latency = std::max(cmd.spec.latency, 1);
+      const double latency =
+          std::ceil(CostModel::EstimateDelay(cmd.type, stmt));
+      cmd.spec.latency = static_cast<int>(
+          std::clamp(latency, 1.0, static_cast<double>(max_command_latency)));
       cmd.spec.resources = BuildIlpResources(stmt, cmd.type, cmd.accesses);
       cmd.spec.name = cmd.name + ": " + SummarizeStmtForName(stmt);
       for (int resource : cmd.spec.resources) {
@@ -4031,8 +4110,12 @@ private:
     }
 
     const SeqStmtNode *pipeline_body_seq = GetPipelineBodySeq(loop);
-    ICHECK(pipeline_body_seq != nullptr)
-        << "Pipeline body must normalize to SeqStmt.";
+    if (!pipeline_body_seq) {
+      For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      sequential.CopyOnWrite()->annotations.erase("num_stages");
+      return MakePipelineFallback(sequential, "ilp", "planning",
+                                  "non_sequence_body");
+    }
     for (const Stmt &stmt : pipeline_body_seq->seq) {
       if (!stmt.as<BlockRealizeNode>() && !stmt.as<EvaluateNode>() &&
           !stmt.as<ForNode>()) {
@@ -4046,6 +4129,20 @@ private:
         sequential.CopyOnWrite()->annotations = annotations;
         return MakePipelineFallback(sequential, "ilp", "planning",
                                     "unsupported_statement");
+      }
+    }
+    for (const Stmt &stmt : pipeline_body_seq->seq) {
+      if (HardwareMapper::HasNestedHardwareCommands(stmt)) {
+        For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+        Map<String, Any> annotations;
+        for (const auto &kv : sequential->annotations) {
+          if (kv.first != "num_stages") {
+            annotations.Set(kv.first, kv.second);
+          }
+        }
+        sequential.CopyOnWrite()->annotations = annotations;
+        return MakePipelineFallback(sequential, "ilp", "planning",
+                                    "unsupported_nested_hardware_loop");
       }
     }
     int threads = GetEnvInt("HIGHS_THREADS", 20);
@@ -4321,6 +4418,7 @@ private:
 tvm::transform::Pass SunmmioPipelinePlanningILP(bool debug = false) {
   using namespace tir::transform;
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
+    CheckMXViewPipeline(f);
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = SunmmioPipelinePlannerILP::Substitute(f, debug);
     return f;

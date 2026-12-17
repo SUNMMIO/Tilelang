@@ -241,6 +241,7 @@ def test_explicit_memory_signal_reaches_stable_leaf_tir():
     assert put.args[3].value == wait.args[0].value == "sram_memory"
     assert put.args[5].dtype == wait.args[2].dtype == "uint64"
     assert strip_casts(put.args[5]).buffer.dtype == strip_casts(wait.args[2]).buffer.dtype == "uint32"
+    assert not collect_calls(device_func, "tl.dist_check_expected")
 
 
 @pytest.mark.parametrize("signal_kind", [T.dist.SignalKind.SRAM_FLAGREG_VALUE, T.dist.SignalKind.SRAM_MEMORY])
@@ -593,9 +594,9 @@ def expected_sequence_kernel_factory(first=250, second=5, memory=False, world_si
         (250, 10, False, False),
         (2**31, 1, True, True),
         (2**32 - 1, 0, True, True),
-        (2**32 - 1, 1, True, True),
-        (2**32, 0, True, True),
-        (2**64 - 1, 0, True, True),
+        (2**32 - 1, 1, True, False),
+        (2**32, 0, True, False),
+        (2**64 - 1, 0, True, False),
     ],
 )
 def test_expected_range_checks_original_cumulative_value(first, second, memory, valid):
@@ -635,9 +636,9 @@ def test_expected_range_tracks_delta_array_updates(mode):
             lower_to_device_tir(func)
 
 
-@pytest.mark.parametrize("rounds", [5000, 2**30])
+@pytest.mark.parametrize("rounds", [5000, 2**32 - 1, 2**32])
 def test_expected_range_summarizes_long_invariant_memory_loop(rounds):
-    # MEMORY has no cumulative limit; preserve large loops without enumerating.
+    # Preserve large loops without enumerating their iterations in lowering.
     mod = base_mod(expected_range_kernel_factory.get_tir(T.dist.SignalKind.SRAM_MEMORY, 1, rounds, world_size=2))
     for transform in (
         tilelang.transform.InferSramScope(),
@@ -648,6 +649,11 @@ def test_expected_range_summarizes_long_invariant_memory_loop(rounds):
         mod = transform(mod)
     assert any(int(loop.extent) == rounds for loop in collect_nodes(mod, tvm.tir.For))
     assert collect_calls(mod, "tl.dist_expect_")
+    if rounds == 2**32:
+        with pytest.raises(tvm.error.InternalError, match="MEMORY cumulative expected exceeds 4294967295"):
+            tilelang.transform.LowerDistSync()(mod)
+    else:
+        assert not collect_calls(tilelang.transform.LowerDistSync()(mod), "tl.dist_check_expected")
 
 
 @tilelang.jit(target="sunmmio")
@@ -683,7 +689,7 @@ def memory_dynamic_delta_kernel_factory(repeat=False, world_size: int = 1):
 
 
 @pytest.mark.parametrize("repeat", [False, True])
-def test_memory_dynamic_delta_has_no_cumulative_limit(repeat):
+def test_memory_dynamic_delta_remains_admitted(repeat):
     func = memory_dynamic_delta_kernel_factory.get_tir(repeat, world_size=2)
     result = lower_to_device_tir(func)
     assert collect_calls(result.device_mod, "tl.dist_wait_signal_")

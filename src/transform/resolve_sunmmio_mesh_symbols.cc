@@ -8,6 +8,7 @@
 #include <tvm/ir/attrs.h>
 #include <tvm/ir/transform.h>
 #include <tvm/tir/function.h>
+#include <tvm/tir/op.h>
 #include <tvm/tir/stmt_functor.h>
 #include <tvm/tir/transform.h>
 
@@ -68,6 +69,10 @@ bool LayoutContainsMeshSymbol(const Layout &layout) {
 }
 
 bool ObjectContainsMeshSymbol(const ObjectRef &obj) {
+  if (auto iv = obj.as<IterVar>(); iv && iv.value()->dom.defined()) {
+    return ExprContainsMeshSymbol(iv.value()->dom->min) ||
+           ExprContainsMeshSymbol(iv.value()->dom->extent);
+  }
   if (auto expr = obj.as<PrimExpr>()) {
     return ExprContainsMeshSymbol(expr.value());
   }
@@ -128,6 +133,12 @@ public:
 
   void VisitExpr_(const VarNode *op) final {
     found_ = found_ || IsMeshSymbolVar(op);
+  }
+
+  void VisitStmt_(const AttrStmtNode *op) final {
+    if (auto node = op->node.as<ObjectRef>())
+      found_ = found_ || ObjectContainsMeshSymbol(node.value());
+    StmtVisitor::VisitStmt_(op);
   }
 
   void VisitStmt_(const ForNode *op) final {
@@ -269,6 +280,13 @@ Layout SubstituteLayout(const Layout &layout,
 ObjectRef SubstituteObject(const ObjectRef &obj,
                            const ffi::Map<Var, PrimExpr> &vmap,
                            arith::Analyzer *analyzer) {
+  if (auto iv = obj.as<IterVar>(); iv && iv.value()->dom.defined()) {
+    auto domain = Range::FromMinExtent(
+        SubstituteAndSimplify(iv.value()->dom->min, vmap, analyzer),
+        SubstituteAndSimplify(iv.value()->dom->extent, vmap, analyzer));
+    return IterVar(domain, iv.value()->var, iv.value()->iter_type,
+                   iv.value()->thread_tag, iv.value()->span);
+  }
   if (auto expr = obj.as<PrimExpr>()) {
     return SubstituteAndSimplify(expr.value(), vmap, analyzer);
   }
@@ -356,6 +374,14 @@ public:
 
   Stmt Substitute(const Stmt &stmt) { return VisitStmt(stmt); }
 
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    AttrStmt attr = Downcast<AttrStmt>(StmtExprMutator::VisitStmt_(op));
+    if (auto node = attr->node.as<ObjectRef>())
+      attr.CopyOnWrite()->node =
+          SubstituteObject(node.value(), vmap_, analyzer_);
+    return attr;
+  }
+
   Stmt VisitStmt_(const ForNode *op) final {
     For loop = Downcast<For>(StmtExprMutator::VisitStmt_(op));
     if (!loop->annotations.empty()) {
@@ -379,6 +405,61 @@ private:
   arith::Analyzer *analyzer_;
 };
 
+// Each MeshTensor parameter describes a separate per-core DRAM allocation.
+// A small contiguous rank-1 shard needs a complete 1 KiB physical carrier,
+// even when its global layout was explicitly compact row-major. Apply this
+// after mesh specialization, without changing logical shape or valid indices.
+PrimFunc PadSmallDramShards(PrimFunc func) {
+  auto meta_opt = func->GetAttr<Map<String, ObjectRef>>("tensor_meta");
+  if (!meta_opt.defined())
+    return func;
+  auto tensor_meta = meta_opt.value();
+  bool changed = false;
+  for (const auto &[param, buffer] : func->buffer_map) {
+    if (buffer.scope() != "global" || buffer->shape.size() != 1 ||
+        sunmmio::IsMXDType(buffer->dtype) || buffer->dtype.bits() % 8 != 0 ||
+        !is_zero(buffer->elem_offset) || !tensor_meta.count(buffer->name))
+      continue;
+    auto entry_opt = tensor_meta[buffer->name].as<Map<String, ObjectRef>>();
+    if (!entry_opt.has_value())
+      continue;
+    auto entry = entry_opt.value();
+    auto obj = entry.Get("sharded_layout");
+    const auto *layout = obj ? obj.value().as<CuteLayoutNode>() : nullptr;
+    if (!layout || layout->GetModeShape().size() != 1 ||
+        layout->GetDimLevels().size() != 1 ||
+        layout->GetDimLevels()[0].IntValue() != 1 ||
+        !is_one(layout->GetModeStride()[0]))
+      continue;
+    const auto *logical = buffer->shape[0].as<IntImmNode>();
+    const auto *covered = layout->GetModeShape()[0].as<IntImmNode>();
+    const int64_t carrier_elems = 1024 * 8 / buffer->dtype.bits();
+    if (!logical || !covered || logical->value <= 0 ||
+        logical->value >= carrier_elems || covered->value >= carrier_elems)
+      continue;
+    entry.Set("sharded_layout",
+              sunmmio::MakeAlignedRowMajor(buffer->shape, buffer->dtype, 1024));
+    if (auto explicit_layout = entry.Get("layout_explicit");
+        explicit_layout &&
+        !is_zero(Downcast<PrimExpr>(explicit_layout.value()))) {
+      LOG(WARNING) << "SunMMIO DRAM shard '" << buffer->name
+                   << "': explicit layout adjusted after sharding to "
+                      "1024-byte aligned row-major; logical extent "
+                   << logical->value << " " << buffer->dtype
+                   << " elements is unchanged, physical coverage grows from "
+                   << covered->value * buffer->dtype.bits() / 8
+                   << " to 1024 bytes. The host allocation must include this "
+                      "per-core padding.";
+    }
+    tensor_meta.Set(buffer->name, entry);
+    changed = true;
+  }
+  if (changed) {
+    func = WithAttr(std::move(func), "tensor_meta", tensor_meta);
+  }
+  return func;
+}
+
 PrimFunc ResolvePrimFunc(PrimFunc func) {
   auto target = func->GetAttr<Target>(tvm::attr::kTarget);
   ICHECK(target.defined())
@@ -400,7 +481,7 @@ PrimFunc ResolvePrimFunc(PrimFunc func) {
         << kMeshNRowsAttr << " and " << kMeshNColsAttr
         << ". Build the PrimFunc through TileLang frontend mesh symbol APIs or "
            "attach both attributes before lowering.";
-    return func;
+    return PadSmallDramShards(std::move(func));
   }
 
   auto mesh = GetSunmmioMeshConfig(target.value());
@@ -428,8 +509,8 @@ PrimFunc ResolvePrimFunc(PrimFunc func) {
   Stmt body =
       MeshSymbolAnnotationSubstituter(vmap, &analyzer).Substitute(func->body);
   DictAttrs attrs = SubstituteAttrs(func->attrs, vmap, &analyzer);
-  return PrimFunc(func->params, body, func->ret_type, func->buffer_map, attrs,
-                  func->span);
+  return PadSmallDramShards(PrimFunc(func->params, body, func->ret_type,
+                                     func->buffer_map, attrs, func->span));
 }
 
 } // namespace

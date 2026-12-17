@@ -192,9 +192,6 @@ def test_completion_initialization_preserves_counter_width_and_pending(state_dty
     # communication pass; overflow rejection is tested through that pass.
     if constant_deltas:
         lowered = tilelang.transform.Simplify()(lowered)
-    statements = lowered["main"].body.seq
-    assert all(isinstance(stmt, tvm.tir.BufferStore) for stmt in statements)
-
     memory = {
         group_expect.data: list(initial),
         snapshot.data: [0, 0],
@@ -203,6 +200,7 @@ def test_completion_initialization_preserves_counter_width_and_pending(state_dty
         delta_buffer.data: list(deltas),
     }
     analyzer = tvm.arith.Analyzer()
+    bindings = {}
 
     def evaluate_constants(node):
         if isinstance(node, tvm.tir.BufferLoad):
@@ -210,11 +208,28 @@ def test_completion_initialization_preserves_counter_width_and_pending(state_dty
             return tvm.tir.const(memory[node.buffer.data][index], node.dtype)
         return None
 
-    for store in statements:
-        value = tvm.tir.stmt_functor.ir_transform(tvm.tir.Evaluate(store.value), None, evaluate_constants, ["tir.BufferLoad"]).value
+    def evaluate(expr):
+        expr = tvm.tir.stmt_functor.substitute(expr, bindings)
+        value = tvm.tir.stmt_functor.ir_transform(tvm.tir.Evaluate(expr), None, evaluate_constants, ["tir.BufferLoad"]).value
         value = analyzer.simplify(value)
         assert isinstance(value, tvm.tir.IntImm)
-        memory[store.buffer.data][int(store.indices[0])] = int(value)
+        return value
+
+    def execute(stmt):
+        if isinstance(stmt, tvm.tir.SeqStmt):
+            for child in stmt.seq:
+                execute(child)
+        elif isinstance(stmt, tvm.tir.LetStmt):
+            bindings[stmt.var] = evaluate(stmt.value)
+            execute(stmt.body)
+            del bindings[stmt.var]
+        elif isinstance(stmt, tvm.tir.BufferStore):
+            memory[stmt.buffer.data][int(stmt.indices[0])] = int(evaluate(stmt.value))
+        else:
+            assert isinstance(stmt, tvm.tir.Evaluate) and stmt.value.op.name == "tl.dist_check_expected"
+            assert int(evaluate(stmt.value.args[0])) == 1
+
+    execute(lowered["main"].body)
 
     assert memory[group_expect.data] == expected
     assert memory[snapshot.data] == expected

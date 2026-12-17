@@ -198,8 +198,10 @@ def all_to_all(
     Pass exactly one of ``signal`` or ``signals``. SignalList mode returns a
     DistCompletion with one member per source endpoint (Rank-major for ROW).
     Local-Rank slots are handled by local transfers and have no pending remote
-    notification. Use ``wait_all(completion)`` or ``wait_any(completion)`` for
-    receiver completion, and ``wait()`` for sender completion before reuse.
+    notification. Submit queued sends with ``submit=True`` or ``T.dist.submit()``.
+    The compiler inserts sender waits before buffer reuse. On the receiver,
+    use ``wait_signal(signal)`` for one signal or ``wait_all(completion)`` /
+    ``wait_any(completion)`` for a SignalList.
     """
 
     if group is not None:
@@ -218,7 +220,8 @@ def all_to_all(
         signal_resource = signals._as_group_handle()
     _begin_submit_sugar(submit)
 
-    from .comm import _compact_shape_equal, _const_int, _prepare_comm_region_compact, get_target_mesh_shape
+    from .comm import _compact_shape_equal, _const_int, _prepare_comm_region_compact
+    from tilelang.utils.target import get_sunmmio_target_mesh_config
 
     src_region = _prepare_comm_region_compact(src, "r")
     dst_region = _prepare_comm_region_compact(dst, "w")
@@ -237,7 +240,7 @@ def all_to_all(
     world_size = _current_world_size()
     prefix_extents = [world_size]
     if normalized_domain == CollectiveDomain.ROW:
-        prefix_extents.append(get_target_mesh_shape()["nrow"])
+        prefix_extents.append(get_sunmmio_target_mesh_config()[0])
     endpoint_count = 1
     for extent in prefix_extents:
         endpoint_count *= extent
@@ -328,7 +331,17 @@ def all_to_allv(
     group=None,
     submit: bool = False,
 ):
-    """Enqueue a fixed-capacity exchange; SignalList mode returns a completion."""
+    """Enqueue a fixed-capacity exchange. SignalList mode returns a completion.
+
+    A positive count transfers the entire slot. A zero count leaves the
+    destination unchanged. Callers must supply matching counts at both ends.
+    In the ROW domain, for each column, send_counts[dst_rank, dst_row] on
+    the sender must match recv_counts[src_rank, src_row] on the receiver.
+    This includes same-rank traffic. There is no runtime count handshake.
+
+    All rows in a column must execute the same collective sequence, even
+    for empty slots. Only active remote sources contribute to completion.
+    """
 
     if group is not None:
         raise NotImplementedError("T.dist.all_to_allv group is reserved for future subgroup support")
@@ -354,7 +367,8 @@ def all_to_allv(
             _check_signal(item)
         signal_resource = signals._as_group_handle()
 
-    from .comm import _compact_shape_equal, _const_int, _prepare_comm_region_compact, get_target_mesh_shape
+    from .comm import _compact_shape_equal, _const_int, _prepare_comm_region_compact
+    from tilelang.utils.target import get_sunmmio_target_mesh_config
 
     src_region = _prepare_comm_region_compact(src, "r")
     dst_region = _prepare_comm_region_compact(dst, "w")
@@ -375,7 +389,7 @@ def all_to_allv(
     world_size = _current_world_size()
     endpoint_shape = [world_size]
     if normalized_domain == CollectiveDomain.ROW:
-        endpoint_shape.append(get_target_mesh_shape()["nrow"])
+        endpoint_shape.append(get_sunmmio_target_mesh_config()[0])
     if len(src_region.extents) < len(endpoint_shape) + 1:
         raise ValueError(
             f"T.dist.all_to_allv domain={normalized_domain.value!r} requires endpoint dimensions followed by a capacity dimension"

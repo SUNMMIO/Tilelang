@@ -41,7 +41,15 @@ constexpr const char *kTransB = "trans_b";
 constexpr const char *kParticipantMask = "participant_mask";
 constexpr const char *kCandidateMasks = "candidate_masks";
 constexpr const char *kBarrierMaskKey = "barrier_mask_key";
+constexpr const char *kHasLaneMask = "has_lane_mask";
+constexpr const char *kPutBroadcast = "put_broadcast";
+constexpr const char *kHasDynamicParticipantMask =
+    "has_dynamic_participant_mask";
+constexpr const char *kMcastBatchEnd = "mcast_batch_end";
+constexpr const char *kMcastDeferredSync = "mcast_deferred_sync";
+constexpr const char *kSharedMcastBarrier = "shared_mcast_barrier";
 constexpr const char *kSyncUnits = "sync_units";
+constexpr const char *kCloseMcast = "close_mcast";
 } // namespace SunMMIOCallAttrKey
 
 enum class TileUnaryOp {
@@ -75,6 +83,9 @@ public:
   virtual void EndFunction() = 0;
   virtual void EmitReturn() = 0;
 
+  virtual void DistInit(const SunMMIOValue &heap_ctrl) = 0;
+  virtual void DistSignalReset(const SunMMIOValue &signal,
+                               const SunMMIOValue &index) = 0;
   virtual SunMMIOValue DistSignal(const std::string &name,
                                   const SunMMIOType &type) = 0;
   virtual SunMMIOValue DistBatchBegin(const std::string &name) = 0;
@@ -106,6 +117,11 @@ public:
   virtual SunMMIOValue Cast(const std::string &result_name,
                             const SunMMIOValue &v, const SunMMIOType &dst_type,
                             DataType dst_dtype) = 0;
+
+  virtual SunMMIOValue TileBitcast(const std::string &result_name,
+                                   const SunMMIOValue &value,
+                                   const SunMMIOType &result_type,
+                                   DataType dtype) = 0;
 
   virtual SunMMIOValue Binary(const std::string &result_name, BinaryOp op,
                               ArithmeticFlavor flavor, const SunMMIOValue &a,
@@ -260,7 +276,11 @@ public:
              const std::vector<SunMMIOValue> &mins,
              const std::vector<int64_t> &extents, DataType ret_dtype,
              const SunMMIOType &ret_type, int64_t byte_offset = 0,
-             bool preserve_unit_dims = false) = 0;
+             bool preserve_region_rank = false, bool allow_rank3 = true,
+             const std::optional<std::vector<int64_t>> &planned_tiled_dims =
+                 std::nullopt,
+             const std::optional<std::vector<int64_t>> &planned_view_shape =
+                 std::nullopt) = 0;
 
   virtual std::pair<SunMMIOValue, SunMMIOValue>
   MXUnpack(const std::string &scale_name, const std::string &data_name,
@@ -295,8 +315,6 @@ public:
   virtual void BeginWhileBody(const SunMMIOValue &cond) = 0;
   virtual void EndWhile() = 0;
 
-  virtual void EmitAssert(const SunMMIOValue &cond,
-                          const std::string &msg_text) = 0;
   virtual SunMMIOValue GetCoreId(const std::string &result_name,
                                  DataType dtype) = 0;
 
@@ -316,6 +334,8 @@ public:
     (void)buffer;
     (void)type;
   }
+  virtual void CheckCondition(const SunMMIOValue &condition,
+                              const std::string &message) = 0;
 };
 
 class CodeGenTileLangSunMMIO final
@@ -428,6 +448,9 @@ private:
   void MarkVisitedNodeType(const std::string &type_key);
   void MarkVisitedCallOpFromExpr(const tvm::PrimExpr &expr);
   void MarkVisitedExprRoot(const tvm::PrimExpr &expr);
+  SunMMIOValue EmitSlideBlock(const SunMMIOValue &current,
+                              const std::optional<SunMMIOValue> &next,
+                              int64_t lanes);
   void MarkVisitedExprTree(const tvm::PrimExpr &expr);
   tir::BufferRegion NormalizeRegionTracked(const tvm::PrimExpr &expr);
   bool TryConsumeSunmmioOdmaUnit(const tvm::PrimExpr &expr,
@@ -483,6 +506,7 @@ private:
   std::vector<const tir::CallNode *> dist_capture_order_;
   std::unordered_map<const tir::VarNode *, PrimExpr> dist_let_bindings_;
   std::optional<std::pair<tir::Var, int64_t>> dist_rank_domain_;
+  bool is_dist_kernel_{false};
   std::unordered_map<const tir::CallNode *, DistCapture> dist_captures_;
   std::unordered_map<const tir::CallNode *, std::vector<const tir::CallNode *>>
       dist_rebuild_submits_;
@@ -503,7 +527,9 @@ private:
                               int64_t byte_offset = 0,
                               const char *copy_operand = nullptr,
                               bool use_layout_covered_shape = false,
-                              bool preserve_unit_dims = false);
+                              bool preserve_region_rank = false,
+                              bool allow_rank3 = true,
+                              bool exact_device_lib_region = false);
   SunMMIOValue EmitLoad(const tir::Buffer &buffer,
                         const ffi::Array<PrimExpr> &indices);
   void EmitStore(const tir::Buffer &buffer, const ffi::Array<PrimExpr> &indices,
@@ -563,9 +589,13 @@ private:
   std::unique_ptr<SunMMIOBuilder> builder_;
   tvm::Target target_;
   bool initialized_{false};
+  const tir::SeqStmtNode *enclosing_sequence_{nullptr};
   int ssa_counter_{0};
 
   std::unordered_map<const tir::VarNode *, SunMMIOValue> var_table_;
+  std::unordered_map<const tir::VarNode *,
+                     std::pair<SunMMIOValue, SunMMIOValue>>
+      mx_fields_;
   std::unordered_map<const tir::VarNode *, SunMMIOValue> local_var_table_;
   std::unordered_map<const tir::BufferNode *, BufferBinding> buffer_registry_;
   std::unordered_map<const tir::VarNode *, tir::Buffer> buffer_data_to_buffer_;

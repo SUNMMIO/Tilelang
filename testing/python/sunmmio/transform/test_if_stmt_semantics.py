@@ -14,6 +14,14 @@ from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.transform.sunmmio_mesh_kernel_new_syntax_reference import mesh_matmul_new
 
 
+_PIPELINE_PASSES = {
+    "greedy": ["tl.SunmmioPipelinePlanning", "tl.InjectSunmmioPipeline"],
+    "ilp": ["tl.SunmmioPipelinePlanningILP", "tl.InjectSunmmioPipelineILP"],
+    "disabled": [],
+}
+_PIPELINE_PASS_NAMES = {name for passes in _PIPELINE_PASSES.values() for name in passes}
+
+
 @tvm.instrument.pass_instrument
 class _CapturePasses:
     def __init__(self):
@@ -21,8 +29,8 @@ class _CapturePasses:
         self.modules = {}
 
     def run_after_pass(self, mod, info):
-        self.names.append(info.name)
-        if "Pipeline" in info.name or info.name == "tl.IfStmtBinding":
+        if info.name in _PIPELINE_PASS_NAMES:
+            self.names.append(info.name)
             self.modules[info.name] = mod
 
 
@@ -79,13 +87,9 @@ def test_sunmmio_preserves_conditional_evaluation(mode, independent, indexed_con
     with tvm.transform.PassContext(config=config, instruments=[capture]), target:
         optimized = OptimizeForSunmmio(tvm.IRModule({"main": func}), target)
 
-    pipeline_passes = [name for name in capture.names if "Pipeline" in name]
-    if mode == "disabled":
-        assert pipeline_passes == []
-    else:
-        suffix = "ILP" if mode == "ilp" else ""
-        assert pipeline_passes == [f"tl.SunmmioPipelinePlanning{suffix}", f"tl.InjectSunmmioPipeline{suffix}"]
-        injected = capture.modules[pipeline_passes[-1]]["main"]
+    assert capture.names == _PIPELINE_PASSES[mode]
+    if mode != "disabled":
+        injected = capture.modules[capture.names[-1]]["main"]
         loops = _nodes(injected.body, tir.For)
         assert len(loops) == 1
         assert not bool(loops[0].annotations["tl.sunmmio.pipeline.applied"])
@@ -106,9 +110,7 @@ def test_sunmmio_preserves_conditional_evaluation(mode, independent, indexed_con
 
 @pytest.mark.parametrize("mode", ["greedy", "ilp"])
 def test_sunmmio_normal_pipeline_remains_applied(mode):
-    suffix = "ILP" if mode == "ilp" else ""
-    planner = f"tl.SunmmioPipelinePlanning{suffix}"
-    injector = f"tl.InjectSunmmioPipeline{suffix}"
+    planner, injector = _PIPELINE_PASSES[mode]
     kernel = mesh_matmul_new(128, 128, 128, block_M=32, block_N=32, block_K=32, num_stages=2)
     result = lower_to_device_tir(kernel, capture_passes=(planner, injector), pass_configs={"tl.sunmmio_pipeline_mode": mode})
     planned = result.pass_snapshot(planner).mod["main"]

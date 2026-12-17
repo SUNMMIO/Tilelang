@@ -40,6 +40,8 @@ TIR_DEFINE_DIST_BUILTIN(dist_signal_ref, "tl.dist_signal_ref",
                         "dist_signal_ref", 2, kPure);
 TIR_DEFINE_DIST_BUILTIN(dist_signal_route, "tl.dist_signal_route",
                         "dist_signal_route", 2, kPure);
+TIR_DEFINE_DIST_BUILTIN(dist_local_row_route, "tl.dist_local_row_route",
+                        "dist_local_row_route", 2, kPure);
 TIR_DEFINE_DIST_BUILTIN(dist_signal_group_route, "tl.dist_signal_group_route",
                         "dist_signal_group_route", 4, kPure);
 TIR_DEFINE_DIST_BUILTIN(dist_barrier, "tl.dist_barrier", "dist_barrier", 2,
@@ -84,6 +86,8 @@ TIR_DEFINE_DIST_BUILTIN(dist_wait_signals, "tl.dist_wait_signals",
                         "dist_wait_signals", 2, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_wait_send, "tl.dist_wait_send", "dist_wait_send",
                         0, kOpaque);
+TIR_DEFINE_DIST_BUILTIN(dist_check_expected, "tl.dist_check_expected",
+                        "dist_check_expected", 1, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_expect, "tl.dist_expect", "dist_expect", 2,
                         kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_expect_, "tl.dist_expect_", "dist_expect_", 2,

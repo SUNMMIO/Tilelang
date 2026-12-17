@@ -17,6 +17,8 @@ TVM_DLL const Op &dist_signal_group_decl();
 TVM_DLL const Op &dist_signal_group();
 TVM_DLL const Op &dist_signal_ref();
 TVM_DLL const Op &dist_signal_route();
+// Local ROW AllToAllV carries two payload enables instead of a remote signal.
+TVM_DLL const Op &dist_local_row_route();
 TVM_DLL const Op &dist_signal_group_route();
 TVM_DLL const Op &dist_barrier();
 TVM_DLL const Op &dist_barrier_arrive();
@@ -39,6 +41,7 @@ TVM_DLL const Op &dist_completion_init_();
 TVM_DLL const Op &dist_wait_all();
 TVM_DLL const Op &dist_wait_signals();
 TVM_DLL const Op &dist_wait_send();
+TVM_DLL const Op &dist_check_expected();
 TVM_DLL const Op &dist_expect();
 TVM_DLL const Op &dist_expect_();
 TVM_DLL const Op &dist_route();
