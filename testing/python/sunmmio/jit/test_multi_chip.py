@@ -150,6 +150,63 @@ def dram_signal_ring(world_size: int = 2):
     return main
 
 
+def _dram_signal_layout():
+    offset, alignment = map(int, tilelang.tvm.ffi.get_global_func("tl.SuCommHeapLayout")())
+    return offset, alignment, alignment // np.dtype(np.uint64).itemsize
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def dram_signal_boundary_completion(world_size: int = 2):
+    placement = T.placement.mesh_as_line(0)
+    _, _, boundary = _dram_signal_layout()
+
+    @T.prim_func
+    def main(
+        src: T.MeshTensor((8192,), placement, T.int32),
+        inbox: T.MeshTensor((8192,), placement, T.int32),
+        observed: T.MeshTensor((8192,), placement, T.int32),
+        counts: T.MeshTensor((4096,), placement, T.int32),
+        rank: T.dist.RankId,
+        send_left_slot: T.int32,
+    ):
+        with T.Kernel():
+            ready = T.dist.signals(boundary + 1, kind=T.dist.SignalKind.DRAM_MEMORY, expect="manual")
+            deltas = T.alloc_shared((2 * boundary,), T.int32)
+            visits = T.alloc_shared((256,), T.int32)
+            block = T.alloc_shared((256,), T.int32)
+            T.fill(deltas, 0)
+            T.fill(visits, 0)
+            deltas[boundary] = 2
+            # Use opposite directions and distinct generations for the two
+            # words straddling the ODMA boundary, even with only two ranks.
+            peer = (rank + 1) % world_size
+            prev = (rank + world_size - 1) % world_size
+            if send_left_slot != 0:
+                deltas[boundary - 1] = 1
+                T.dist.put(src[:256], inbox[:256], peer, signal=ready[boundary - 1])
+            T.dist.put_signal(ready[boundary], prev)
+            T.dist.put(src[256:512], inbox[256:512], prev, signal=ready[boundary])
+            T.dist.submit()
+            done = T.dist.completion(ready, expected_deltas=deltas[: boundary + 1])
+            while T.dist.has_pending(done):
+                member = T.dist.wait_any(done)
+                if member == boundary - 1:
+                    T.copy(inbox[:256], block)
+                    T.copy(block, observed[:256])
+                    visits[0] += 1
+                elif member == boundary:
+                    T.copy(inbox[256:512], block)
+                    T.copy(block, observed[256:512])
+                    visits[1] += 1
+                else:
+                    visits[2] += 1
+            if T.dist.has_pending(done):
+                visits[3] = 1
+            T.copy(visits, counts[:256])
+
+    return main
+
+
 @tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
 def copy_dynamic_shard(shard_first, world_size: int = 2):
     m = T.dynamic("m")
@@ -412,25 +469,35 @@ def test_dram_signal_pool_alignment_growth_and_reset():
 
     stage = SunmmioSunsimKernelAdapter._stage_sucomm_heaps
     group = sunsim.CommGroup(devices=2)
+    offset, alignment, boundary = _dram_signal_layout()
+    cores = sunsim.commgroup.MESH_CORES
     control = stage(group, sunsim)
-    assert all(len(args) == 1 for args in control)
-    offset = group._tilelang_sucomm_heaps[0].shape[1]
-    # 128 uint64 signals fit in a single A4E DRAM read block.
-    first = stage(group, sunsim, 128)
+    for args, heap in zip(control, group._tilelang_sucomm_heaps, strict=True):
+        assert args == (heap.addr,)
+        assert heap.array.shape == (cores, offset)
+
+    first = stage(group, sunsim, boundary)
+    old_heaps = group._tilelang_sucomm_heaps
     assert first[0] == first[1]
-    assert first[0][1] == first[0][0] + offset
-    assert first[0][1] % 1024 == 0
-    assert group._tilelang_sucomm_heaps[0].shape == (16, offset + 1024)
-    grown = stage(group, sunsim, 129)
+    for args, heap in zip(first, old_heaps, strict=True):
+        assert args == (heap.addr, heap.addr + offset)
+        assert args[1] % alignment == 0
+        assert heap.shape == (cores, offset + alignment)
+
+    grown = stage(group, sunsim, boundary + 1)
     assert grown[0] == grown[1] and grown != first
+    assert all(heap.array is None for heap in old_heaps)
+    allocation_count = len(group._tensors)
     for heap in group._tilelang_sucomm_heaps:
-        assert heap.shape == (16, offset + 2048)
+        assert heap.shape == (cores, offset + 2 * alignment)
         assert not heap.array[:, offset:].any()
         heap.array[:, offset:] = 0xA5
     assert stage(group, sunsim, 1) == grown
     for heap in group._tilelang_sucomm_heaps:
         assert not heap.array[:, offset:].any()
     assert stage(group, sunsim) == [(addr,) for addr, _ in grown]
+    assert stage(group, sunsim, boundary + 1) == grown
+    assert len(group._tensors) == allocation_count
 
 
 @pytest.fixture(params=["fresh", "disk-cache"])
@@ -558,6 +625,42 @@ def test_dram_signal_ring_reuses_pool(sunsim_runtime, tmp_path):
         assert result.exit_code == 0
         for rank, (_, _, observed) in enumerate(args):
             np.testing.assert_array_equal(observed.result, args[1 - rank][0].array)
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_dram_signal_boundary_completion(sunsim_runtime, tmp_path, world_size):
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(dram_signal_boundary_completion, world_size)
+    offset, _, boundary = _dram_signal_layout()
+    assert kernel.adapter.abi.dram_memory_signal_count == boundary + 1
+    cores = sunsim.commgroup.MESH_CORES
+    group = sunsim.CommGroup(devices=world_size)
+    tensors = [
+        tuple(group[rank].global_tensor(data=np.full(size, -1, np.int32), placement=sunsim.S16(0)) for size in (8192, 8192, 8192, 4096))
+        for rank in range(world_size)
+    ]
+    for launch, active in enumerate((1, 0)):
+        for rank, (src, _, _, _) in enumerate(tensors):
+            src.array = np.arange(8192, dtype=np.int32) + 10000 * (launch * world_size + rank)
+        args = [(*buffers, active) for buffers in tensors]
+        result = kernel(group=group, rank_args=args, timeout=120, working_dir=tmp_path / f"launch-{launch}")
+        assert result.exit_code == 0
+        for rank, (_, _, observed, counts) in enumerate(tensors):
+            expected = np.full((cores, 512), -1, np.int32)
+            if active:
+                expected[:, :256] = tensors[(rank - 1) % world_size][0].array.reshape(cores, 512)[:, :256]
+            expected[:, 256:] = tensors[(rank + 1) % world_size][0].array.reshape(cores, 512)[:, 256:]
+            np.testing.assert_array_equal(observed.result.reshape(cores, 512), expected)
+            # Per-core visits, unexpected members and remaining pending state.
+            np.testing.assert_array_equal(counts.result.reshape(cores, 256)[:, :4], np.tile([active, 1, 0, 0], (cores, 1)))
+            # An inactive slot on relaunch must not retain its old generation.
+            dumps = group._tilelang_sucomm_heaps[rank].results
+            assert len(dumps) == cores
+            for raw in dumps:
+                words = np.frombuffer(raw, dtype=np.uint64, offset=offset)
+                np.testing.assert_array_equal(words[boundary - 1 : boundary + 1], [active, 2])
 
 
 @pytest.mark.sunmmio_sunsim
