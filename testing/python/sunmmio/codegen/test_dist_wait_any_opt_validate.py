@@ -59,6 +59,34 @@ def completion_kernel(count=3, base=0, delta=1, mode="progress", kind=T.dist.Sig
     return main
 
 
+@tilelang.jit(target="sunmmio")
+def guarded_wait_kernel(kind, manual, unroll, world_size: int = 2):
+    @T.prim_func
+    def main(rank: T.dist.RankId):
+        with T.Kernel():
+            ready = T.dist.signals(1, kind=kind, expect="manual" if manual else None)
+            T.dist.put_signal(ready[0], (rank + 1) % world_size, submit=True)
+            if manual:
+                deltas = T.alloc_shared((16,), T.uint32)
+                T.fill(deltas, T.uint32(1))
+                done = T.dist.completion(ready, expected_deltas=deltas[:1])
+            else:
+                done = T.dist.completion(ready)
+
+            # Only the first iteration can consume a member. Hoisting the
+            # guard makes the second wait poll an empty set forever.
+            if unroll:
+                for _ in T.unroll(2):
+                    if T.dist.has_pending(done):
+                        T.dist.wait_any(done)
+            else:
+                for _ in T.serial(2):
+                    if T.dist.has_pending(done):
+                        T.dist.wait_any(done)
+
+    return main
+
+
 def leaf_module(kind, count, base=0, snapshot_origin=0, pending_origin=0, selected=0, size=None):
     """Stable leaf boundary for offsets not produced by public Completion allocation."""
     # Final device TIR bypasses scope/layout inference, so describe storage here.
@@ -173,6 +201,16 @@ def trace_leaf(
     )
     assert "suvm.tile.store" not in source
     return source, [event for event in events if event[0] == "fetch"]
+
+
+@pytest.mark.parametrize("kind", list(T.dist.SignalKind))
+@pytest.mark.parametrize("manual,unroll", [(False, False), (True, False), (True, True)])
+def test_wait_any_rechecks_pending_each_iteration(tmp_path, kind, manual, unroll):
+    result, source = generate(guarded_wait_kernel, tmp_path, kind=kind, manual=manual, unroll=unroll)
+    waits = collect_calls(result.device_mod, "tl.dist_wait_any_")
+    assert waits and all(isinstance(call.args[5], tvm.tir.BufferLoad) for call in waits)
+    _, events = trace_suvm_control_flow(result, source, signal_values={0: 1}, rank_id=0, max_loop_iterations=8)
+    assert [event[3] for event in events if event[0] == "fetch"] == [0]
 
 
 @pytest.mark.parametrize("kind", list(T.dist.SignalKind))

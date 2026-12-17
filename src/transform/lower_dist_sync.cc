@@ -1984,9 +1984,25 @@ private:
 // expected-value accounting and batch emission key their results by CallNode,
 // so each static occurrence of a dist operation needs its own identity.
 // Keep the arguments (in particular signal and buffer identities) shared.
-class DistCallUniquifier final : public StmtExprMutator {
+class DistCallNormalizer final : public StmtExprMutator {
   PrimExpr VisitExpr_(const CallNode *op) final {
     PrimExpr expr = StmtExprMutator::VisitExpr_(op);
+    if (op->op.same_as(dist_wait_any_())) {
+      // Restore the counter load for state analysis and ConsumeWaitAny.
+      // Rebuilding the call also gives each unrolled occurrence its own
+      // identity.
+      const auto *call = expr.as<CallNode>();
+      ICHECK_EQ(call->args.size(), 6U);
+      if (const auto *addr = call->args[5].as<CallNode>()) {
+        ICHECK(addr->op.same_as(builtin::address_of()));
+        ICHECK_EQ(addr->args.size(), 1U);
+        ICHECK(addr->args[0].as<BufferLoadNode>());
+        auto args = call->args;
+        args.Set(5, addr->args[0]);
+        return Call(call->dtype, call->op, args, call->annotations, call->span);
+      }
+      ICHECK(call->args[5].as<BufferLoadNode>());
+    }
     if (IsLeafDistOp(op) && !seen_.insert(op).second && expr.get() == op) {
       return Call(op->dtype, op->op, op->args, op->annotations, op->span);
     }
@@ -2004,7 +2020,7 @@ PrimFunc Run(PrimFunc func) {
   if (!detector.Detect(func->body)) {
     return func;
   }
-  func.CopyOnWrite()->body = DistCallUniquifier()(func->body);
+  func.CopyOnWrite()->body = DistCallNormalizer()(func->body);
   DistQueueValidator::Result queue = DistQueueValidator::Validate(func);
   // Inject at the recorded nodes before signal lowering rebuilds the tree.
   if (!queue.returns_needing_wait.empty() ||

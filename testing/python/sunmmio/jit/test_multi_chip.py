@@ -188,18 +188,21 @@ def dram_signal_boundary_completion(world_size: int = 2):
             T.dist.put(src[256:512], inbox[256:512], prev, signal=ready[boundary])
             T.dist.submit()
             done = T.dist.completion(ready, expected_deltas=deltas[: boundary + 1])
-            while T.dist.has_pending(done):
-                member = T.dist.wait_any(done)
-                if member == boundary - 1:
-                    T.copy(inbox[:256], block)
-                    T.copy(block, observed[:256])
-                    visits[0] += 1
-                elif member == boundary:
-                    T.copy(inbox[256:512], block)
-                    T.copy(block, observed[256:512])
-                    visits[1] += 1
-                else:
-                    visits[2] += 1
+            # On relaunch only one member is active. The second iteration
+            # must recheck the count updated by the first wait_any.
+            for _ in T.serial(2):
+                if T.dist.has_pending(done):
+                    member = T.dist.wait_any(done)
+                    if member == boundary - 1:
+                        T.copy(inbox[:256], block)
+                        T.copy(block, observed[:256])
+                        visits[0] += 1
+                    elif member == boundary:
+                        T.copy(inbox[256:512], block)
+                        T.copy(block, observed[256:512])
+                        visits[1] += 1
+                    else:
+                        visits[2] += 1
             if T.dist.has_pending(done):
                 visits[3] = 1
             T.copy(visits, counts[:256])
