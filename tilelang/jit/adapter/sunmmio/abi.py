@@ -131,8 +131,12 @@ class SunmmioKernelABI:
     rank_id_index: int | None = None
     requires_sucomm: bool = False
     peer_writable_dram: tuple[SunmmioDramRequirement, ...] = ()
+    dram_memory_signal_count: int = 0
 
     def __post_init__(self) -> None:
+        count = self.dram_memory_signal_count
+        if type(count) is not int or count < 0 or (count and not self.requires_sucomm):
+            raise ValueError(f"Invalid Sunmmio DRAM signal count {count!r} for requires_sucomm={self.requires_sucomm}.")
         if len(self.public_param_names) != self.public_arg_count:
             raise ValueError(
                 f"Sunmmio ABI has {len(self.public_param_names)} public param names but public_arg_count={self.public_arg_count}."
@@ -241,6 +245,7 @@ class SunmmioKernelABI:
             public_param_dtypes=tuple(str(param.dtype) for param in prim_func.params[: public_signature.arg_count]),
             rank_id_index=rank_index,
             requires_sucomm=device_signature.requires_sucomm,
+            dram_memory_signal_count=device_signature.dram_memory_signal_count,
             peer_writable_dram=device_signature.peer_writable_dram,
             device_param_names=device_signature.param_names,
             runtime_scalars=tuple(runtime_scalars),
@@ -258,8 +263,8 @@ class SunmmioKernelABI:
             "runtime_scalars",
         }
         if data.get("requires_sucomm", False):
-            # Recompile old distributed cache entries so launches cannot skip storage checks.
-            required.add("peer_writable_dram")
+            # The count also determines whether the ELF takes a trailing pool pointer.
+            required.update(("peer_writable_dram", "dram_memory_signal_count"))
         missing = sorted(required - set(data))
         if missing:
             raise ValueError(f"Sunmmio ABI metadata is missing required field(s): {', '.join(missing)}.")
@@ -280,6 +285,7 @@ class SunmmioKernelABI:
             public_param_dtypes=tuple(str(t) for t in data.get("public_param_dtypes", ())),
             rank_id_index=data.get("rank_id_index"),
             requires_sucomm=data.get("requires_sucomm", False),
+            dram_memory_signal_count=data.get("dram_memory_signal_count", 0),
             peer_writable_dram=tuple(SunmmioDramRequirement(**item) for item in data.get("peer_writable_dram", ())),
             device_param_names=tuple(str(name) for name in data["device_param_names"]),
             runtime_scalars=runtime_scalars,
@@ -294,6 +300,7 @@ class SunmmioKernelABI:
             "public_param_dtypes": list(self.public_param_dtypes),
             "rank_id_index": self.rank_id_index,
             "requires_sucomm": self.requires_sucomm,
+            "dram_memory_signal_count": self.dram_memory_signal_count,
             "peer_writable_dram": [asdict(item) for item in self.peer_writable_dram],
             "device_param_names": list(self.device_param_names),
             "device_param_dtypes": list(self.device_param_dtypes),
@@ -388,6 +395,7 @@ class _DeviceSignature:
     param_dtypes: tuple[str, ...]
     rank_id_index: int | None
     requires_sucomm: bool
+    dram_memory_signal_count: int
     peer_writable_dram: tuple[SunmmioDramRequirement, ...]
 
 
@@ -450,6 +458,7 @@ def _read_device_signature(mod: tvm.IRModule | None) -> _DeviceSignature:
     requires_sucomm = any(int(count) > 0 for count in counts.values())
     return _DeviceSignature(
         requires_sucomm=requires_sucomm,
+        dram_memory_signal_count=int(counts.get("dram_memory", 0)),
         peer_writable_dram=_read_peer_writable_dram(device_func) if requires_sucomm else (),
         kernel_name=kernel_name,
         param_names=tuple(param_names),

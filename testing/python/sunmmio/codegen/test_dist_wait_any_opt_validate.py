@@ -177,10 +177,6 @@ def trace_leaf(
 
 @pytest.mark.parametrize("kind", list(T.dist.SignalKind))
 def test_completion_uses_each_supported_signal_interface(tmp_path, kind):
-    if kind == T.dist.SignalKind.DRAM_MEMORY:
-        with pytest.raises(tvm.error.InternalError, match="DRAM MEMORY.*ABI"):
-            generate(completion_kernel, tmp_path, kind=kind)
-        return
     result, source = generate(completion_kernel, tmp_path, kind=kind)
     _, events = trace_suvm_control_flow(result, source, signal_values={0: 1, 1: 1, 2: 1}, rank_id=0)
     fetches = [event for event in events if event[0] == "fetch"]
