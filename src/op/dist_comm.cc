@@ -78,6 +78,10 @@ TIR_DEFINE_DIST_BUILTIN(dist_wait_any, "tl.dist_wait_any", "dist_wait_any", 1,
                         kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_wait_any_, "tl.dist_wait_any_", "dist_wait_any_",
                         6, kOpaque);
+TIR_DEFINE_DIST_BUILTIN(dist_try_wait_any, "tl.dist_try_wait_any",
+                        "dist_try_wait_any", 1, kOpaque);
+TIR_DEFINE_DIST_BUILTIN(dist_try_wait_any_, "tl.dist_try_wait_any_",
+                        "dist_try_wait_any_", 6, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_wait_completion_all, "tl.dist_wait_completion_all",
                         "dist_wait_completion_all", 1, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_completion_init_, "tl.dist_completion_init_",

@@ -39,6 +39,8 @@ TVM_DLL const Op &dist_completion();
 TVM_DLL const Op &dist_completion_has_pending();
 TVM_DLL const Op &dist_wait_any();
 TVM_DLL const Op &dist_wait_any_();
+TVM_DLL const Op &dist_try_wait_any();
+TVM_DLL const Op &dist_try_wait_any_();
 TVM_DLL const Op &dist_wait_completion_all();
 TVM_DLL const Op &dist_completion_init_();
 TVM_DLL const Op &dist_wait_all();

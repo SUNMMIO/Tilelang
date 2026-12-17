@@ -702,13 +702,13 @@ class Builder(BaseBuilder):
                 pending.extend(value for value in nested.co_consts if isinstance(value, CodeType))
         return body
 
-    def check_wait_any_placement(self):
+    def check_wait_any_placement(self, op_name: str = "T.dist.wait_any"):
         if self.find_frame_idx((BoolOpFrame, LazyOperandFrame)) is not None:
-            raise ValueError("T.dist.wait_any must be consumed in a statement branch; use if/else")
+            raise ValueError(f"{op_name} must be consumed in a statement branch; use if/else")
         # A macro can emit a Let or Evaluate before Python calls the function
         # receiving its result. Only transformed callers have operand guards.
         # Check the whole expansion chain, including callbacks into DSL code.
-        caller = sys._getframe(2)  # caller of T.dist.wait_any
+        caller = sys._getframe(2)  # caller of wait_any or try_wait_any
         # These builder routines invoke transformed thunks; runtime lazy
         # operands have already been rejected by the frame check above.
         bridges = (
@@ -728,7 +728,7 @@ class Builder(BaseBuilder):
                 break
             caller = caller.f_back
         raise ValueError(
-            "T.dist.wait_any called through an ordinary Python helper requires a verified statement branch; "
+            f"{op_name} called through an ordinary Python helper requires a verified statement branch; "
             "use @T.macro on the helper and consume the member in an explicit if/else"
         )
 

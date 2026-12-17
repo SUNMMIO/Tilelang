@@ -635,6 +635,7 @@ from .dist_collective import (  # noqa: E402
     barrier_arrive,
     completion,
     has_pending,
+    try_wait_any,
     wait_any,
 )
 
@@ -664,6 +665,7 @@ __all__ = [
     "signals",
     "submit",
     "has_pending",
+    "try_wait_any",
     "wait_all",
     "wait_any",
     "wait_signal",

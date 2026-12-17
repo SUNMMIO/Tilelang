@@ -39,12 +39,16 @@ def completion_kernel(count=3, base=0, delta=1, mode="progress", kind=T.dist.Sig
             signals = T.dist.signals(count, kind=kind, expect="manual")
             deltas = T.alloc_shared((padded,), T.uint32)
             T.fill(deltas, T.uint32(delta))
-            if mode == "nested":
+            if mode in ("nested", "probe_drain"):
                 for _round in T.serial(2):
                     done = T.dist.completion(signals, expected_deltas=deltas[offset : offset + count])
-                    while T.dist.has_pending(done):
-                        member = T.dist.wait_any(done)
-                        T.evaluate(member)
+                    if mode == "probe_drain":
+                        T.dist.try_wait_any(done)
+                        T.dist.wait_all(done)
+                    else:
+                        while T.dist.has_pending(done):
+                            member = T.dist.wait_any(done)
+                            T.evaluate(member)
             else:
                 done = T.dist.completion(signals, expected_deltas=deltas[offset : offset + count])
                 if mode == "wait_all":
@@ -60,7 +64,7 @@ def completion_kernel(count=3, base=0, delta=1, mode="progress", kind=T.dist.Sig
 
 
 @tilelang.jit(target="sunmmio")
-def guarded_wait_kernel(kind, manual, unroll, world_size: int = 2):
+def guarded_wait_kernel(kind, manual, unroll, probe, world_size: int = 2):
     @T.prim_func
     def main(rank: T.dist.RankId):
         with T.Kernel():
@@ -78,16 +82,22 @@ def guarded_wait_kernel(kind, manual, unroll, world_size: int = 2):
             if unroll:
                 for _ in T.unroll(2):
                     if T.dist.has_pending(done):
-                        T.dist.wait_any(done)
+                        if probe:
+                            T.dist.try_wait_any(done)
+                        else:
+                            T.dist.wait_any(done)
             else:
                 for _ in T.serial(2):
                     if T.dist.has_pending(done):
-                        T.dist.wait_any(done)
+                        if probe:
+                            T.dist.try_wait_any(done)
+                        else:
+                            T.dist.wait_any(done)
 
     return main
 
 
-def leaf_module(kind, count, base=0, snapshot_origin=0, pending_origin=0, selected=0, size=None):
+def leaf_module(kind, count, base=0, snapshot_origin=0, pending_origin=0, selected=0, size=None, *, probe=False):
     """Stable leaf boundary for offsets not produced by public Completion allocation."""
     # Final device TIR bypasses scope/layout inference, so describe storage here.
     dtype = "uint32" if kind.endswith("memory") else "int32"
@@ -96,7 +106,7 @@ def leaf_module(kind, count, base=0, snapshot_origin=0, pending_origin=0, select
     pending = tvm.tir.decl_buffer((size,), "int32", name="pending", scope="shared.rsram")
     call = tvm.tir.Call(
         "int32",
-        tvm.ir.Op.get("tl.dist_wait_any_"),
+        tvm.ir.Op.get("tl.dist_try_wait_any_" if probe else "tl.dist_wait_any_"),
         [
             tvm.tir.StringImm(kind),
             base,
@@ -121,9 +131,9 @@ def leaf_module(kind, count, base=0, snapshot_origin=0, pending_origin=0, select
     return tvm.IRModule({"leaf_probe": func}), size
 
 
-def producer_before_wait_any(*, placement="before", read="snapshot", evaluate=False, disjoint=False):
+def producer_before_wait_any(*, placement="before", read="snapshot", evaluate=False, disjoint=False, probe=False):
     size = 256 if disjoint else (128 if placement == "backedge" else 64)
-    mod, _ = leaf_module("sram_flagreg_value", 1, snapshot_origin=16, pending_origin=16, size=size)
+    mod, _ = leaf_module("sram_flagreg_value", 1, snapshot_origin=16, pending_origin=16, size=size, probe=probe)
     func = single_prim_func(mod)
     snapshot_decl = func.body
     pending_decl = snapshot_decl.body
@@ -205,9 +215,10 @@ def trace_leaf(
 
 @pytest.mark.parametrize("kind", list(T.dist.SignalKind))
 @pytest.mark.parametrize("manual,unroll", [(False, False), (True, False), (True, True)])
-def test_wait_any_rechecks_pending_each_iteration(tmp_path, kind, manual, unroll):
-    result, source = generate(guarded_wait_kernel, tmp_path, kind=kind, manual=manual, unroll=unroll)
-    waits = collect_calls(result.device_mod, "tl.dist_wait_any_")
+@pytest.mark.parametrize("probe", [False, True])
+def test_wait_any_rechecks_pending_each_iteration(tmp_path, kind, manual, unroll, probe):
+    result, source = generate(guarded_wait_kernel, tmp_path, kind=kind, manual=manual, unroll=unroll, probe=probe)
+    waits = collect_calls(result.device_mod, "tl.dist_try_wait_any_" if probe else "tl.dist_wait_any_")
     assert waits and all(isinstance(call.args[5], tvm.tir.BufferLoad) for call in waits)
     _, events = trace_suvm_control_flow(result, source, signal_values={0: 1}, rank_id=0, max_loop_iterations=8)
     assert [event[3] for event in events if event[0] == "fetch"] == [0]
@@ -297,10 +308,11 @@ def test_polling_never_visits_physical_padding(tmp_path, count, kind):
 
 @pytest.mark.parametrize("read", ["snapshot", "pending"])
 @pytest.mark.parametrize("evaluate", [False, True])
-def test_wait_any_reads_wait_for_overlapping_physical_tile_producer(tmp_path, read, evaluate):
+@pytest.mark.parametrize("probe", [False, True], ids=["wait", "try"])
+def test_wait_any_reads_wait_for_overlapping_physical_tile_producer(tmp_path, read, evaluate, probe):
     # Logical read [16:17] and write [48:64] differ; the scalar loader reads
     # their shared 64-element tile, so an ODMA dependency is still required.
-    mod = tilelang.transform.InjectSunmmioSync()(producer_before_wait_any(read=read, evaluate=evaluate))
+    mod = tilelang.transform.InjectSunmmioSync()(producer_before_wait_any(read=read, evaluate=evaluate, probe=probe))
     syncs = collect_calls(mod, "tl.sunmmio_sync")
     assert any(int(call.args[0]) & 1 for call in syncs)
     write_sunmmio_codegen_logs(case_name=tmp_path.name, tir_mod=mod)
@@ -310,8 +322,9 @@ def test_wait_any_reads_wait_for_overlapping_physical_tile_producer(tmp_path, re
 
 
 @pytest.mark.parametrize("read", ["snapshot", "pending"])
-def test_loop_backedge_completes_producer_before_next_scan(tmp_path, read):
-    mod = tilelang.transform.InjectSunmmioSync()(producer_before_wait_any(placement="backedge", read=read))
+@pytest.mark.parametrize("probe", [False, True], ids=["wait", "try"])
+def test_loop_backedge_completes_producer_before_next_scan(tmp_path, read, probe):
+    mod = tilelang.transform.InjectSunmmioSync()(producer_before_wait_any(placement="backedge", read=read, probe=probe))
     func = single_prim_func(mod)
     calls = collect_calls(func)
     write = next(i for i, call in enumerate(calls) if call.op.name == "tl.dma_copy")
@@ -353,6 +366,97 @@ def test_wait_any_tracks_all_original_input_nodes(tmp_path, monkeypatch):
     report = json.loads(report_path.read_text())
     assert report["main"]["missing_node_types"] == []
     assert report["main"]["missing_call_ops"] == []
+
+
+@tilelang.jit(target="sunmmio")
+def probe_kernel(kind=T.dist.SignalKind.DRAM_FLAGREG_INC, mode="once", world_size: int = 1):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId, wanted: T.int32):
+        with T.Kernel():
+            if mode == "repeat":
+                reserved = T.dist.signals(2, kind=kind, expect="manual")
+                T.dist.wait_signal(reserved[0], expected_delta=0)
+            signals = T.dist.signals(3, kind=kind, expect="manual")
+            deltas = T.alloc_shared((3,), T.int32)
+            deltas[0] = 0 if mode == "empty" else 1
+            deltas[1] = 0
+            deltas[2] = 0 if mode == "empty" else 2
+            done = T.dist.completion(signals, expected_deltas=deltas)
+            member = T.dist.try_wait_any(done)
+            assert member == wanted, "the caller must see the result, including a miss"
+            if mode == "repeat":
+                assert T.dist.has_pending(done), "a miss must leave all members pending"
+                second = T.dist.try_wait_any(done)
+                assert second == 2, "return the member index relative to the signal group"
+                assert T.dist.has_pending(done), "member zero is still pending"
+                T.dist.wait_all(done)
+            if mode != "once":
+                assert not T.dist.has_pending(done), "completion should be empty"
+                last = T.dist.try_wait_any(done)
+                assert last == -1, "probing an empty completion must return a miss"
+
+    return main
+
+
+def _fetches(result, source, observations, **arguments):
+    _, events = trace_suvm_control_flow(result, source, rank_id=0, signal_values=observations, max_loop_iterations=8, **arguments)
+    return [(event[3], event[4]) for event in events if event[0] == "fetch"]
+
+
+@pytest.mark.parametrize("kind", list(T.dist.SignalKind))
+def test_probe_scans_at_most_once_and_stops_at_first_ready_member(tmp_path, kind):
+    result, source = generate(probe_kernel, tmp_path, kind=kind)
+    assert source.count("scf.while ") == 1
+    assert source.count("suvm.dist.signal_fetch ") == 1
+    assert "suvm.dist.signal_wait" not in source
+    # Member 1 has zero delta. Member 0 would be ready on a second scan.
+    assert _fetches(result, source, {0: [0, 1], 2: 1}, wanted=-1) == [(0, 0), (2, 1)]
+    assert _fetches(result, source, {0: 1, 2: 2}, wanted=0) == [(0, 1)]
+    assert _fetches(result, source, {0: 0, 2: 3}, wanted=2) == [(0, 0), (2, 3)]
+
+
+def test_zero_deltas_and_fully_consumed_completion_never_fetch(tmp_path):
+    result, source = generate(probe_kernel, tmp_path, mode="empty")
+    assert _fetches(result, source, {}, wanted=-1) == []
+
+
+def test_miss_retry_wait_all_and_probe_after_drain_share_pending_state(tmp_path):
+    result, source = generate(probe_kernel, tmp_path, mode="repeat")
+    # Physical members 2 and 4 correspond to logical members 0 and 2.
+    observed = {2: [0, 0, 1], 4: [1, 2]}
+    assert _fetches(result, source, observed, wanted=-1) == [(2, 0), (4, 1), (2, 0), (4, 2), (2, 1)]
+
+
+def test_discarded_result_still_consumes_and_wait_all_allows_rearm(tmp_path):
+    result, source = generate(completion_kernel, tmp_path, count=2, mode="probe_drain")
+    # In each round the probe consumes member 1. Blocking drain sees only 0.
+    observed = {0: [0, 1, 1, 2], 1: [1, 2]}
+    assert _fetches(result, source, observed) == [(0, 0), (1, 1), (0, 1), (0, 1), (1, 2), (0, 2)]
+
+
+@tilelang.jit(target="sunmmio")
+def auto_probe_kernel(world_size: int = 1):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId):
+        with T.Kernel():
+            signals = T.dist.signals(2, kind=T.dist.SignalKind.SRAM_FLAGREG_INC)
+            T.dist.put_signal(signals[1], (rank_id + 1) % world_size, submit=True)
+            done = T.dist.completion(signals)
+            member = T.dist.try_wait_any(done)
+            if T.dist.has_pending(done):
+                assert member == -1, "only a miss needs a blocking wait"
+                last = T.dist.wait_any(done)
+                assert last == 1, "wrong fallback member"
+            else:
+                assert member == 1, "wrong probe member"
+
+    return main
+
+
+def test_auto_completion_uses_blocking_fallback_only_on_miss(tmp_path):
+    result, source = generate(auto_probe_kernel, tmp_path)
+    assert _fetches(result, source, {1: 1}) == [(1, 1)]
+    assert _fetches(result, source, {1: [0, 1]}) == [(1, 0), (1, 1)]
 
 
 if __name__ == "__main__":

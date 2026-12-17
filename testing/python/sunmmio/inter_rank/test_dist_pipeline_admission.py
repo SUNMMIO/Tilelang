@@ -37,6 +37,8 @@ def pipeline_dist_kernel_factory(op="put", stages=2, nested="none", world_size: 
         if op == "wait_any":
             index = T.dist.wait_any(completed)
             dst[index] = 0
+        if op == "try_wait_any":
+            T.dist.try_wait_any(completed)
         if op == "has_pending":
             while T.dist.has_pending(completed):
                 T.dist.wait_any(completed)
@@ -139,6 +141,7 @@ def _plan_signals(func):
         "wait_signals",
         "completion",
         "wait_any",
+        "try_wait_any",
         "has_pending",
         "wait_completion",
         "all_gather",

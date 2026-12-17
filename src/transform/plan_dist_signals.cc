@@ -1936,7 +1936,7 @@ private:
             /*allow_dram=*/false);
       }
     } else if (call->op.same_as(dist_completion_has_pending()) ||
-               call->op.same_as(dist_wait_any()) ||
+               IsDistWaitAny(call) ||
                call->op.same_as(dist_wait_completion_all())) {
       ICHECK_EQ(call->args.size(), 1U);
       ICHECK(call->args[0].dtype().is_handle());
@@ -2031,11 +2031,11 @@ private:
 
   private:
     void VisitExpr_(const CallNode *call) final {
-      if (call->op.same_as(dist_wait_any()) ||
+      if (IsDistWaitAny(call) ||
           call->op.same_as(dist_completion_has_pending())) {
         ICHECK_EQ(call->args.size(), 1U);
         const auto *completion = call->args[0].as<VarNode>();
-        ICHECK(completion) << "T.dist wait_any/has_pending requires a "
+        ICHECK(completion) << "T.dist completion progress requires a "
                               "completion handle";
         progress_uses_.insert(completion);
       }
@@ -2052,44 +2052,42 @@ private:
 
     bool Drains(const Stmt &body) {
       VisitStmt(body);
-      return !has_control_flow_ && wait_count_ == 1;
+      return simple_ && wait_count_ == 1;
     }
 
   private:
+    void ObserveWait(const CallNode *call) {
+      if (!IsDistWaitAny(call))
+        return;
+      // Only a blocking wait is guaranteed to consume exactly one member.
+      ++wait_count_;
+      simple_ &= call->op.same_as(dist_wait_any()) && call->args.size() == 1 &&
+                 call->args[0].as<VarNode>() == completion_;
+    }
+
     void VisitStmt_(const LetStmtNode *op) final {
-      if (const auto *call = op->value.as<CallNode>()) {
-        if (call->op.same_as(dist_wait_any())) {
-          ++wait_count_;
-          if (call->args.size() != 1U ||
-              call->args[0].as<VarNode>() != completion_) {
-            has_control_flow_ = true;
-          }
-        }
-      }
+      if (const auto *call = op->value.as<CallNode>())
+        ObserveWait(call);
       StmtVisitor::VisitStmt_(op);
     }
 
     void VisitStmt_(const EvaluateNode *op) final {
       if (const auto *call = op->value.as<CallNode>()) {
-        if (call->op.same_as(dist_wait_any())) {
-          ++wait_count_;
-          has_control_flow_ |= call->args.size() != 1 ||
-                               call->args[0].as<VarNode>() != completion_;
-        }
-        has_control_flow_ |= call->op.same_as(dist_wait_completion_all()) ||
-                             call->op.same_as(tir::builtin::break_loop()) ||
-                             call->op.same_as(tir::builtin::continue_loop()) ||
-                             call->op.same_as(tir::builtin::ret());
+        ObserveWait(call);
+        simple_ &= !call->op.same_as(dist_wait_completion_all()) &&
+                   !call->op.same_as(tir::builtin::break_loop()) &&
+                   !call->op.same_as(tir::builtin::continue_loop()) &&
+                   !call->op.same_as(tir::builtin::ret());
       }
     }
 
-    void VisitStmt_(const IfThenElseNode *) final { has_control_flow_ = true; }
-    void VisitStmt_(const ForNode *) final { has_control_flow_ = true; }
-    void VisitStmt_(const WhileNode *) final { has_control_flow_ = true; }
+    void VisitStmt_(const IfThenElseNode *) final { simple_ = false; }
+    void VisitStmt_(const ForNode *) final { simple_ = false; }
+    void VisitStmt_(const WhileNode *) final { simple_ = false; }
 
     const VarNode *completion_;
     int wait_count_{0};
-    bool has_control_flow_{false};
+    bool simple_{true};
   };
 
   void VisitStmt_(const LetStmtNode *op) final {

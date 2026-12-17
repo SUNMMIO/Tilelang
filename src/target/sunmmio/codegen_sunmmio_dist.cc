@@ -1010,11 +1010,16 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistWaitAny(const CallNode *op) {
   };
   SunMMIOValue zero = constant(0), one = constant(1);
   SunMMIOValue selected = constant(-1);
-  builder_->BeginWhile({selected});
-  SunMMIOValue searching =
-      builder_->Compare(NewValueName(), CompareOp::kLT,
-                        CompareDomain::kSignedInt, selected, zero, i32);
-  builder_->BeginWhileBody(searching);
+  auto searching = [&]() {
+    return builder_->Compare(NewValueName(), CompareOp::kLT,
+                             CompareDomain::kSignedInt, selected, zero, i32);
+  };
+  // Both operations scan the same pending set. Only wait_any retries a miss.
+  const bool retry = op->op.same_as(tl::dist_wait_any_());
+  if (retry) {
+    builder_->BeginWhile({selected});
+    builder_->BeginWhileBody(searching());
+  }
   SunMMIOValue cursor = constant(0);
   Var member("dist_wait_any_member", DataType::Int(32));
   BindVar(member, cursor);
@@ -1022,11 +1027,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistWaitAny(const CallNode *op) {
   SunMMIOValue within_count =
       builder_->Compare(NewValueName(), CompareOp::kLT,
                         CompareDomain::kSignedInt, cursor, count, i32);
-  searching = builder_->Compare(NewValueName(), CompareOp::kLT,
-                                CompareDomain::kSignedInt, selected, zero, i32);
   SunMMIOValue scan = builder_->Binary(
       NewValueName(), BinaryOp::kAnd, ArithmeticFlavor::kBool, within_count,
-      searching, MapType(DataType::Bool()), DataType::Bool());
+      searching(), MapType(DataType::Bool()), DataType::Bool());
   builder_->BeginWhileBody(scan);
   BufferLoad pending_load(
       pending->buffer, {pending_origin + Cast(pending_origin.dtype(), member)});
@@ -1061,7 +1064,8 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistWaitAny(const CallNode *op) {
                                        one, i32, DataType::Int(32));
   builder_->BindValueAlias(cursor.value, next);
   builder_->EndWhile();
-  builder_->EndWhile();
+  if (retry)
+    builder_->EndWhile();
   ExitScope();
   return selected;
 }
@@ -1078,7 +1082,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
     builder_->DistFlush();
     return result;
   }
-  if (op->op.same_as(tl::dist_wait_any_())) {
+  if (IsDistWaitAnyLeaf(op)) {
     return EmitDistWaitAny(op);
   }
   if (op->op.same_as(tl::dist_wait_signal_())) {

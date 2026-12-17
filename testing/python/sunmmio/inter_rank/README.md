@@ -22,6 +22,7 @@ SUVM MLIR 生成和 A4E 编译约束由[点对点 codegen 测试](../codegen/tes
 | `test_dist_expect_control_flow.py` | 分支和 For/While 中的 expected 推导、auto/manual 合法性与通信阶段顺序 |
 | `test_dist_manual_expect.py` | 用户指定 expected 增量、动态 member 索引和协议 manual 接入 |
 | `test_dist_completion.py` | Completion 快照、pending、wait_any/wait_all 与复用限制 |
+| [`test_dist_try_wait_any.py`](test_dist_try_wait_any.py) | 非阻塞查询、命中后消费、调用位置和跨轮复用检查 |
 | `test_dist_row_routing.py` | 对端/跨 row/同 Rank 路由、src_rank、offset 和 staging |
 | `test_dist_routing_memory_signal.py` | MEMORY signal 与跨 row 路由的组合、自动回退与约束 |
 | `test_dist_collective_all*.py` | 各 collective 的前端、展开、协议接入与代表性 device TIR |
@@ -135,7 +136,7 @@ spec = SymmetricTensorSpec.per_rank(
 后两项需要运行时环境。
 
 普通 `put` 的本地 copy、跨 row 搬运和远端发送共用拓扑规划确认的源。嵌套 signed 64 位循环的次数证明使用可验证的外层逻辑 IV 范围。
-消费式 `T.dist.wait_any` 的调用链须位于 kernel 或 `@T.macro` 中。需要按条件等待时，在显式 `if T.dist.has_pending(c)` 分支中取得成员，再将索引传给普通 Python helper。
+消费式 `T.dist.wait_any` 和 `T.dist.try_wait_any` 的调用链须位于 kernel 或 `@T.macro` 中。用独立语句保存返回值，再将有效索引传给普通 Python helper。
 [路由与惰性宏测试](../codegen/test_dist_semantics_opt_validate.py) · [循环边界测试](../codegen/test_dist_audit_kernel_opt_validate.py)
 
 ROW 域 `all_to_allv` 要求同列每条有向边的计数配对。发送核按目标 Rank 和行查 `send_counts`，接收核按来源 Rank 和行查 `recv_counts`。
@@ -177,6 +178,25 @@ T.dist.wait_signal(ready)
 使用信号通知时，接收侧在读取目标缓冲区前调用 `T.dist.wait_signal()`。
 GEMM 的 `write_final_out` 决定可能覆盖的缓冲区。恒真时写 final_out，恒假时写累加器，动态选择时保护两个候选目标。cumsum 和 pack 的原地或显式输出也受同一规则约束。
 [提交与发送源保护测试](test_dist_submit.py) · [GEMM 输出和提交顺序](../codegen/test_dist_batch_opt_validate.py) · [静态信号成员别名](test_dist_manual_expect.py)
+
+## 非阻塞查询
+
+`T.dist.try_wait_any(c)` 从逻辑成员 0 开始，跳过零增量和已消费的成员。每个待处理成员最多读一次信号。遇到第一个达到累计目标的成员就消费它，返回其 `int32` 逻辑下标。若这次扫描没有命中，或已经没有待处理成员，返回 `-1`，保留原有状态。扫描过程中各信号的读取时刻可能不同。
+
+```python
+member = T.dist.try_wait_any(c)
+if member >= 0:
+    ready[member] = 1
+# 此处可继续处理不依赖回包的工作。
+while T.dist.has_pending(c):
+    remaining = T.dist.wait_any(c)
+    ready[remaining] = 1
+```
+
+命中后即使丢弃返回值也会消费该成员。每次阻塞等待前须确认还有待处理成员，避免刚好取走最后一项后继续等待。`has_pending` 只检查剩余数量。需要复用信号组时，在创建下一代 completion 前处理完剩余成员。复杂循环可用 `T.dist.wait_all(c)` 收尾，它不会逐项返回索引或替调用方处理数据。
+
+非阻塞表示扫描失败后不重试。单次读信号、内存同步和发送端缓冲区保护仍有成本。可用信号种类与 `wait_any` 相同。
+[SUVM 扫描轨迹测试](../codegen/test_dist_wait_any_opt_validate.py) · [三轮信号复用示例](kernel/test_dist_kernel_07_try_wait_any_opt_validate.py)
 
 ## 日常验证
 

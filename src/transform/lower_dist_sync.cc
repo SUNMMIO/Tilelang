@@ -1502,7 +1502,7 @@ private:
       add(NormalizeToBufferRegion(call->args[1])->buffer->data.get());
       add(NormalizeToBufferRegion(call->args[2])->buffer->data.get());
       add(Downcast<BufferLoad>(call->args[3])->buffer->data.get());
-    } else if (call->op.same_as(dist_wait_any_())) {
+    } else if (IsDistWaitAnyLeaf(call)) {
       add(NormalizeToBufferRegion(call->args[4])->buffer->data.get());
       add(Downcast<BufferLoad>(call->args[5])->buffer->data.get());
     } else if (!IsLeafDistOp(call)) {
@@ -1531,7 +1531,7 @@ private:
       auto count = NormalizeToBufferRegion(call->args[0])->region[0]->extent;
       Reset(buffer->data.get(),
             Bounds{0, RequireIntImm(count, "completion count")});
-    } else if (call->op.same_as(dist_wait_any_())) {
+    } else if (IsDistWaitAnyLeaf(call)) {
       auto buffer = Downcast<BufferLoad>(call->args[5])->buffer;
       Reset(buffer->data.get(),
             Bounds{0, RequireIntImm(call->args[2], "completion count")});
@@ -2279,7 +2279,7 @@ private:
     if (call->op.same_as(dist_completion_init_())) {
       return InitializeCompletion(call);
     }
-    if (call->op.same_as(dist_wait_any_())) {
+    if (IsDistWaitAnyLeaf(call)) {
       Var index("dist_wait_any_index", DataType::Int(32));
       return LetStmt(index, evaluate_node->value,
                      ConsumeWaitAny(call, index, Evaluate(0)));
@@ -2289,7 +2289,7 @@ private:
 
   Stmt VisitStmt_(const LetStmtNode *let_node) final {
     const auto *call = let_node->value.as<CallNode>();
-    if (!call || !call->op.same_as(dist_wait_any_())) {
+    if (!call || !IsDistWaitAnyLeaf(call)) {
       return StmtExprMutator::VisitStmt_(let_node);
     }
     ICHECK_EQ(call->args.size(), 6U);
@@ -2304,14 +2304,17 @@ private:
     BufferLoad pending_count =
         RequireLocalState(call->args[5], "pending count");
     PrimExpr pending_index = pending->region[0]->min + index;
-    return SeqStmt::Flatten(Array<Stmt>{
+    Stmt consume = SeqStmt::Flatten(Array<Stmt>{
         BufferStore(pending->buffer, make_zero(pending->buffer->dtype),
                     {pending_index}),
         BufferStore(pending_count->buffer,
                     pending_count - make_const(pending_count->dtype, 1),
                     pending_count->indices),
-        body,
     });
+    // A miss leaves the completion intact. The caller still runs with -1.
+    if (call->op.same_as(dist_try_wait_any_()))
+      consume = IfThenElse(index >= 0, consume);
+    return SeqStmt::Flatten(consume, body);
   }
 
   template <typename Store>
@@ -2447,7 +2450,7 @@ class DistCallNormalizer final : public StmtExprMutator {
 
   PrimExpr VisitExpr_(const CallNode *op) final {
     PrimExpr expr = StmtExprMutator::VisitExpr_(op);
-    if (op->op.same_as(dist_wait_any_())) {
+    if (IsDistWaitAnyLeaf(op)) {
       // Restore the counter load for state analysis and ConsumeWaitAny.
       // Rebuilding the call also gives each unrolled occurrence its own
       // identity.
