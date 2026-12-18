@@ -1343,6 +1343,39 @@ def test_zero_or_single_iteration_has_no_backedge_wait(extent):
     assert _sync_masks(mod) == ([1] if extent else [])
 
 
+@pytest.mark.parametrize("width", [127, 128, 256])
+def test_symbolic_shard_loop_only_folds_exactly_one_iteration(width):
+    block = tvm.te.thread_axis("blockIdx.x")
+    # Each column handles a quarter of the width, in tiles of 32. For
+    # width 127 the final column has no complete tile.
+    extent = (width + 3 - block.var % 4) // 128
+
+    def body(src, dst):
+        loop = tvm.tir.For(tvm.tir.Var("i", "int32"), 0, extent, tvm.tir.ForKind.SERIAL, _dma(src, dst))
+        return tvm.tir.AttrStmt(block, "thread_extent", 16, tvm.tir.SeqStmt([loop, _dist_put(dst, src)]))
+
+    mod = _apply(_make_module(body, with_thread_extent=False))
+    (loop,) = _nodes(mod, tvm.tir.For)
+    if width == 128:
+        assert isinstance(loop.extent, tvm.tir.IntImm) and int(loop.extent) == 1
+    else:
+        tvm.ir.assert_structural_equal(loop.extent, extent)
+    assert _sync_masks(loop.body) == ([1] if width == 256 else [])
+    assert _sync_masks(mod) == [1]
+
+
+def test_single_iteration_keeps_effectful_extent():
+    # Even when the remainder bounds prove exactly one trip, the call
+    # must still execute at loop entry.
+    extent = (131 - tvm.tir.call_extern("int32", "read_column") % 4) // 128
+
+    def body(src, dst):
+        return tvm.tir.For(tvm.tir.Var("i", "int32"), 0, extent, tvm.tir.ForKind.SERIAL, _dma(src, dst))
+
+    (loop,) = _nodes(_apply(_make_module(body)), tvm.tir.For)
+    tvm.ir.assert_structural_equal(loop.extent, extent)
+
+
 def test_return_wait_is_reachable_and_dead_suffix_does_not_change_state():
     mod = _apply(_make_module(lambda src, dst: [_dma(src, dst), tvm.tir.Evaluate(tvm.tir.ret(0)), _dma(dst, src)]))
     script = mod.script()

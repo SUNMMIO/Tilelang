@@ -2770,7 +2770,8 @@ private:
 
     SunmmioSyncUnits backedge_units = kSunmmioSyncNone;
     SunmmioSyncUnits body_exit_units = UnitsInState(summary.exit_state);
-    if (!HasAtMostOneIteration(op)) {
+    const bool at_most_once = HasAtMostOneIteration(op);
+    if (!at_most_once) {
       backedge_units |= summary.forced_units & body_exit_units;
       for (const UnitAccess &access : summary.exit_state) {
         if (!CanAccumulateAcrossLoop(access, summary.accesses, op)) {
@@ -2780,7 +2781,7 @@ private:
     }
     SunmmioSyncUnits delayed = kSunmmioSyncNone;
     if (entry_launches && uniform_loop_scope_ && IsStaticSerialLoop(op) &&
-        !HasAtMostOneIteration(op)) {
+        !at_most_once) {
       if (const auto *seq = body.as<SeqStmtNode>()) {
         auto common_wait = prefix & backedge_units & PendingUnits() &
                            entry_launches & LocalLaunchesAtEnd(seq->seq);
@@ -2802,7 +2803,14 @@ private:
     if (delayed) {
       annotations.Set(kSunmmioLoopDeferredSync, Integer(delayed));
     }
-    Stmt loop = For(op->loop_var, op->min, op->extent, op->kind, body,
+    // Preserve the proof that let us omit the backedge wait. SUVM may
+    // otherwise treat a symbolic shard extent as a multi-iteration loop.
+    PrimExpr extent = op->extent;
+    if (at_most_once && executes && op->kind == ForKind::kSerial &&
+        !is_one(extent) && SideEffect(extent) <= CallEffectKind::kPure) {
+      extent = make_const(extent.dtype(), 1);
+    }
+    Stmt loop = For(op->loop_var, op->min, extent, op->kind, body,
                     op->thread_binding, annotations, op->step, op->span);
     return PrependSync(std::move(loop), prefix & ~delayed);
   }
