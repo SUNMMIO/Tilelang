@@ -304,9 +304,10 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
         device_args = self._prepare_group_args(sunsim.commgroup.GlobalTensor, group, rank_args, rank_index)
 
         if self.abi.requires_sucomm:
-            # Codegen appends this address after the normal TIR device arguments.
-            for args, address in zip(device_args, self._stage_sucomm_heaps(group, sunsim), strict=True):
-                args.append(address)
+            # Match CodeGen's trailing heap control and optional global signal group.
+            bindings = self._stage_sucomm_heaps(group, sunsim, self.abi.dram_memory_signal_count)
+            for args, hidden in zip(device_args, bindings, strict=True):
+                args.extend(hidden)
         for rank, args in enumerate(device_args):
             group[rank].compute.launch(artifact.elf_path, artifact.runtime_kernel_name, args=args)
         return group.run(timeout=timeout, working_dir=workdir)
@@ -401,33 +402,53 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
         return bindings
 
     @staticmethod
-    def _stage_sucomm_heaps(group, sunsim) -> list[int]:
+    def _stage_sucomm_heaps(group, sunsim, signal_count: int = 0) -> list[tuple[int, ...]]:
+        """Stage one symmetric control block and optional signal pool per core."""
         from ctypes import c_int64
 
         import numpy as np
 
         make_blocks = tvm.ffi.get_global_func("tl.MakeSuCommControlBlocks")
-        # The FFI transports signed integers. Preserve the full aperture bit pattern.
-        apertures = [c_int64(subdevice.north_pcie_aperture).value for rank in range(len(group)) for subdevice in group[rank].subdevices]
+        offset, alignment = map(int, tvm.ffi.get_global_func("tl.SuCommHeapLayout")())
+        # SuComm reads the entire ODMA block containing a 64-bit signal.
+        signal_bytes = signal_count * np.dtype(np.uint64).itemsize
+        pool_bytes = (signal_bytes + alignment - 1) // alignment * alignment
         core_count = sunsim.commgroup.MESH_CORES
-
-        def blocks(rank, heaps):
-            packed = make_blocks(rank, heaps, apertures)
-            return np.frombuffer(packed, dtype=np.uint8).reshape(core_count, -1)
-
-        # CommGroup stages every declared tensor, so retain one heap per rank
-        # on the group and repack the control blocks for each launch.
-        heaps = getattr(group, "_tilelang_sucomm_heaps", None)
-        if heaps is None:
-            shape = blocks(0, [0] * len(group)).shape
+        # CommGroup owns its allocations for the group's lifetime. Grow the
+        # signal area geometrically so increasing counts do not allocate per launch.
+        previous = getattr(group, "_tilelang_sucomm_heaps", None)
+        heaps = previous
+        if heaps is None or heaps[0].shape[1] < offset + pool_bytes:
+            if heaps is not None:
+                pool_bytes = max(pool_bytes, 2 * (heaps[0].shape[1] - offset))
+            shape = (core_count, offset + pool_bytes)
             heaps = [group[rank].global_tensor(shape, np.uint8, placement=sunsim.S16(0)) for rank in range(len(group))]
         addresses = [heap.addr for heap in heaps]
         if len(set(addresses)) != 1:
             raise ValueError("SuComm heaps must share one device address. Declare tensors in matching order on every chip.")
+        if addresses[0] % alignment:
+            raise ValueError(f"SuComm heaps require {alignment}-byte alignment.")
+
+        # The FFI transports signed integers. Preserve the full aperture bit pattern.
+        apertures = [c_int64(subdevice.north_pcie_aperture).value for rank in range(len(group)) for subdevice in group[rank].subdevices]
         for rank, heap in enumerate(heaps):
-            heap.array = blocks(rank, addresses)
+            packed = make_blocks(rank, addresses, apertures)
+            controls = np.frombuffer(packed, dtype=np.uint8).reshape(core_count, offset)
+            # Global signals cannot be reset on device. Initialize all cores
+            # before registering any launch, including when reusing a pool.
+            if heap.shape[1] == offset:
+                heap.array = controls
+            else:
+                if heap.array is None:
+                    heap.array = np.empty(heap.shape, dtype=np.uint8)
+                heap.array[:, :offset] = controls
+                heap.array[:, offset:] = 0
+        if previous is not None and previous is not heaps:
+            # CommGroup retains old tensor slots. Stop staging their images.
+            for old in previous:
+                old.array = None
         group._tilelang_sucomm_heaps = heaps
-        return addresses
+        return [(addr, addr + offset) if signal_count else (addr,) for addr in addresses]
 
     @staticmethod
     def _import_sunsim():

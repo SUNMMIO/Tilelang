@@ -44,6 +44,12 @@ kernel factory 留在所属功能文件中，测试文件之间不相互导入�
 在 `T.Tiles` 内，局部值按实际标量或 tile 操作数转换，地址仍按标量索引处理。FLAGREG 的接收期望值在编译期检查上限 255。MEMORY 的接收期望值上限为 `2**32 - 1`。可证明安全的更新直接写回，编译期已知超限时报错，其余更新在写回前检查。
 [整数转换 codegen 测试](../codegen/test_dist_integer_cast_policy_opt_validate.py)
 
+在 Sunsim 的 `CommGroup` 中，显式声明的 `DRAM_MEMORY` 和规划器自动选择的 DRAM 内存信号共用一个隐藏的设备参数。
+例如，向 DRAM 发送时，单个同类型的 `T.dist.signals(33)` 信号组超过了两种 FLAGREG 各自的容量。在每个接收成员只有一个物理发送方时，规划器可以将整组放入 DRAM。
+JIT 缓存保存信号总数。Host 在每核 SuComm 控制块之后预留对齐的信号区，每个槽位占 8 字节。每次启动前清零，跨启动只复用空间。
+调用者无需提供额外参数。信号总数为零时，设备签名不包含信号区指针。
+[信号资源测试](../codegen/test_dist_basic_opt_validate.py) · [自动回退、扩容和重复启动测试](../jit/test_multi_chip.py)
+
 普通 `put` 的本地 copy、跨 row 搬运和远端发送共用拓扑规划确认的源。嵌套 signed 64 位循环的次数证明使用可验证的外层逻辑 IV 范围。
 消费式 `T.dist.wait_any` 的调用链须位于 kernel 或 `@T.macro` 中。需要按条件等待时，在显式 `if T.dist.has_pending(c)` 分支中取得成员，再将索引传给普通 Python helper。
 [路由与惰性宏测试](../codegen/test_dist_semantics_opt_validate.py) · [循环边界测试](../codegen/test_dist_audit_kernel_opt_validate.py)

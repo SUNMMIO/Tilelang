@@ -288,12 +288,14 @@ def test_payload_scopes_and_destination_identity(tmp_path, src_global, dst_globa
 
 @pytest.mark.parametrize("kind", list(T.dist.SignalKind))
 def test_signal_resources_and_widths(tmp_path, kind):
-    if kind == T.dist.SignalKind.DRAM_MEMORY:
-        with pytest.raises(tvm.error.InternalError, match="DRAM MEMORY.*ABI"):
-            generate(notification_kernel, tmp_path, kind=kind)
-        return
     _, source = generate(notification_kernel, tmp_path, kind=kind)
-    assert source.count("= suvm.dist.signal :") == 1
+    signature = next(line for line in source.splitlines() if "func.func" in line)
+    external = kind == T.dist.SignalKind.DRAM_MEMORY
+    assert ("!suvm.dist.signal<kind = memory, space = global, count = 1>" in signature) == external
+    assert source.count("= suvm.dist.signal :") == (0 if external else 1)
+    assert source.count("suvm.dist.signal_reset") == (0 if external else 1)
+    if external:
+        validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
     update = next(line for line in source.splitlines() if "suvm.dist.batch_signal" in line)
     wait = next(line for line in source.splitlines() if "suvm.dist.signal_wait" in line)
     assert "cmp = ge" in wait
@@ -319,6 +321,7 @@ def test_multiple_peers_share_one_batch(tmp_path):
         (T.dist.SignalKind.SRAM_FLAGREG_VALUE, False),
         (T.dist.SignalKind.DRAM_FLAGREG_VALUE, True),
         (T.dist.SignalKind.SRAM_MEMORY, False),
+        (T.dist.SignalKind.DRAM_MEMORY, True),
     ],
 )
 def test_payload_uses_existing_generation_once(tmp_path, kind, dst_global):

@@ -39,8 +39,14 @@ ffi::Bytes MakeSuCommControlBlocks(int rank, ffi::Array<Integer> heaps,
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
-  ffi::reflection::GlobalDef().def("tl.MakeSuCommControlBlocks",
-                                   MakeSuCommControlBlocks);
+  ffi::reflection::GlobalDef()
+      .def("tl.MakeSuCommControlBlocks", MakeSuCommControlBlocks)
+      .def("tl.SuCommHeapLayout", []() -> ffi::Array<Integer> {
+        // Each DRAM signal fetch reads a full aligned ODMA block.
+        return {Integer(sucomm::shmem::managed_begin),
+                Integer(static_cast<int>(
+                    sucomm::platform::a4e::odma_dram_alignment))};
+      });
 }
 
 } // namespace

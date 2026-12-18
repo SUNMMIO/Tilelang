@@ -5,6 +5,7 @@
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/tir/analysis.h>
+#include <tvm/tir/builtin.h>
 #include <tvm/tir/transform.h>
 
 #include <algorithm>
@@ -1716,12 +1717,16 @@ private:
   }
 
   PrimExpr MakeWaitAny(CompletionInfo &completion, Span span) {
+    // LowerDistSync materializes the decrement later. Pass the counter by
+    // address so loop optimizations see a possible write to has_pending's
+    // input.
+    auto count_addr = Call(DataType::Handle(), builtin::address_of(),
+                           {BufferLoad(completion.pending_count, {0})});
     return Call(DataType::Int(32), dist_wait_any_(),
                 {completion.kind, completion.base_index,
                  IntImm(DataType::Int(32), completion.count),
                  FullRegion(completion.expect, /*access_mask=*/1),
-                 FullRegion(completion.pending, /*access_mask=*/3),
-                 BufferLoad(completion.pending_count, {0})},
+                 FullRegion(completion.pending, /*access_mask=*/3), count_addr},
                 {}, span);
   }
 

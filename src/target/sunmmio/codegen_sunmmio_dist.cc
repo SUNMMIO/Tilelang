@@ -797,9 +797,11 @@ void CodeGenTileLangSunMMIO::BindDistResources(const PrimFunc &func) {
     if (!count || count.value()->value == 0) {
       continue;
     }
-    ICHECK(kind.kind != DistSignalKind::kDramMemory)
-        << "SunMMIO DRAM MEMORY signal external resource ABI is not "
-           "implemented";
+    if (kind.kind == DistSignalKind::kDramMemory) {
+      // Bound as a function argument and zeroed on the host before launch.
+      ICHECK(dist_signals_.count(kind.name));
+      continue;
+    }
     SunMMIOType type;
     type.kind = SunMMIOType::Kind::kDistSignal;
     type.dtype = DataType::Handle();
