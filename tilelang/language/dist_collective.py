@@ -488,7 +488,7 @@ def wait_any(completion: DistCompletion):
     """
 
     _check_completion(completion)
-    _current_dist_builder().check_wait_any_placement()
+    _current_dist_builder().check_dist_query_placement("T.dist.wait_any")
     return tir.call_intrin("int32", tir.op.Op.get("tl.dist_wait_any"), completion.handle)
 
 
@@ -500,7 +500,7 @@ def try_wait_any(completion: DistCompletion):
     """
 
     _check_completion(completion)
-    _current_dist_builder().check_wait_any_placement("T.dist.try_wait_any")
+    _current_dist_builder().check_dist_query_placement("T.dist.try_wait_any")
     return tir.call_intrin("int32", tir.op.Op.get("tl.dist_try_wait_any"), completion.handle)
 
 

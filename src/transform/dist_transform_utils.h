@@ -157,6 +157,7 @@ inline bool IsHighDistOp(const CallNode *call) {
          call->op.same_as(dist_batch_begin()) ||
          call->op.same_as(dist_submit()) ||
          call->op.same_as(dist_signal_put()) ||
+         call->op.same_as(dist_test_signal()) ||
          call->op.same_as(dist_wait_signal()) ||
          call->op.same_as(dist_wait_signal_delta()) ||
          call->op.same_as(DistPutOp::Get()) ||
@@ -178,6 +179,7 @@ inline bool IsLeafDistOp(const CallNode *call) {
          call->op.same_as(dist_signal_put_()) ||
          call->op.same_as(dist_batch_begin_()) ||
          call->op.same_as(dist_submit_()) ||
+         call->op.same_as(dist_test_signal_()) ||
          call->op.same_as(dist_wait_signal_()) || IsDistWaitAnyLeaf(call) ||
          call->op.same_as(dist_completion_init_()) ||
          call->op.same_as(dist_wait_send()) || call->op.same_as(dist_expect_());

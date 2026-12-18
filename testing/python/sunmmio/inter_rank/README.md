@@ -21,6 +21,7 @@ SUVM MLIR 生成和 A4E 编译约束由[点对点 codegen 测试](../codegen/tes
 | `test_dist_control_flow_admission.py` | SunMMIO 显式 return/break/continue 的前置临时准入及 scope/target 边界 |
 | `test_dist_expect_control_flow.py` | 分支和 For/While 中的 expected 推导、auto/manual 合法性与通信阶段顺序 |
 | `test_dist_manual_expect.py` | 用户指定 expected 增量、动态 member 索引和协议 manual 接入 |
+| [`test_dist_test_signal.py`](test_dist_test_signal.py) | 单个接收信号的只读查询、累计目标与参数检查 |
 | `test_dist_completion.py` | Completion 快照、pending、wait_any/wait_all 与复用限制 |
 | [`test_dist_try_wait_any.py`](test_dist_try_wait_any.py) | 非阻塞查询、命中后消费、调用位置和跨轮复用检查 |
 | `test_dist_row_routing.py` | 对端/跨 row/同 Rank 路由、src_rank、offset 和 staging |
@@ -136,7 +137,7 @@ spec = SymmetricTensorSpec.per_rank(
 后两项需要运行时环境。
 
 普通 `put` 的本地 copy、跨 row 搬运和远端发送共用拓扑规划确认的源。嵌套 signed 64 位循环的次数证明使用可验证的外层逻辑 IV 范围。
-消费式 `T.dist.wait_any` 和 `T.dist.try_wait_any` 的调用链须位于 kernel 或 `@T.macro` 中。用独立语句保存返回值，再将有效索引传给普通 Python helper。
+`T.dist.wait_any`、`T.dist.try_wait_any` 和 `T.dist.test_signal` 的调用链须位于 kernel 或 `@T.macro` 中。用独立语句保存返回值，再将结果传给普通 Python helper。
 [路由与惰性宏测试](../codegen/test_dist_semantics_opt_validate.py) · [循环边界测试](../codegen/test_dist_audit_kernel_opt_validate.py)
 
 ROW 域 `all_to_allv` 要求同列每条有向边的计数配对。发送核按目标 Rank 和行查 `send_counts`，接收核按来源 Rank 和行查 `recv_counts`。
@@ -180,6 +181,39 @@ GEMM 的 `write_final_out` 决定可能覆盖的缓冲区。恒真时写 final_o
 [提交与发送源保护测试](test_dist_submit.py) · [GEMM 输出和提交顺序](../codegen/test_dist_batch_opt_validate.py) · [静态信号成员别名](test_dist_manual_expect.py)
 
 ## 非阻塞查询
+
+| 要回答的问题 | 接口 | 命中后的状态 |
+| --- | --- | --- |
+| 指定槽的回包到齐了吗 | [`test_signal`](#查询一个指定的信号) | 返回 `True`，累计等待目标不变 |
+| 一组待处理成员中谁已经就绪 | [`try_wait_any`](#在待处理成员中找一个就绪成员) | 返回成员下标，从 completion 的待处理集合中移除它 |
+
+### 查询一个指定的信号
+
+`T.dist.test_signal(signal, expected_delta=d)` 读一次本核的接收信号，返回布尔值 `观测值 >= 当前等待目标 + d`。未达到目标立即返回 `False`。重复查询不会推进等待目标，也不会消费通知。
+
+以下是接收端的扫描片段。假设 `done` 由 `T.dist.signals(3, kind=T.dist.SignalKind.DRAM_FLAGREG_INC, expect="manual")` 创建。每个活动槽的 `counts[slot]` 用 `uint32` 保存本代要等的回包数。
+
+```python
+for slot in T.serial(3):
+    if active[slot] != 0:
+        delta = counts[slot]
+        hit = T.dist.test_signal(done[slot], expected_delta=delta)
+        if hit:
+            T.dist.wait_signal(done[slot], expected_delta=delta)
+            # 此处可读取本槽已到齐的数据。
+            active[slot] = 0
+```
+
+假设上次正式等待的目标为 2，本次还要等 2 份。观测值为 3 时查询未命中，可继续检查其他槽。观测值升至 4 后，连续两次查询都会命中。对同一信号用同一增量正式等待一次，目标才从 2 推进到 4。复用这个槽之前仍要等完本代回包并读完数据。
+
+- **信号和增量。** 只接受显式 `expect="manual"` 的单个信号或信号组成员。`expected_delta` 默认为 0，只检查当前目标。目标初始为 0，想查第一份通知要传 1。增量须为非负整数，Python 整数上限为 `2**32 - 1`，TIR 表达式限 8、16、32 位有符号或无符号整数标量。使用有符号动态增量时，编译器必须能证明它非负。正式等待的累计目标仍受对应信号的容量限制。
+- **调用位置。** 在独立语句中用名字接收布尔结果，再用 `if hit` 判断。也可用独立的 `T.evaluate(T.dist.test_signal(...))` 丢弃结果。不要直接嵌入 `if`、`while` 条件或复合表达式。每次需要新观测值时，重新执行查询语句。
+- **数据可见性。** 查询命中表示信号值已达标，累计等待目标仍由正式等待推进。对 FLAGREG 的 `wait_signal` 返回后，发送方在更新信号前发往同一存储空间的数据对接收端可见。上例用 DRAM 信号保护 DRAM 数据。MEMORY 信号的可见性遵循上文 SuComm 的同一写通道顺序保证。
+- **阻塞范围。** 查询本身不重试，正式等待、发送缓冲区保护和同步仍可能阻塞。
+
+[两轮双槽示例](kernel/test_dist_kernel_08_test_signal_opt_validate.py)展示了首次未命中、下一次扫描命中，以及复用前对剩余槽的阻塞等待。
+
+### 在待处理成员中找一个就绪成员
 
 `T.dist.try_wait_any(c)` 从逻辑成员 0 开始，跳过零增量和已消费的成员。每个待处理成员最多读一次信号。遇到第一个达到累计目标的成员就消费它，返回其 `int32` 逻辑下标。若这次扫描没有命中，或已经没有待处理成员，返回 `-1`，保留原有状态。扫描过程中各信号的读取时刻可能不同。
 

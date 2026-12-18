@@ -1085,6 +1085,24 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
   if (IsDistWaitAnyLeaf(op)) {
     return EmitDistWaitAny(op);
   }
+  if (op->op.same_as(tl::dist_test_signal_())) {
+    const auto &kind = RequireDistSignalKindInfo(op->args[0], "signal kind");
+    MarkVisitedExprTree(op->args[0]);
+    // Widen before addition. A target past the counter limit must not
+    // wrap around to a smaller target and report a false hit.
+    DataType dtype = DataType::UInt(64);
+    auto index = EnsureIndex(EvalExpr(op->args[1]));
+    auto expected = EmitCast(EvalExpr(op->args[2]), dtype);
+    auto delta = EmitCast(EvalExpr(op->args[3]), dtype);
+    auto target = builder_->Binary(NewValueName(), BinaryOp::kAdd,
+                                   ArithmeticFlavor::kUnsignedInt, expected,
+                                   delta, MapType(dtype), dtype);
+    auto observed = builder_->DistSignalFetch(
+        NewValueName(), dist_signals_.at(kind.name), index, dtype);
+    return builder_->Compare(NewValueName(), CompareOp::kGE,
+                             CompareDomain::kUnsignedInt, observed, target,
+                             MapType(dtype));
+  }
   if (op->op.same_as(tl::dist_wait_signal_())) {
     const auto &kind = RequireDistSignalKindInfo(op->args[0], "signal kind");
     MarkVisitedExprTree(op->args[0]);

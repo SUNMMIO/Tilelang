@@ -31,12 +31,25 @@ using namespace dist_transform;
 
 namespace {
 
-// Temporary admission rule until pipeline planning models distributed effects.
-// Keep it independent of resource collection: submit/wait-only loops also
-// need rejection, even when the function has no signal declarations.
-void ValidateNoDistOpsInPipelinedLoops(const PrimFunc &func) {
+// Check placement independently of signal resource collection. Even a loop
+// containing only submit/wait operations must respect the pipeline boundary.
+void ValidateDistPlacement(const PrimFunc &func) {
   class Validator : public StmtExprVisitor {
   private:
+    // Dynamic signal indices are sampled and checked once per statement.
+    // A probe in a while condition or lazy operand could run zero or many
+    // times, so it must be the entire RHS of a LetStmt or Evaluate.
+    void VisitStmt(const Stmt &stmt) final {
+      const auto *parent = probe_site_;
+      probe_site_ = nullptr;
+      if (const auto *let = stmt.as<LetStmtNode>())
+        probe_site_ = let->value.as<CallNode>();
+      else if (const auto *eval = stmt.as<EvaluateNode>())
+        probe_site_ = eval->value.as<CallNode>();
+      StmtExprVisitor::VisitStmt(stmt);
+      probe_site_ = parent;
+    }
+
     void VisitStmt_(const ForNode *op) final {
       auto stages = op->annotations.Get("num_stages");
       bool pipelined = false;
@@ -52,6 +65,18 @@ void ValidateNoDistOpsInPipelinedLoops(const PrimFunc &func) {
     }
 
     void VisitExpr_(const CallNode *call) final {
+      if (call->op.same_as(dist_test_signal())) {
+        ICHECK(call == probe_site_)
+            << "Assign T.dist.test_signal to a separate variable before use; "
+               "inline probes are not supported";
+        ICHECK_EQ(call->args.size(), 2U);
+        auto dtype = call->args[1].dtype();
+        ICHECK(call->dtype == DataType::Bool() && dtype.lanes() == 1 &&
+               (dtype.is_int() || dtype.is_uint()) &&
+               (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32))
+            << "T.dist.test_signal requires a boolean result and a scalar "
+               "8-, 16- or 32-bit integer expected_delta";
+      }
       ICHECK(pipeline_depth_ == 0 ||
              (!IsHighDistOp(call) && !IsLeafDistOp(call)))
           << "T.dist operations are not supported inside "
@@ -61,6 +86,7 @@ void ValidateNoDistOpsInPipelinedLoops(const PrimFunc &func) {
       StmtExprVisitor::VisitExpr_(call);
     }
 
+    const CallNode *probe_site_{nullptr};
     int pipeline_depth_{0};
   };
   Validator()(func->body);
@@ -261,9 +287,11 @@ private:
     } else if (call->op.same_as(dist_wait_signal())) {
       ICHECK_EQ(call->args.size(), 1U);
       RegisterSignalWait(call->args[0], "T.dist.wait_signal");
-    } else if (call->op.same_as(dist_wait_signal_delta())) {
+    } else if (call->op.same_as(dist_wait_signal_delta()) ||
+               call->op.same_as(dist_test_signal())) {
       ICHECK_EQ(call->args.size(), 2U);
-      RegisterSignalExpectedWait(call->args[0], call->args[1]);
+      RegisterSignalExpectedWait(call->args[0], call->args[1],
+                                 call->op.same_as(dist_test_signal()));
     } else if (call->op.same_as(dist_rank_routed_put())) {
       ICHECK_EQ(call->args.size(), 6U);
       RegisterUse(call->args[4], NormalizeToBufferRegion(call->args[1]),
@@ -444,7 +472,13 @@ private:
   }
 
   void RegisterSignalExpectedWait(const PrimExpr &signal,
-                                  const PrimExpr &expected_delta) {
+                                  const PrimExpr &expected_delta, bool probe) {
+    auto mark_manual = [probe](auto &record) {
+      ICHECK(!probe || record.requested_expect == "manual")
+          << "T.dist.test_signal requires expect='manual'";
+      record.has_manual_expect = true;
+      record.used = true;
+    };
     ICHECK(expected_delta.dtype().is_int() || expected_delta.dtype().is_uint())
         << "T.dist.wait_signal expected_delta must have integer dtype";
     if (const auto *ref = signal.as<CallNode>()) {
@@ -461,16 +495,14 @@ private:
         ICHECK_GE(index->value, 0);
         ICHECK_LT(index->value, record.count);
       }
-      record.has_manual_expect = true;
-      record.used = true;
+      mark_manual(record);
       return;
     }
     const auto *var = signal.as<VarNode>();
     ICHECK(var) << "T.dist.wait_signal expected a signal handle";
     auto active = active_.find(var);
     ICHECK(active != active_.end());
-    records_[active->second].has_manual_expect = true;
-    records_[active->second].used = true;
+    mark_manual(records_[active->second]);
   }
 
   void RegisterGroupExpectedWait(const PrimExpr &group,
@@ -1902,7 +1934,8 @@ private:
       ValidatePut(call);
     } else if (call->op.same_as(dist_wait_signal())) {
       ValidateWaitSignal(call);
-    } else if (call->op.same_as(dist_wait_signal_delta())) {
+    } else if (call->op.same_as(dist_wait_signal_delta()) ||
+               call->op.same_as(dist_test_signal())) {
       ICHECK_EQ(call->args.size(), 2U);
       ICHECK(call->args[0].dtype().is_handle());
       ICHECK(call->args[1].dtype().is_int() || call->args[1].dtype().is_uint());
@@ -2206,7 +2239,7 @@ private:
 };
 
 PrimFunc Run(PrimFunc func) {
-  ValidateNoDistOpsInPipelinedLoops(func);
+  ValidateDistPlacement(func);
   DistOpDetector detector(/*high_level=*/true);
   if (!detector.Detect(func->body)) {
     return func;

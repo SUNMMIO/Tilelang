@@ -32,6 +32,8 @@ TVM_DLL const Op &dist_signal_put();
 TVM_DLL const Op &dist_signal_put_();
 // Lowered payload: src, dst, peer, optionally followed by kind, index, value.
 TVM_DLL const Op &dist_put_();
+TVM_DLL const Op &dist_test_signal();
+TVM_DLL const Op &dist_test_signal_();
 TVM_DLL const Op &dist_wait_signal();
 TVM_DLL const Op &dist_wait_signal_delta();
 TVM_DLL const Op &dist_wait_signal_();

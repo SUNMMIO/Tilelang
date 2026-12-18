@@ -546,6 +546,36 @@ def submit():
     return tir.call_intrin("handle", tir.op.Op.get("tl.dist_submit"))
 
 
+def test_signal(signal: Signal, *, expected_delta=0):
+    """Test a manual receiver signal once without changing its expected value.
+
+    Bind the result in a separate statement before branching on it. The
+    result is true when observed >= current expected + expected_delta. The
+    default zero checks the current target, not the next notification.
+
+    Use a nonnegative integer delta of at most 32 bits. Repeated tests do
+    not consume notifications. Call wait_signal with the same delta once
+    to advance the target. A matching flag-register wait guarantees payload
+    visibility in its memory space. SuComm orders a memory signal after
+    earlier payload writes on the same write channel.
+    """
+    _check_signal(signal)
+    if signal._expect_mode != ExpectMode.MANUAL:
+        raise ValueError("T.dist.test_signal requires expect='manual'")
+    if isinstance(expected_delta, bool) or not isinstance(expected_delta, (int, tir.PrimExpr)):
+        raise TypeError("expected_delta must be an integer or TIR PrimExpr")
+    if isinstance(expected_delta, int):
+        if not 0 <= expected_delta <= 0xFFFFFFFF:
+            raise ValueError("expected_delta must be non-negative and fit in uint32")
+        expected_delta = tir.IntImm("uint32", expected_delta)
+    elif str(expected_delta.dtype) not in ("int8", "uint8", "int16", "uint16", "int32", "uint32"):
+        raise TypeError("expected_delta must have scalar integer dtype of at most 32 bits")
+    elif isinstance(expected_delta, tir.IntImm) and int(expected_delta) < 0:
+        raise ValueError("expected_delta must be non-negative")
+    _current_dist_builder().check_dist_query_placement("T.dist.test_signal")
+    return tir.call_intrin("bool", tir.op.Op.get("tl.dist_test_signal"), signal.handle, expected_delta)
+
+
 def wait_signal(signal: Signal, *, expected_delta=None):
     """Wait until a receiver signal reaches its current expected value."""
 
@@ -668,6 +698,7 @@ __all__ = [
     "try_wait_any",
     "wait_all",
     "wait_any",
+    "test_signal",
     "wait_signal",
     "wait_signals",
     "world_size",

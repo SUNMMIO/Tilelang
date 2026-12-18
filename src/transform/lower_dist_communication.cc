@@ -1382,6 +1382,15 @@ private:
       ICHECK(false) << "T.dist.routed_peer_put must appear as an Evaluate "
                        "statement";
     }
+    if (call->op.same_as(dist_test_signal())) {
+      ICHECK_EQ(call->args.size(), 2U);
+      SignalWaitSelection signal = ResolveSignalWait(call->args[0]);
+      // Keep the original signed delta for LowerDistSync's range proof.
+      // Unlike wait_signal, a probe never emits a dist_expect_ update.
+      return Call(DataType::Bool(), dist_test_signal_(),
+                  {signal.kind, signal.index, signal.expected, call->args[1]},
+                  call->annotations, call->span);
+    }
     if (call->op.same_as(dist_wait_signal())) {
       ICHECK_EQ(call->args.size(), 1U);
       SignalWaitSelection signal = ResolveSignalWait(call->args[0]);

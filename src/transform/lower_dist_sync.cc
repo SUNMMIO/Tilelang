@@ -1344,6 +1344,17 @@ public:
     }
   }
 
+  // A read-only probe needs the same signed-delta proof as a wait, but
+  // it must never contribute to flag growth or consume a memory guard.
+  void RegisterProbe(const CallNode *call) {
+    const PrimExpr &delta = call->args[3];
+    if (delta.dtype().is_uint() ||
+        (SideEffect(delta) == CallEffectKind::kPure && Eval(delta).lo >= 0))
+      return;
+    probes_.insert(call);
+    Collect(delta);
+  }
+
   void RegisterGuard(const CallNode *call, const BufferLoad &target,
                      const PrimExpr &delta, const Stmt &guard) {
     if (!enabled_)
@@ -1381,7 +1392,7 @@ public:
   }
 
   void Check() {
-    if (updates_.empty())
+    if (updates_.empty() && probes_.empty())
       return;
     // Build a dependency slice once. Conditions are included only when they
     // control a relevant write/update, unlike a scan of all integer payload.
@@ -1559,7 +1570,8 @@ private:
       if (found)
         Collect(op->condition);
     } else if (const auto *op = stmt.as<LetStmtNode>()) {
-      found = Mark(op->body) || needed_vars_.count(op->var.get());
+      found = Mark(op->body) || needed_vars_.count(op->var.get()) ||
+              probes_.count(op->value.as<CallNode>());
       if (needed_vars_.count(op->var.get()))
         Collect(op->value);
     } else if (const auto *op = stmt.as<AttrStmtNode>())
@@ -1580,7 +1592,7 @@ private:
       found = memory_.count(op->buffer->data.get());
     else if (const auto *op = stmt.as<EvaluateNode>()) {
       if (const auto *call = op->value.as<CallNode>())
-        found = updates_.count(call) || Writes(call);
+        found = updates_.count(call) || probes_.count(call) || Writes(call);
     } else
       found = memory_proof_;
     if (found)
@@ -1909,6 +1921,8 @@ private:
       else if (const auto *call = node.as<CallNode>()) {
         if (Writes(call))
           invariant = false;
+        if (probes_.count(call))
+          inspect(call->args[3]);
         auto it = updates_.find(call);
         if (it != updates_.end())
           for (const Update &u : it->second) {
@@ -2035,11 +2049,12 @@ private:
       };
     }
     if (const auto *op = stmt.as<WhileNode>()) {
-      bool grows = false;
+      bool grows = false, checks_probe = false;
       std::unordered_set<const VarNode *> writes;
       PostOrderVisit(op->body, [&](const ObjectRef &node) {
         if (const auto *call = node.as<CallNode>()) {
           grows |= updates_.count(call) != 0;
+          checks_probe |= probes_.count(call) != 0;
           for (const auto *data : LocalWrites(call))
             writes.insert(data);
         }
@@ -2067,16 +2082,24 @@ private:
           }
         };
       }
-      // A completion consumer does not increase expected. Unknown iterations
-      // invalidate its auxiliary writes instead of simulating pending progress.
-      return [this, writes] {
+      // A read-only probe or completion consumer does not grow expected.
+      // For unknown iteration counts, check signed deltas once with arbitrary
+      // loop-carried values. No fact about an iteration survives the loop.
+      auto check = checks_probe ? Build(op->body) : Effect{};
+      return [this, writes, check] {
         for (const auto *data : writes)
           Reset(data);
+        if (check) {
+          check();
+          for (const auto *data : writes)
+            Reset(data);
+        }
       };
     }
     if (const auto *op = stmt.as<LetStmtNode>()) {
       auto body = Build(op->body);
       return [this, op, body] {
+        CheckProbe(op->value.as<CallNode>());
         auto saved = bindings_;
         if (needed_vars_.count(op->var.get()))
           bindings_[op->var.get()] =
@@ -2139,6 +2162,7 @@ private:
     ICHECK(call);
     return [this, call] {
       Work();
+      CheckProbe(call);
       auto it = updates_.find(call);
       if (it != updates_.end())
         for (const Update &u : it->second)
@@ -2147,11 +2171,19 @@ private:
     };
   }
 
+  void CheckProbe(const CallNode *call) {
+    if (probes_.count(call)) {
+      ICHECK_GE(Eval(call->args[3]).lo, 0)
+          << "T.dist.test_signal cannot prove expected_delta is non-negative";
+    }
+  }
+
   Stmt source_;
   bool enabled_, memory_proof_, nonnegative_{true}, definite_{true};
   size_t work_{0};
   arith::Analyzer analyzer_;
   State memory_;
+  std::unordered_set<const CallNode *> probes_;
   std::unordered_map<const CallNode *, std::vector<Update>> updates_;
   std::unordered_map<const VarNode *, PrimExpr> lets_, bindings_;
   std::unordered_set<const VarNode *> needed_vars_, counters_, remote_;
@@ -2254,6 +2286,10 @@ private:
           Call(call->dtype, call->op, args, call->annotations, call->span));
       return SeqStmt::Flatten(Array<Stmt>{advance, send});
     }
+    if (call->op.same_as(dist_test_signal_())) {
+      bounds_.RegisterProbe(call);
+      return tvm::ffi::GetRef<Stmt>(evaluate_node);
+    }
     if (call->op.same_as(dist_wait_signal_())) {
       const auto &kind =
           RequireDistSignalKindInfo(call->args[0], "signal kind");
@@ -2289,6 +2325,8 @@ private:
 
   Stmt VisitStmt_(const LetStmtNode *let_node) final {
     const auto *call = let_node->value.as<CallNode>();
+    if (call && call->op.same_as(dist_test_signal_()))
+      bounds_.RegisterProbe(call);
     if (!call || !IsDistWaitAnyLeaf(call)) {
       return StmtExprMutator::VisitStmt_(let_node);
     }

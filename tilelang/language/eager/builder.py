@@ -455,7 +455,10 @@ class Builder(BaseBuilder):
 
     def ctx_while(self, cond):
         self.check_continue_break()
-        cond_v = cond()
+        # A macro in the condition must not emit a statement before the
+        # loop for a query that needs to be re-evaluated on every iteration.
+        with self.with_frame(LazyOperandFrame()):
+            cond_v = cond()
         cond_v_unwrap = unwrap_cond(cond_v)
         if not isinstance(cond_v_unwrap, PrimExpr):
             if cond_v_unwrap:
@@ -702,19 +705,18 @@ class Builder(BaseBuilder):
                 pending.extend(value for value in nested.co_consts if isinstance(value, CodeType))
         return body
 
-    def check_wait_any_placement(self, op_name: str = "T.dist.wait_any"):
+    def check_dist_query_placement(self, op_name: str):
         if self.find_frame_idx((BoolOpFrame, LazyOperandFrame)) is not None:
-            raise ValueError(f"{op_name} must be consumed in a statement branch; use if/else")
+            raise ValueError(f"{op_name} must be consumed in a statement branch; bind its result in a separate statement before use")
         # A macro can emit a Let or Evaluate before Python calls the function
         # receiving its result. Only transformed callers have operand guards.
         # Check the whole expansion chain, including callbacks into DSL code.
-        caller = sys._getframe(2)  # caller of wait_any or try_wait_any
+        caller = sys._getframe(2)  # caller of the public query
         # These builder routines invoke transformed thunks; runtime lazy
         # operands have already been rejected by the frame check above.
         bridges = (
             Macro.__call__.__code__,
             Builder.lazy_operand.__code__,
-            Builder.ctx_while.__code__,
             Builder.ifexp.__code__,
             BaseBuilder.ifexp.__code__,
             Builder.boolop.__code__,
@@ -729,7 +731,7 @@ class Builder(BaseBuilder):
             caller = caller.f_back
         raise ValueError(
             f"{op_name} called through an ordinary Python helper requires a verified statement branch; "
-            "use @T.macro on the helper and consume the member in an explicit if/else"
+            "use @T.macro on the helper and bind the result in a separate statement"
         )
 
     def boolop(self, op, left, right=None):
