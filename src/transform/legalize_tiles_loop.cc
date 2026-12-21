@@ -434,8 +434,10 @@ private:
         auto *n = rewritten.CopyOnWrite();
         n->annotations.erase(attr::tile_level_loop);
         n->annotations.erase(attr::kTileDomain);
+        n->annotations.erase(attr::kTileMaxElements);
         n->annotations.erase(attr::kTileLoopStage);
         n->annotations.erase(attr::kTileLoopUnroll);
+        n->annotations.erase(attr::kTileLoopUnrollAndJam);
         n->annotations.erase(attr::tile_tile_size);
         n->annotations.erase(attr::tile_execution_domain_axes);
         n->annotations.erase(attr::tile_execution_axis);
@@ -564,7 +566,11 @@ private:
                                                 tileviews_, layout_map_,
                                                 tile_processor_config_);
       if (!plan.has_value()) {
-        bool drops_unroll = loop->annotations.count(attr::kTileLoopUnroll) != 0;
+        bool drops_unroll = std::any_of(
+            scope_loops.begin(), scope_loops.end(), [](const ForNode *axis) {
+              return axis->annotations.count(attr::kTileLoopUnroll) != 0 ||
+                     axis->annotations.count(attr::kTileLoopUnrollAndJam) != 0;
+            });
         LOG(WARNING) << "T.Tiles domain " << domain
                      << " cannot infer a legal TileView and is falling back "
                         "to scalar serial loops using tile.pick/tile.set. This "
@@ -623,6 +629,7 @@ private:
     n->body = new_body;
 
     // Attach normalized loop annotations
+    n->annotations.erase(attr::kTileMaxElements);
     n->annotations.Set(attr::tile_tile_size, tv->TileShape());
     n->annotations.Set(attr::kTileLoopStage,
                        Integer(static_cast<int>(TileLoopStage::kLegalized)));

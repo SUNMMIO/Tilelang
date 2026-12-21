@@ -42,8 +42,6 @@ struct AccessTileCandidate {
 };
 
 struct AccessInfo {
-  Buffer buffer;
-  Array<PrimExpr> indices;
   std::unordered_set<int> used_domain_axes;
   std::vector<AccessTileCandidate> strict_candidates;
   std::vector<AccessTileCandidate> relaxed_candidates;
@@ -52,6 +50,12 @@ struct AccessInfo {
 struct ExecutionPlanCandidate {
   std::vector<int> execution_domain_axes;
   std::vector<int> tile_shape;
+};
+
+struct ExecutionTileLimits {
+  int64_t max_elements;
+  int64_t register_elements;
+  bool has_wide_manual_view;
 };
 
 class BufferAccessCollector : public StmtExprVisitor {
@@ -255,10 +259,13 @@ std::vector<AccessTileCandidate> EnumerateManualCandidates(
     int exec_rank, const Map<Buffer, Layout> &layout_map,
     const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer) {
   std::vector<AccessTileCandidate> candidates;
+  auto extent_policy =
+      TileElements(manual_tv->TileShape()) > GetCapacityElems(config)
+          ? TileExtentPolicy::kTilesExecutionLayoutBounded
+          : TileExtentPolicy::kRegisterBounded;
   TrailingTilePattern pattern = ValidateManualTrailingTileView(
       buffer, manual_tv, exec_rank, layout_map, config, analyzer,
-      {TileExtentPolicy::kTilesExecutionLayoutBounded, AlignmentMode::kStrict},
-      "TileView inside T.Tiles");
+      {extent_policy, AlignmentMode::kStrict}, "TileView inside T.Tiles");
   AddCandidateFromPattern(&candidates, buffer, indices, bindings, pattern,
                           analyzer, /*strict_checks=*/true);
   return candidates;
@@ -269,12 +276,12 @@ std::vector<AccessTileCandidate> EnumerateInferredCandidates(
     const std::vector<IndexBinding> &bindings, int exec_rank,
     const Map<Buffer, Layout> &layout_map,
     const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer,
-    AlignmentMode alignment_mode = AlignmentMode::kStrict) {
+    TileExtentPolicy extent_policy, AlignmentMode alignment_mode) {
   std::vector<AccessTileCandidate> candidates;
   for (const TrailingTilePattern &pattern :
-       EnumerateInferredTrailingTilePatterns(
-           buffer, exec_rank, layout_map, config, analyzer,
-           {TileExtentPolicy::kTilesExecutionLayoutBounded, alignment_mode})) {
+       EnumerateInferredTrailingTilePatterns(buffer, exec_rank, layout_map,
+                                             config, analyzer,
+                                             {extent_policy, alignment_mode})) {
     AddCandidateFromPattern(&candidates, buffer, indices, bindings, pattern,
                             analyzer, /*strict_checks=*/false);
   }
@@ -286,6 +293,7 @@ std::vector<AccessTileCandidate> EnumerateAccessTileCandidates(
     int exec_rank, const TileViewMap &manual_tileviews,
     const Map<Buffer, Layout> &layout_map,
     const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer,
+    TileExtentPolicy extent_policy,
     AlignmentMode alignment_mode = AlignmentMode::kStrict) {
   auto manual_it = manual_tileviews.find(access.buffer->data);
   if (manual_it != manual_tileviews.end()) {
@@ -296,7 +304,7 @@ std::vector<AccessTileCandidate> EnumerateAccessTileCandidates(
 
   return EnumerateInferredCandidates(access.buffer, access.indices, bindings,
                                      exec_rank, layout_map, config, analyzer,
-                                     alignment_mode);
+                                     extent_policy, alignment_mode);
 }
 
 bool IsEligibleForAligned1DBridgeSearch(
@@ -509,7 +517,8 @@ GetSmall2DCarrierShape(const Buffer &buffer,
     return std::nullopt;
   }
 
-  int capacity_elems = GetCapacityElems(buffer, config);
+  // The aligned carrier itself must fit a physical register, including FP32.
+  int capacity_elems = config.register_bits / dtype.bits();
   int carrier_height = 0;
   int carrier_width = 0;
   Array<Integer> dim_levels = cute->GetDimLevels();
@@ -643,7 +652,8 @@ std::optional<std::vector<AccessInfo>> AnalyzeAccessesForExecutionAxes(
     const std::vector<int> &execution_domain_axes, int exec_rank,
     const TileViewMap &manual_tileviews, const Map<Buffer, Layout> &layout_map,
     const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer,
-    bool rank_reduction_search, std::optional<int> cross_carrier_domain_extent,
+    TileExtentPolicy extent_policy, bool rank_reduction_search,
+    std::optional<int> cross_carrier_domain_extent,
     std::unordered_set<const BufferNode *> *warned_unsupported_bridge_buffers) {
   ICHECK_EQ(execution_loop_vars.size(), execution_domain_axes.size());
   ICHECK(warned_unsupported_bridge_buffers != nullptr);
@@ -682,7 +692,7 @@ std::optional<std::vector<AccessInfo>> AnalyzeAccessesForExecutionAxes(
 
     std::vector<AccessTileCandidate> candidates = EnumerateAccessTileCandidates(
         access, bindings, exec_rank, manual_tileviews, layout_map, config,
-        analyzer);
+        analyzer, extent_policy);
     auto limit_scale_padding = [&](std::vector<AccessTileCandidate> *choices) {
       if (!access.buffer->dtype.is_float8_e8m0fnu() ||
           manual_it != manual_tileviews.end())
@@ -716,7 +726,7 @@ std::optional<std::vector<AccessInfo>> AnalyzeAccessesForExecutionAxes(
     if (IsEligibleForAligned1DBridgeSearch(access, bindings, exec_rank)) {
       relaxed_candidates = EnumerateAccessTileCandidates(
           access, bindings, exec_rank, manual_tileviews, layout_map, config,
-          analyzer, AlignmentMode::kRelaxed);
+          analyzer, extent_policy, AlignmentMode::kRelaxed);
       limit_scale_padding(&relaxed_candidates);
       if (cross_carrier_domain_extent.has_value() &&
           manual_it == manual_tileviews.end()) {
@@ -780,9 +790,9 @@ std::optional<std::vector<AccessInfo>> AnalyzeAccessesForExecutionAxes(
           relaxed_candidates.end());
     }
 
-    analyzed_accesses.push_back(
-        {access.buffer, access.indices, std::move(used_domain_axes),
-         std::move(candidates), std::move(relaxed_candidates)});
+    analyzed_accesses.push_back({std::move(used_domain_axes),
+                                 std::move(candidates),
+                                 std::move(relaxed_candidates)});
   }
   return analyzed_accesses;
 }
@@ -868,22 +878,37 @@ std::optional<TileViewPlan>
 TrySelectPlan(const Array<PrimExpr> &domain,
               const std::vector<AccessInfo> &accesses, int domain_rank,
               int exec_rank, arith::Analyzer *analyzer, AlignmentMode mode,
-              bool fail_on_error, int rank1_domain_axis = 0) {
+              ExecutionTileLimits limits, int rank1_domain_axis = 0) {
   for (const auto &access : accesses) {
     if (exec_rank == 1 &&
         access.used_domain_axes.count(rank1_domain_axis) == 0) {
       continue;
     }
-    if (CandidatesForSearch(access, mode).empty()) {
-      if (fail_on_error) {
-        LOG(FATAL)
-            << "Cannot infer any feasible TileView candidate for access to "
-               "buffer "
-            << access.buffer->name << " with indices " << access.indices << ".";
-      }
+    if (CandidatesForSearch(access, mode).empty())
       return std::nullopt;
-    }
   }
+
+  auto build_plan = [&](const Array<PrimExpr> &tile_shape,
+                        const std::vector<int> &execution_axes)
+      -> std::optional<TileViewPlan> {
+    Array<PrimExpr> tiled_dims;
+    // Explicit views can intentionally span padding. Keep their predicates
+    // while restricting inferred wide execution tiles to complete partitions.
+    bool requires_full_tiles =
+        !limits.has_wide_manual_view &&
+        TileElements(tile_shape) > limits.register_elements;
+    for (size_t axis = 0; axis < tile_shape.size(); ++axis) {
+      int domain_axis = execution_axes[axis];
+      if (requires_full_tiles &&
+          !CanProveDivisible(analyzer, domain[domain_axis],
+                             GetStaticIntValue(tile_shape[axis]))) {
+        return std::nullopt;
+      }
+      tiled_dims.push_back(Integer(domain_axis - domain_rank));
+    }
+    return TileViewPlan{makeTileView(domain, tile_shape, tiled_dims),
+                        execution_axes, mode == AlignmentMode::kRelaxed};
+  };
 
   if (exec_rank == 1) {
     std::vector<int> plan_extents;
@@ -898,21 +923,14 @@ TrySelectPlan(const Array<PrimExpr> &domain,
       }
     }
 
-    if (plan_extents.empty()) {
-      if (fail_on_error) {
-        LOG(FATAL) << "Cannot infer any feasible 1D execution tileview for "
-                      "T.Tiles domain "
-                   << domain << ".";
-      }
-      return std::nullopt;
-    }
-
     std::sort(plan_extents.begin(), plan_extents.end());
     plan_extents.erase(std::unique(plan_extents.begin(), plan_extents.end()),
                        plan_extents.end());
     std::sort(plan_extents.begin(), plan_extents.end(), std::greater<int>());
 
     for (int tile_extent : plan_extents) {
+      if (tile_extent > limits.max_elements)
+        continue;
       bool all_supported = true;
       for (const auto &access : accesses) {
         if (access.used_domain_axes.count(rank1_domain_axis) == 0) {
@@ -931,19 +949,11 @@ TrySelectPlan(const Array<PrimExpr> &domain,
       }
 
       if (all_supported) {
-        return TileViewPlan{
-            makeTileView(domain, {Integer(tile_extent)},
-                         {Integer(rank1_domain_axis - domain_rank)}),
-            {rank1_domain_axis},
-            mode == AlignmentMode::kRelaxed};
+        if (auto plan = build_plan({Integer(tile_extent)}, {rank1_domain_axis}))
+          return plan;
       }
     }
 
-    if (fail_on_error) {
-      LOG(FATAL) << "Cannot infer a common 1D execution tileview for T.Tiles "
-                 << "domain " << domain
-                 << ". The per-access feasible tileview sets do not intersect.";
-    }
     return std::nullopt;
   }
 
@@ -979,26 +989,6 @@ TrySelectPlan(const Array<PrimExpr> &domain,
     plan_candidates = std::move(common_plan_candidates);
   }
 
-  if (!saw_rank2_candidates) {
-    if (fail_on_error) {
-      LOG(FATAL)
-          << "2D T.Tiles requires at least one access with a feasible rank-2 "
-             "TileView candidate.";
-    }
-    return std::nullopt;
-  }
-
-  if (plan_candidates.empty()) {
-    if (fail_on_error) {
-      LOG(FATAL)
-          << "Cannot infer a common execution tileview for T.Tiles domain "
-          << domain
-          << ". The rank-2 access candidates do not share a common axis "
-             "binding and tile shape.";
-    }
-    return std::nullopt;
-  }
-
   std::sort(
       plan_candidates.begin(), plan_candidates.end(),
       [](const ExecutionPlanCandidate &lhs, const ExecutionPlanCandidate &rhs) {
@@ -1017,6 +1007,8 @@ TrySelectPlan(const Array<PrimExpr> &domain,
       });
 
   for (const auto &plan_candidate : plan_candidates) {
+    if (TileElements(plan_candidate.tile_shape) > limits.max_elements)
+      continue;
     const auto &exec_domain_axes = plan_candidate.execution_domain_axes;
     int tile_height = plan_candidate.tile_shape[0];
     int tile_width = plan_candidate.tile_shape[1];
@@ -1036,19 +1028,12 @@ TrySelectPlan(const Array<PrimExpr> &domain,
     }
 
     if (all_supported) {
-      return TileViewPlan{
-          makeTileView(domain, {Integer(tile_height), Integer(tile_width)},
-                       {Integer(exec_domain_axes[0] - domain_rank),
-                        Integer(exec_domain_axes[1] - domain_rank)}),
-          exec_domain_axes, mode == AlignmentMode::kRelaxed};
+      if (auto plan = build_plan({Integer(tile_height), Integer(tile_width)},
+                                 exec_domain_axes))
+        return plan;
     }
   }
 
-  if (fail_on_error) {
-    LOG(FATAL) << "Cannot infer a common execution tileview for T.Tiles domain "
-               << domain
-               << ". The per-access feasible tileview sets do not intersect.";
-  }
   return std::nullopt;
 }
 
@@ -1072,6 +1057,27 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
   int domain_rank = static_cast<int>(domain.size());
   int exec_rank = domain_rank == 1 ? 1 : 2;
 
+  int64_t default_limit = GetCapacityElems(tile_processor_config);
+  int64_t max_tile_elements = default_limit;
+  for (const auto &access : accesses) {
+    auto hint = manual_tileviews.find(access.buffer->data);
+    if (hint != manual_tileviews.end())
+      max_tile_elements =
+          std::max(max_tile_elements, TileElements(hint->second->TileShape()));
+  }
+  bool has_wide_manual_view = max_tile_elements > default_limit;
+  const auto &annotations = scope_loops.front()->annotations;
+  auto limit = annotations.find(attr::kTileMaxElements);
+  if (limit != annotations.end()) {
+    max_tile_elements = Downcast<Integer>((*limit).second)->value;
+    ICHECK_GT(max_tile_elements, 0);
+  }
+  auto extent_policy = max_tile_elements > default_limit
+                           ? TileExtentPolicy::kTilesExecutionLayoutBounded
+                           : TileExtentPolicy::kRegisterBounded;
+  ExecutionTileLimits limits{max_tile_elements, default_limit,
+                             has_wide_manual_view};
+
   arith::Analyzer analyzer;
   std::unordered_set<const BufferNode *> warned_unsupported_bridge_buffers;
 
@@ -1092,6 +1098,10 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
   std::optional<TileViewPlan> small_2d_plan =
       TryPlanDomainSizedSmall2D(domain, loop_vars, accesses, manual_tileviews,
                                 layout_map, tile_processor_config, &analyzer);
+  if (small_2d_plan &&
+      TileElements(small_2d_plan->execution_tileview->TileShape()) >
+          limits.max_elements)
+    small_2d_plan.reset();
   auto choose_normal_or_small = [&](const TileViewPlan &normal_plan) {
     if (small_2d_plan.has_value() &&
         normal_plan.execution_tileview->TileDim() == 2 &&
@@ -1107,19 +1117,19 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
 
   auto full_rank_accesses = AnalyzeAccessesForExecutionAxes(
       accesses, loop_vars, all_domain_axes, exec_rank, manual_tileviews,
-      layout_map, tile_processor_config, &analyzer,
+      layout_map, tile_processor_config, &analyzer, extent_policy,
       /*rank_reduction_search=*/false, cross_carrier_domain_extent,
       &warned_unsupported_bridge_buffers);
   if (full_rank_accesses.has_value()) {
-    if (auto plan = TrySelectPlan(
-            domain, full_rank_accesses.value(), domain_rank, exec_rank,
-            &analyzer, AlignmentMode::kStrict, /*fail_on_error=*/false)) {
+    if (auto plan = TrySelectPlan(domain, full_rank_accesses.value(),
+                                  domain_rank, exec_rank, &analyzer,
+                                  AlignmentMode::kStrict, limits)) {
       return choose_normal_or_small(plan.value());
     }
 
-    if (auto plan = TrySelectPlan(
-            domain, full_rank_accesses.value(), domain_rank, exec_rank,
-            &analyzer, AlignmentMode::kRelaxed, /*fail_on_error=*/false)) {
+    if (auto plan = TrySelectPlan(domain, full_rank_accesses.value(),
+                                  domain_rank, exec_rank, &analyzer,
+                                  AlignmentMode::kRelaxed, limits)) {
       return choose_normal_or_small(plan.value());
     }
   }
@@ -1135,6 +1145,7 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
       auto rank1_accesses = AnalyzeAccessesForExecutionAxes(
           accesses, rank1_loop_vars, rank1_domain_axes, /*exec_rank=*/1,
           manual_tileviews, layout_map, tile_processor_config, &analyzer,
+          extent_policy,
           /*rank_reduction_search=*/true,
           /*cross_carrier_domain_extent=*/std::nullopt,
           &warned_unsupported_bridge_buffers);
@@ -1144,13 +1155,13 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
       if (auto plan =
               TrySelectPlan(domain, rank1_accesses.value(), domain_rank,
                             /*exec_rank=*/1, &analyzer, AlignmentMode::kStrict,
-                            /*fail_on_error=*/false, domain_axis)) {
+                            limits, domain_axis)) {
         return plan;
       }
       if (auto plan =
               TrySelectPlan(domain, rank1_accesses.value(), domain_rank,
                             /*exec_rank=*/1, &analyzer, AlignmentMode::kRelaxed,
-                            /*fail_on_error=*/false, domain_axis)) {
+                            limits, domain_axis)) {
         return plan;
       }
     }

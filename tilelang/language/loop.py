@@ -76,7 +76,10 @@ def Parallel(
 def Tiles(
     domain: tir.Buffer | Iterable[int | tir.PrimExpr],
     parallel: bool = False,
-    unroll: int | None = None,
+    unroll: int | tuple[int | None, ...] | None = None,
+    unroll_and_jam: int | tuple[int | None, ...] | None = None,
+    *,
+    max_tile_elements: int | None = None,
 ):
     """Construct a tiled loop over an explicit logical domain.
 
@@ -89,16 +92,17 @@ def Tiles(
         False -> loop carries dependency (e.g. reduction)
 
     unroll:
-        Optional backend loop-unroll tuning factor. Supported values are
-        1, 2, 4, 8, and 16.
-    """
-    supported_unroll_factors = (1, 2, 4, 8, 16)
-    if unroll is not None:
-        if type(unroll) is not int:
-            raise TypeError("T.Tiles unroll must be a static Python integer")
-        if unroll not in supported_unroll_factors:
-            raise ValueError(f"T.Tiles unroll must be one of {supported_unroll_factors}, but got {unroll}")
+        Optional loop-unroll factor: 1, 2, 4, 8, or 16. An integer applies to
+        the outermost loop; a tuple supplies one factor per logical axis.
+        Use None for automatic selection on an axis.
 
+    unroll_and_jam:
+        Optional unroll-and-jam factor, with the same scalar and tuple forms.
+
+    max_tile_elements:
+        Optional positive ceiling on the logical execution tile for this loop.
+        Bounds inferred TileViews subject to the buffer layouts and domain.
+    """
     if isinstance(domain, tir.Buffer):
         extents = tuple(domain.shape)
     else:
@@ -112,8 +116,27 @@ def Tiles(
         # and after passing through the `Tilesloop` pass, it set to 2.
         "tile.loop_stage": tir.IntImm("int32", 0),
     }
-    if unroll is not None:
-        annotations["tile.loop_unroll"] = tir.IntImm("int32", unroll)
+    if max_tile_elements is not None:
+        if type(max_tile_elements) is not int or not 0 < max_tile_elements < 2**63:
+            raise ValueError("T.Tiles max_tile_elements must be a positive static int64")
+        annotations["tile.max_elements"] = tir.IntImm("int64", max_tile_elements)
+    supported_factors = (1, 2, 4, 8, 16)
+    for name, hint in (("unroll", unroll), ("unroll_and_jam", unroll_and_jam)):
+        if hint is None:
+            continue
+        factors = hint if isinstance(hint, tuple) else (hint,)
+        if isinstance(hint, tuple) and len(factors) != len(extents):
+            raise ValueError(f"T.Tiles {name} requires one factor per logical axis")
+        for factor in factors:
+            if factor is None:
+                continue
+            if type(factor) is not int:
+                raise TypeError(f"T.Tiles {name} must be a static Python integer")
+            if factor not in supported_factors:
+                raise ValueError(f"T.Tiles {name} must be one of {supported_factors}, but got {factor}")
+        annotations[f"tile.loop_{name}"] = (
+            tuple(tir.IntImm("int32", factor or 0) for factor in factors) if isinstance(hint, tuple) else tir.IntImm("int32", hint)
+        )
     return _ffi_api.Tiles(extents, annotations)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 

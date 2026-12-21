@@ -4,6 +4,7 @@
 #include "../sunmmio_utils.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Pass/AnalysisManager.h"
 #include "npuir/Dialect/SUVM/IR/Interfaces.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
 #include <tvm/tir/expr.h>
@@ -124,8 +125,11 @@ void SunmmioMlirContext::SubmitPreparedMcasts(mlir::Location loc) {
         prepared.config.getDefiningOp<mlir::suvm::MulticastConfigOp>();
     ICHECK(config && llvm::succeeded(config.verify()))
         << "tl.broadcast_ generated an invalid SUVM config";
+    mlir::ModuleAnalysisManager analyses(
+        config->getParentWithTrait<mlir::OpTrait::IsIsolatedFromAbove>(),
+        /*passInstrumentor=*/nullptr);
     ICHECK(llvm::succeeded(config.verifyWithDeviceArch(
-        mlir::suvm::symbolizeDeviceArch("a4e").value())))
+        mlir::suvm::symbolizeDeviceArch("a4e").value(), analyses)))
         << "tl.broadcast_ violates A4E multicast data-path constraints";
     ICHECK(llvm::succeeded(submit.verify()))
         << "prepared multicast generated an invalid submit";

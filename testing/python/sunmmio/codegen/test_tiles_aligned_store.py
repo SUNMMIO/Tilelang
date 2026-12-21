@@ -250,6 +250,7 @@ def _make_small_2d_zz_carrier_func(
     matrix_shape=(64, 64),
     matrix_layout_kind="zz",
     explicit_predicate=False,
+    scalar_predicate=False,
     interior_shape=(4, 4),
 ):
     elem_type = tvm.ir.PrimType(dtype)
@@ -274,6 +275,8 @@ def _make_small_2d_zz_carrier_func(
         row = tile_i * height + ki
         col = tile_j * width + kj
         predicate = tvm.tir.And(ki < 3, kj < 2) if explicit_predicate else None
+        if scalar_predicate:
+            predicate = tile_i < 1
         rhs = tvm.tir.BufferLoad(src, [row, col], predicate=predicate)
         rhs *= tvm.tir.BufferLoad(side, [row]) if with_side_tile else tvm.tir.FloatImm(dtype, 2.0)
         store = tvm.tir.BufferStore(dst, rhs, [row, col], predicate=predicate)
@@ -623,3 +626,16 @@ def test_sunmmio_codegen_small_2d_carrier_honors_explicit_load_store_predicates(
     assert "suvm.tile.cmpi" in src
     assert "suvm.tile.andi" in src
     assert src.count("suvm.tile.select") >= 2
+
+
+def test_small_2d_uniform_predicate_uses_scalar_control_flow(tmp_path):
+    src = _build_sunmmio_source_from_func(_make_small_2d_zz_carrier_func(tile_rows=2, scalar_predicate=True))
+    validate_suvm_mlir_with_npuir_opt(
+        src,
+        tmp_path,
+        mlir_filename="small_2d_uniform_predicate.mlir",
+        opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
+    )
+    assert src.count("scf.if") >= 2
+    assert "suvm.tile.insert_slice" in src
+    assert "!suvm.tile<4x4xi1>" not in src

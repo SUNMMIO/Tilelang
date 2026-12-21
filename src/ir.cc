@@ -126,8 +126,20 @@ ForFrame TilesFor(const Array<PrimExpr> &extents,
           i < steps.size() ? steps[i] : Optional<PrimExpr>(std::nullopt);
       Map<String, ObjectRef> loop_annotations;
       for (const auto &kv : annotations) {
-        if (i != 0 &&
-            (kv.first == tile_domain_key || kv.first == tile_unroll_key)) {
+        if (kv.first == tile_unroll_key ||
+            kv.first == attr::kTileLoopUnrollAndJam) {
+          if (kv.second.as<ffi::ArrayObj>()) {
+            auto factors = Downcast<Array<PrimExpr>>(kv.second);
+            ICHECK_EQ(factors.size(), n);
+            if (!is_zero(factors[i]))
+              loop_annotations.Set(kv.first, factors[i]);
+          } else if (i == 0) {
+            loop_annotations.Set(kv.first, kv.second);
+          }
+          continue;
+        }
+        if (i != 0 && (kv.first == tile_domain_key ||
+                       kv.first == attr::kTileMaxElements)) {
           continue;
         }
         loop_annotations.Set(kv.first, kv.second);

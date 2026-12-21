@@ -76,6 +76,29 @@ def find_call_args(mod, op_name):
     return results
 
 
+@pytest.mark.parametrize("initial_value", [0, 1])
+def test_gemm_folds_only_private_zero_fill(initial_value):
+    @T.prim_func
+    def main():
+        with T.Kernel():
+            activation = T.alloc_shared((16, 32), "bfloat16", scope="shared.asram")
+            weight = T.alloc_shared((32, 32), "bfloat16", scope="shared.wsram")
+            acc = T.alloc_shared((16, 32), "float32", scope="shared.rsram")
+            T.fill(acc, initial_value)
+            for _k in T.Pipelined(3, num_stages=2):
+                T.gemm(activation, weight, acc, clear_accum=False)
+
+    mod = apply_pipeline_up_to_legalize_gemm(tvm.IRModule({"main": main}))
+    ((args, _),) = find_call_args(mod, "tl.tileop.gemm_py")
+    loop = _find_k_loop_for(mod)
+    if initial_value == 0:
+        assert not find_call_args(mod, "tl.tileop.fill")
+        tvm.ir.assert_structural_equal(args[9], loop.loop_var == loop.min)
+    else:
+        assert count_call_op(mod, "tl.tileop.fill") == 1
+        assert not bool(args[9])
+
+
 def bf16_gemm_with_allgather(M=128, N=128, K=128, block_M=32, block_N=32, block_K=32, dtype="bfloat16", accum_dtype="float32"):
     """A minimal bf16 GEMM kernel whose A-operand writer is comm.all_gather."""
     from tilelang.layout import make_zz_layout
