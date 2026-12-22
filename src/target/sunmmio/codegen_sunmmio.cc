@@ -879,6 +879,20 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
   SunMMIOValue heap_ctrl{heap_dtype, "%sucomm_heap_ctrl", MapType(heap_dtype)};
   if (uses_dist) {
     args.push_back({heap_ctrl.value, heap_ctrl.type});
+    // Global memory signals are a single host-owned group. The planner
+    // already assigned each logical signal its index within this group.
+    auto count = signal_counts.value().Get("dram_memory");
+    if (count && count.value()->value > 0) {
+      SunMMIOType type;
+      type.kind = SunMMIOType::Kind::kDistSignal;
+      type.dtype = DataType::Handle();
+      type.signal_kind = "memory";
+      type.memory_scope = "global";
+      type.signal_count = count.value()->value;
+      SunMMIOValue pool{type.dtype, "%dram_signals", type};
+      args.push_back({pool.value, pool.type});
+      dist_signals_.emplace("dram_memory", pool);
+    }
   }
   builder_->BeginFunction(gvar->name_hint, args);
   BindDistResources(f);

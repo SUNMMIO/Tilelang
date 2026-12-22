@@ -27,9 +27,8 @@ class SunmmioKernelCache(KernelCache):
 
     def _generate_key(self, func, out_idx, execution_backend="tvm_ffi", *args, **kwargs) -> str:
         key = super()._generate_key(func, out_idx, execution_backend, *args, **kwargs)
-        # Older metadata binds global symbols from sharded inputs and lacks
-        # per-core storage requirements for remote DRAM destinations.
-        return sha256(f"sunmmio-abi-v4:{key}".encode()).hexdigest()
+        # v5 describes the optional trailing pointer to global memory signals.
+        return sha256(f"sunmmio-abi-v5:{key}".encode()).hexdigest()
 
     def _save_kernel_source_code_to_disk(self, kernel: JITKernel, cache_path: str, verbose: bool = False):
         return

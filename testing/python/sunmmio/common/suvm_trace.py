@@ -49,6 +49,9 @@ def trace_suvm_control_flow(result, source, *, signal_values=None, max_loop_iter
             assert name in arguments, f"missing final device ABI argument {name}"
             value = arguments[name]
         env[f"%arg{i}"] = value
+    # Hidden global memory signals have no local suvm.dist.signal declaration.
+    for name in re.findall(r"(%\w+): !suvm.dist.signal<kind = memory, space = global,", lines[function]):
+        env[name] = ("memory", "global")
     batches, events = [], []
     fetch_counts = {}
     value_pattern = r"%[\w-]+(?:#\d+)?"
