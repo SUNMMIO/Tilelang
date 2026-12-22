@@ -8,6 +8,9 @@ from tilelang import tvm
 from tilelang.utils.target import determine_target
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import (
+    base_mod,
+    collect_calls,
+    collect_nodes,
     collect_op_names,
     signal_counts,
     single_prim_func,
@@ -265,6 +268,100 @@ def generation_cost_planning_kernel_factory(world_size: int = 1):
             T.dist.submit()
 
     return main
+
+
+@tilelang.jit(target="sunmmio")
+def guarded_send_kernel(case, world_size: int = 1):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId, limit: T.int32, enabled: T.int32):
+        with T.Kernel() as core:
+            src = T.alloc_shared((32,), T.int32)
+            dst = T.alloc_shared((32,), T.int32)
+            ctrl = T.alloc_shared((32,), T.int32)
+            T.fill(ctrl, enabled)
+            signals = T.dist.signals(4, kind=T.dist.SignalKind.SRAM_FLAGREG_VALUE, expect="manual")
+            with T.LetStmt(ctrl[0]) as count:
+                if case == "repeat":
+                    for i in T.serial(32):
+                        if count >= 0 and i < count and ctrl[1] > 0:
+                            T.dist.put(src, dst, (rank_id + 1) % world_size, signal=signals[i % 4])
+                elif case == "assume":
+                    T.assume(limit == 0)
+                    if count > 0 and rank_id < 2 and rank_id <= limit:
+                        T.dist.put(src, dst, 2, signal=signals[0])
+                elif case == "empty_iteration":
+                    for i in T.serial(2):
+                        if i == 0 and count > 0:
+                            T.dist.put(
+                                src,
+                                dst,
+                                (rank_id + 1) % world_size,
+                                dst_row=(core // T.mesh_ncols() + 1) % T.mesh_nrows(),
+                                signal=signals[i],
+                            )
+                else:
+                    column = rank_id if case == "separate_columns" else 0
+                    if count > 0 and rank_id < 2 and core % T.mesh_ncols() == column:
+                        T.dist.put(src, dst, 2, signal=signals[0])
+            T.dist.submit()
+
+    return main
+
+
+def _plan_guarded_send(case):
+    func = guarded_send_kernel.get_tir(case=case, world_size=4)
+    mod = tilelang.transform.InjectAssumes()(base_mod(func))
+    mod = tilelang.transform.LowerDistCollectives()(mod)
+    mod = tilelang.transform.InferSramScope()(mod)
+    return single_prim_func(tilelang.transform.PlanDistSignals()(mod))
+
+
+def test_repeated_load_guard_keeps_runtime_condition_and_signal_members():
+    # The planner enumerates 32 instances. The emitted loop must still load
+    # the control buffer at runtime, even for an endpoint-independent guard.
+    planned = _plan_guarded_send("repeat")
+    assert signal_counts(planned)["sram_flagreg_value"] == 4
+    (put,) = collect_calls(planned, "tl.tileop.dist_put")
+    assert int(put.annotations["tl.dist.put_locality"]) == 2
+    (branch,) = collect_nodes(planned, tvm.tir.IfThenElse)
+    (loop,) = collect_nodes(planned, tvm.tir.For)
+    assert int(loop.extent) == 32
+    assert branch.then_case.value.same_as(put)
+    assert tvm.tir.analysis.expr_deep_equal(put.args[4].args[1], loop.loop_var % 4)
+    loads = []
+
+    def collect_load(node):
+        if isinstance(node, tvm.tir.BufferLoad):
+            loads.append(node.buffer.name)
+
+    tvm.tir.stmt_functor.post_order_visit(branch.condition, collect_load)
+    assert loads == ["ctrl"]
+
+
+@pytest.mark.parametrize("case", ["separate_columns", "assume"])
+def test_load_guard_respects_column_and_enclosing_constraints(case):
+    # Either each sender targets a distinct physical column, or the outer
+    # assumption excludes Rank 1. A VALUE signal is legal in both cases.
+    planned = _plan_guarded_send(case)
+    assert signal_counts(planned)["sram_flagreg_value"] == 4
+
+
+def test_load_guard_cannot_hide_multiple_senders_in_one_column():
+    with pytest.raises(tvm.error.InternalError, match="multiple physical senders"):
+        _plan_guarded_send("same_column")
+
+
+def test_inactive_iteration_keeps_cross_row_route_guard():
+    planned = _plan_guarded_send("empty_iteration")
+    (put,) = collect_calls(planned, "tl.tileop.dist_put")
+    (loop,) = collect_nodes(planned, tvm.tir.For)
+    ((guard, rows),) = put.annotations["tl.dist.put_row_cases"]
+    assert [tuple(map(int, row)) for row in rows] == [(0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 0, 0)]
+    analyzer = tvm.arith.Analyzer()
+    for rank in range(4):
+        for i in range(2):
+            active = tvm.tir.stmt_functor.substitute(guard, {planned.params[0]: rank, loop.loop_var: i})
+            assert int(analyzer.simplify(active)) == (i == 0)
 
 
 def test_plan_dist_signals_rejects_mixed_destination_scopes():
