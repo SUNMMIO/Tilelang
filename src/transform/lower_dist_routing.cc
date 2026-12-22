@@ -382,9 +382,14 @@ private:
   Stmt MakeLocalTransfer(const PrimExpr &src, const PrimExpr &dst,
                          const PrimExpr &current_core, const PrimExpr &src_core,
                          const PrimExpr &dst_core,
-                         const LocalRowEnables &enables = {}) {
+                         const LocalRowEnables &enables = {},
+                         bool collective_copy = false) {
     BufferRegion dst_region = NormalizeToBufferRegion(dst);
-    Stmt copy = Evaluate(Call(DataType::Handle(), Copy::Get(), {src, dst}));
+    Map<String, ObjectRef> annotations;
+    if (collective_copy)
+      annotations.Set(kDistCompilerRegionAttr, Integer(1));
+    Stmt copy = Evaluate(
+        Call(DataType::Handle(), Copy::Get(), {src, dst}, annotations));
     if (enables.send.defined())
       copy = IfThenElse(enables.send, copy);
     Stmt guarded_copy = GuardCopyToRow(copy, current_core, src_core);
@@ -472,8 +477,10 @@ private:
     if (!cases) {
       if (!(locality & kPutLocal))
         return Evaluate(call);
-      Stmt copy = MakeLocalTransfer(call->args[0], call->args[1], current_core,
-                                    current_core, current_core, enables);
+      // Keep the origin of the local AllToAll(V) slot through copy staging.
+      Stmt copy = MakeLocalTransfer(
+          call->args[0], call->args[1], current_core, current_core,
+          current_core, enables, !paired && HasCompilerGeneratedRegion(call));
       if (paired)
         return copy;
       Stmt transfer =

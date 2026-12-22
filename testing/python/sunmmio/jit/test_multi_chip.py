@@ -41,6 +41,39 @@ def gather_vectors(world_size: int = 2):
 
 
 @tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def padded_collective(operation, world_size: int = 2):
+    # Each logical 100-row plane occupies 128 rows in the blocked layout.
+    plane = (100, 32)
+    slots = (world_size, *plane)
+    source = plane if operation == "gather" else slots
+
+    @T.prim_func
+    def main(
+        src: T.MeshTensor(source, T.placement.replicated(), T.bfloat16),
+        dst: T.MeshTensor(slots, T.placement.replicated(), T.bfloat16),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            ready = T.dist.signals(world_size)
+            if operation == "alltoallv":
+                counts = T.alloc_shared((world_size,), T.int32)
+                T.fill(counts, 1)
+            for i in T.serial(3):
+                lo = i * 32
+                if operation == "gather":
+                    done = T.dist.all_gather(src[lo : lo + 32, :], dst[:, lo : lo + 32, :], signals=ready, submit=True)
+                elif operation == "alltoall":
+                    done = T.dist.all_to_all(src[:, lo : lo + 32, :], dst[:, lo : lo + 32, :], signals=ready, submit=True)
+                else:
+                    done = T.dist.all_to_allv(
+                        src[:, lo : lo + 32, :], dst[:, lo : lo + 32, :], send_counts=counts, recv_counts=counts, signals=ready, submit=True
+                    )
+                T.dist.wait_all(done)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
 def fill_by_rank(world_size: int = 2):
     @T.prim_func
     def main(dst: T.MeshTensor((256,), T.placement.replicated(), T.int32), rank_id: T.dist.RankId, bias: T.int32):
@@ -371,8 +404,8 @@ def sunsim_runtime(request, tmp_path, monkeypatch):
         monkeypatch.setattr(CacheState, "_enabled", True)
         monkeypatch.setattr(_dispatch_map["sunmmio_sunsim"], "_memory_cache", {})
 
-    def compile_kernel(factory, world_size=2):
-        kernel = factory.compile(world_size=world_size)
+    def compile_kernel(factory, world_size=2, **kwargs):
+        kernel = factory.compile(world_size=world_size, **kwargs)
         if not use_disk_cache:
             return kernel
 
@@ -383,7 +416,7 @@ def sunsim_runtime(request, tmp_path, monkeypatch):
 
         with monkeypatch.context() as cache_patch:
             cache_patch.setattr(SunmmioSunsimLibraryGenerator, "compile_lib", fail_compile)
-            return factory.compile(world_size=world_size)
+            return factory.compile(world_size=world_size, **kwargs)
 
     return sunsim, compile_kernel
 
@@ -405,6 +438,39 @@ def test_allgather_vectors_in_rank_order(sunsim_runtime, tmp_path, world_size):
     assert result.exit_code == 0
     for _, output in rank_args:
         np.testing.assert_array_equal(output.result, expected)
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("operation", ["gather", "alltoall", "alltoallv"])
+def test_padded_collective_leaves_logical_tail_untouched(sunsim_runtime, tmp_path, operation):
+    from ml_dtypes import bfloat16
+
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(padded_collective, operation=operation)
+    group = sunsim.CommGroup(devices=2)
+    shape = (100, 32) if operation == "gather" else (2, 100, 32)
+    inputs = [(np.arange(np.prod(shape)).reshape(shape) % 97 + rank * 100).astype(bfloat16) for rank in range(2)]
+    sentinel = np.full((2, 100, 32), -1, dtype=bfloat16)
+    args = [
+        (
+            group[rank].global_tensor(data=data, layout=sunsim.layout.blockwise()),
+            group[rank].global_tensor(data=sentinel.copy(), layout=sunsim.layout.blockwise()),
+        )
+        for rank, data in enumerate(inputs)
+    ]
+    result = kernel(group=group, rank_args=args, timeout=120, working_dir=tmp_path / "gem5")
+    assert result.exit_code == 0
+    for rank, (src, dst) in enumerate(args):
+        expected = sentinel.copy()
+        for peer, data in enumerate(inputs):
+            expected[peer, :96] = data[:96] if operation == "gather" else data[rank, :96]
+        np.testing.assert_array_equal(src.result, inputs[rank])
+        np.testing.assert_array_equal(dst.result, expected)
+        # Reassembly can hide a bad replica. Check all physical copies too.
+        for tensor in (src, dst):
+            assert len(tensor.results) == sunsim.commgroup.MESH_CORES
+            assert all(raw == tensor.results[0] for raw in tensor.results)
 
 
 @pytest.mark.sunmmio_sunsim

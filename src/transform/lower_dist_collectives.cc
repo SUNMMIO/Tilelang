@@ -535,10 +535,15 @@ private:
           ICHECK(offset_analyzer_.CanProveEqual(floormod(min, tile_extent), 0))
               << op_name << " " << name << " loop region min at dimension "
               << dim << " must align to per-peer tile extent " << tile_extent;
-          ICHECK(offset_analyzer_.CanProveEqual(
-              floormod(region->buffer->shape[dim], tile_extent), 0))
-              << op_name << " per-peer tile extent must divide buffer shape "
-              << "at dimension " << dim;
+          // DRAM padding is known only after layout inference. The logical
+          // shape bounds the slice above. DistFullTileValidator checks the
+          // actual partition against the covered shape after routing.
+          if (!IsDramScope(region->buffer.scope())) {
+            ICHECK(offset_analyzer_.CanProveEqual(
+                floormod(region->buffer->shape[dim], tile_extent), 0))
+                << op_name << " per-peer tile extent must divide buffer shape "
+                << "at dimension " << dim;
+          }
         }
         if (operand == 1)
           destination_coefficients.push_back(coefficients);
@@ -1001,7 +1006,8 @@ private:
 
     Array<Stmt> schedule;
     schedule.push_back(
-        Evaluate(Call(DataType::Handle(), Copy::Get(), {src, dst_slot})));
+        Evaluate(Call(DataType::Handle(), Copy::Get(), {src, dst_slot},
+                      CompilerRegionAnnotations())));
 
     PrimExpr dst_row = floordiv(op->current_core, I32(mesh_ncols_));
     for (int64_t offset = 1; offset < world_size_; ++offset) {

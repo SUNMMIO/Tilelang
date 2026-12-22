@@ -215,6 +215,49 @@ def mx_collective_kernel(dtype=T.mxfp8, capacity=1, loop=False, direct=False, wo
     return main
 
 
+@tilelang.jit(target="sunmmio")
+def mixed_padded_loop_kernel(operation, src_dram, world_size: int = 2):
+    # Only the DRAM operand has a logical tail after the three 1 KiB slots.
+    src_width = 3 * 256 + (4 if src_dram else 0)
+    dst_width = 3 * 256 * (world_size if operation == "gather" else 1) + (0 if src_dram else 4)
+    src_shape = (src_width,) if operation == "gather" else (world_size, src_width)
+    dst_shape = (dst_width,) if operation == "gather" else (world_size, dst_width)
+    src_layout = make_aligned_row_major(src_shape, T.int32, align_bytes=1024)
+    dst_layout = make_aligned_row_major(dst_shape, T.int32, align_bytes=1024)
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(src_shape, T.placement.replicated(), T.int32, layout=src_layout),
+        B: T.MeshTensor(dst_shape, T.placement.replicated(), T.int32, layout=dst_layout),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            tx = T.alloc_shared(src_shape, T.int32)
+            rx = T.alloc_shared(dst_shape, T.int32)
+            T.annotate_layout({tx: src_layout, rx: dst_layout})
+            src = A if src_dram else tx
+            dst = rx if src_dram else B
+            if operation == "alltoallv":
+                counts = T.alloc_shared((world_size,), T.int32)
+                T.fill(counts, 1)
+            ready = T.dist.signals(world_size)
+            for i in T.serial(3):
+                lo = i * 256
+                if operation == "gather":
+                    done = T.dist.all_gather(
+                        src[lo : lo + 256], dst[lo * world_size : (lo + 256) * world_size], axis=0, signals=ready, submit=True
+                    )
+                elif operation == "alltoall":
+                    done = T.dist.all_to_all(src[:, lo : lo + 256], dst[:, lo : lo + 256], signals=ready, submit=True)
+                else:
+                    done = T.dist.all_to_allv(
+                        src[:, lo : lo + 256], dst[:, lo : lo + 256], send_counts=counts, recv_counts=counts, signals=ready, submit=True
+                    )
+                T.dist.wait_all(done)
+
+    return main
+
+
 def generate(factory, tmp_path, **kwargs):
     case_name = tmp_path.name
     kernel = factory.get_tir(world_size=4, **kwargs)
@@ -294,6 +337,18 @@ def possible_remote_peers(func, rank, core=0):
 
     visit(func.body, {rank_var: tvm.tir.const(rank, str(rank_var.dtype))})
     return peers
+
+
+@pytest.mark.parametrize("checks", [False, True])
+@pytest.mark.parametrize("src_dram", [False, True])
+@pytest.mark.parametrize("operation", ["gather", "alltoall", "alltoallv"])
+def test_mixed_padded_collective_loop(tmp_path, monkeypatch, checks, src_dram, operation):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", checks)
+    _, source = generate(mixed_padded_loop_kernel, tmp_path, operation=operation, src_dram=src_dram)
+    for op in ("suvm.dist.batch_put", "suvm.copy_async"):
+        line = next(line for line in source.splitlines() if op in line)
+        assert line.count("!suvm.tile_view<256xi32>") == 2
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
 
 
 @pytest.mark.parametrize(
