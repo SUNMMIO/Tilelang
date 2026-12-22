@@ -69,6 +69,71 @@ def test_dist_padded_layout_uses_covered_extent_without_expanding_payload(monkey
             assert int(payload.args[2]) == 32
 
 
+@tilelang.jit(target="sunmmio")
+def loop_gather_region_kernel(case, world_size: int = 2):
+    src_shape = (100,)
+    dst_shape = (96 * world_size + 4,)
+    layout = make_aligned_row_major(src_shape, T.int32, align_bytes=1024)
+    # Both 32 and 48 cover 96 logical elements in full tiles, but only
+    # 32 divides the physical row of 256 int32 elements.
+    tile = 48 if case == "partial" else 32
+    src_offset = {"src_bounds": 32, "offset": 1}.get(case, 0)
+    dst_offset = 32 if case == "dst_bounds" else 0
+
+    @T.prim_func
+    def main(
+        src: T.MeshTensor(src_shape, T.placement.replicated(), T.int32, layout=layout),
+        dst: T.MeshTensor(dst_shape, T.placement.replicated(), T.int32),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            local = T.alloc_shared(src_shape, T.int32)
+            T.annotate_layout({local: layout})
+            if case == "copy":
+                T.copy(src[:32], dst[:32])
+            else:
+                ready = T.dist.signals(world_size)
+                for i in T.serial(96 // tile):
+                    start = i * tile + src_offset
+                    begin = i * tile * world_size + dst_offset
+                    done = T.dist.all_gather(
+                        local[start : start + tile] if case == "rsram" else src[start : start + tile],
+                        dst[begin : begin + tile * world_size],
+                        axis=0,
+                        signals=ready,
+                        submit=True,
+                    )
+                    T.dist.wait_all(done)
+
+    return main
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("case", ["padded", "partial", "src_bounds", "dst_bounds", "offset", "rsram"])
+def test_loop_gather_checks_logical_bounds_and_physical_partitions(monkeypatch, enabled, case):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", enabled)
+    func = loop_gather_region_kernel.get_tir(case, world_size=2)
+    if case == "padded":
+        assert collect_calls(lower_to_device_tir(func).device_mod, "tl.dist_put_")
+        return
+    error = {
+        "partial": "must divide buffer shape" if enabled else "partial last tile",
+        "src_bounds": "cannot prove source region is in bounds",
+        "dst_bounds": "cannot prove destination region is in bounds",
+        "offset": "align to per-peer tile extent",
+        "rsram": "per-peer tile extent must divide buffer shape",
+    }[case]
+    with pytest.raises(tvm.error.InternalError, match=error):
+        lower_to_device_tir(func)
+
+
+def test_user_copy_does_not_inherit_collective_padding(monkeypatch):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", True)
+    func = loop_gather_region_kernel.get_tir("copy", world_size=2)
+    with pytest.raises(tvm.error.InternalError, match="tl.tileop.copy .*must divide buffer shape"):
+        lower_to_device_tir(func)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("offset,error", [(1, "align to region extent"), (96, "within buffer shape")])
 def test_dist_generic_checks_follow_existing_switch(monkeypatch, enabled, offset, error):
