@@ -39,6 +39,7 @@ constexpr const char *kDeviceFuncPropagatedAttrKeys[] = {
     attr::kGlobalLayoutMap,
     "tl.dist.world_size",
     "tl.dist.signal_counts",
+    "tl.dist.checked_flagreg_value",
 };
 
 void CopyMapEntries(const ffi::Map<ffi::Any, ffi::Any> &map,

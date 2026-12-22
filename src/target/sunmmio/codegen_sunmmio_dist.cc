@@ -1075,7 +1075,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
   if (op->op.same_as(tl::dist_check_expected())) {
     ICHECK_EQ(op->args.size(), 1U);
     builder_->CheckCondition(EvalExpr(op->args[0]),
-                             "T.dist MEMORY expected overflow");
+                             "T.dist signal counter overflow");
     return result;
   }
   if (op->op.same_as(tl::dist_wait_send())) {
