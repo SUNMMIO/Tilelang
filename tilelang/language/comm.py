@@ -1010,6 +1010,11 @@ def put(
     row or column hop, and all routes in one call must use the same direction.
     Each hop synchronizes all cores in its physical row or column. Control
     flow around a put must be uniform within every line used by the route.
+    For a static row hop, a branch or loop bound may read an integer field
+    from a dedicated RSRAM buffer filled by one unconditional, full horizontal
+    broadcast. All cores on the row must select the same source on that row
+    and read the same in-bounds field. Keep the buffer read-only after the
+    broadcast. Independent local copies do not establish this guarantee.
     For a dynamic route, an explicit ``if`` must also be resolvable from
     ``cid`` and compile-time constants.
     Dynamic puts inside ``for`` or ``while`` loops are rejected. ``T.where``

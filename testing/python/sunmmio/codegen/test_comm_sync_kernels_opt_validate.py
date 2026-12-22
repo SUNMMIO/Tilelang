@@ -4,6 +4,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.layout import make_aligned_row_major
 
 from testing.python.sunmmio.common.compile_pipeline import target
 from testing.python.sunmmio.common.codegen_validation import (
@@ -51,6 +52,28 @@ def comm_put_kernel():
             for _ in T.serial(2):
                 T.copy(A, src)
                 T.comm.put(src, dst, (1, 2), (2, 3))
+
+    return main
+
+
+@target("Sunmmio")
+def comm_row_controlled_put_kernel():
+    @T.prim_func
+    def main(counts: T.Tensor((1, 256), T.int32)):
+        with T.Kernel() as cid:
+            stage = T.alloc_shared((1, 256), T.int32, scope="shared.rsram")
+            ctrl = T.alloc_shared((1, 256), T.int32, scope="shared.rsram")
+            dst = T.alloc_shared((1, 256), T.int32, scope="shared.rsram")
+            row = make_aligned_row_major((1, 256), T.int32, align_bytes=1024)
+            T.annotate_layout({stage: row, ctrl: row, dst: row})
+            if cid % 4 == 0:
+                T.copy(counts, stage)
+            T.comm.broadcast(stage, ctrl, cid // 4 * 4, direction="h")
+            limit = ctrl[0, 4]
+            count = ctrl[0, cid // 4]
+            for i in T.serial(limit):
+                if i < count:
+                    T.comm.put(stage, dst, 0, 1)
 
     return main
 
@@ -455,6 +478,22 @@ def test_comm_put_kernel_codegen_validates_with_npuir_opt(tmp_path):
         assert submit.startswith("suvm.mcast.submit ")
         assert sync == f"suvm.sync {link}"
         assert end == "}"
+
+
+def test_comm_row_controlled_put_waits_for_broadcast(tmp_path):
+    src = _validate_kernel(
+        comm_row_controlled_put_kernel(),
+        tmp_path,
+        mlir_filename="comm_row_controlled_put_suvm.mlir",
+        opt_args=STRICT_OPT_ARGS,
+    )
+    assert src.count("suvm.mcast.submit") == 2
+    submitted = src.index("suvm.mcast.submit")
+    synced = src.index("suvm.sync hlink", submitted)
+    barrier = src.index("suvm.barrier.arrive_and_wait", synced)
+    loop = src.index("scf.for")
+    assert barrier < src.index("suvm.tile.load") < loop < src.rindex("suvm.mcast.submit")
+    assert src[barrier:loop].count("suvm.tile.pick") == 2
 
 
 def test_comm_dynamic_pair_put_codegen_has_no_sender_guard(tmp_path):

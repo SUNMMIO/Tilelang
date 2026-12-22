@@ -222,6 +222,15 @@ SunMMIOValue SunmmioMlirTileOp::TileLoad(
     maskedoff_value =
         ctx_.LookupValue(maskedoff.value(), "missing_tile_maskedoff");
   }
+  // A scalar used by an if/loop is loaded before BeginIf/BeginFor can
+  // emit the multicast post-barrier. Rendezvous before reading the tile,
+  // but leave in-flight transfers and unsubmitted batches alone.
+  auto completed = ctx_.CompletedMcastLinks();
+  if (completed != SunmmioMlirContext::kNoSyncUnits) {
+    ctx_.CloseCompletedMcastEpochs(
+        completed,
+        SunmmioMlirType(ctx_).MakeDebugLoc("multicast_post_barrier"));
+  }
   auto load_op = mlir::suvm::TileLoadOp::create(ctx_.builder, MapMlirLoc(ctx_),
                                                 result_type, base, mask_value,
                                                 maskedoff_value);
