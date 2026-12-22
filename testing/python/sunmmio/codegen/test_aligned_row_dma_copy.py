@@ -369,6 +369,28 @@ def aligned_row_loop_kernel(communication, reuse_row, world_size: int = 2):
     return main
 
 
+@tilelang.jit(target="sunmmio")
+def sharded_output_copy_kernel():
+    @T.prim_func
+    def main(dst: T.MeshTensor((32, 128), T.placement.col_shard(1), T.bfloat16)):
+        with T.Kernel() as core:
+            tile = T.alloc_shared((32, 32), T.bfloat16)
+            _, local_width = dst.get_local_extent(core)
+            for col in T.serial(local_width // 32):
+                T.fill(tile, T.bfloat16(1))
+                T.copy(tile, dst[:, col * 32 : (col + 1) * 32])
+
+    return main
+
+
+def test_single_tile_sharded_output_copy_validates(tmp_path):
+    # SUVM must see the single trip to rule out a write to the tile while
+    # the previous iteration's ODMA read is still in flight.
+    source = tilelang.lower(sharded_output_copy_kernel.get_tir(), target="sunmmio").kernel_source
+    assert "suvm.tile.store" in source and "suvm.copy_async" in source
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
 @pytest.mark.parametrize("communication", ["none", "barrier_after", "signal_inside"])
 @pytest.mark.parametrize("reuse_row", [False, True])
 def test_serial_row_dma_sync_is_independent_of_dist(tmp_path, communication, reuse_row):
