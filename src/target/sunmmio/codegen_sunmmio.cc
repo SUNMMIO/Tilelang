@@ -10,6 +10,7 @@
 #include "../../op/utils.h"
 #include "../../tileview/tileview_planner_common.h"
 #include "../../transform/common/attr.h"
+#include "../../transform/common/sunmmio_scalar_tile_reuse.h"
 #include "../sunmmio_utils.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
 
@@ -1658,10 +1659,7 @@ void CodeGenTileLangSunMMIO::VisitStmt_(const tir::ForNode *op) {
 }
 
 bool CodeGenTileLangSunMMIO::TryLowerScalarTileReuse(const tir::ForNode *op) {
-  const auto *extent = op->extent.as<IntImmNode>();
-  if (!op->annotations.count(tl::attr::kScalarTileReuse) ||
-      op->kind != ForKind::kSerial || !is_zero(op->min) || !extent ||
-      extent->value <= 0 || (op->step.defined() && !is_one(op->step.value()))) {
+  if (!op->annotations.count(tl::attr::kScalarTileReuse)) {
     return false;
   }
 
@@ -1683,55 +1681,12 @@ bool CodeGenTileLangSunMMIO::TryLowerScalarTileReuse(const tir::ForNode *op) {
     }
   }
   const auto *store = store_stmt.as<BufferStoreNode>();
-  if (!store || store->predicate.defined()) {
+  auto update = tl::MatchScalarRowUpdate(op, store);
+  if (!update) {
     return false;
   }
-  const auto *add = store->value.as<AddNode>();
-  const auto *old = add ? add->a.as<BufferLoadNode>() : nullptr;
-  if (!old || old->predicate.defined() || !old->buffer.same_as(store->buffer) ||
-      !StructuralEqual()(old->indices, store->indices)) {
-    return false;
-  }
-
-  PrimExpr scale;
-  bool scale_first = false;
-  const auto *source = add->b.as<BufferLoadNode>();
-  if (const auto *mul = add->b.as<MulNode>()) {
-    source = mul->a.as<BufferLoadNode>();
-    scale = mul->b;
-    if (!source) {
-      source = mul->b.as<BufferLoadNode>();
-      scale = mul->a;
-      scale_first = true;
-    }
-    // The B08 scale is a constant in the destination's element type.
-    const auto *cast = scale.as<CastNode>();
-    if (scale.dtype() != store->buffer->dtype ||
-        !(scale.as<FloatImmNode>() ||
-          (cast && cast->value.as<FloatImmNode>()))) {
-      return false;
-    }
-  }
+  const auto &[source, scale, scale_first, extent] = *update;
   DataType dtype = store->buffer->dtype;
-  if (!source || source->predicate.defined() ||
-      source->buffer->dtype != dtype ||
-      (dtype != DataType::BFloat(16) && dtype != DataType::Float(32))) {
-    return false;
-  }
-
-  auto is_row_access = [&](const Buffer &buffer,
-                           const ffi::Array<PrimExpr> &indices) {
-    return IsSunmmioRsramScope(buffer.scope()) && buffer->shape.size() == 2 &&
-           indices.size() == 2 && indices[0].same_as(op->loop_var) &&
-           !UsesVar(
-               indices[1],
-               [&](const VarNode *var) { return var == op->loop_var.get(); }) &&
-           SideEffect(indices[1]) <= CallEffectKind::kPure;
-  };
-  if (!is_row_access(store->buffer, store->indices) ||
-      !is_row_access(source->buffer, source->indices)) {
-    return false;
-  }
 
   auto *suvm = dynamic_cast<SuvmSunmmioBuilder *>(builder_.get());
   if (!suvm) {
@@ -1764,7 +1719,7 @@ bool CodeGenTileLangSunMMIO::TryLowerScalarTileReuse(const tir::ForNode *op) {
   }
   const int64_t rows = dst_plan->tile_shape[0];
   const int64_t cols = dst_plan->tile_shape[1];
-  if (rows <= 1 || extent->value % rows != 0 ||
+  if (rows <= 1 || extent % rows != 0 ||
       rows * cols * dtype.bits() != config.register_bits) {
     return false;
   }
@@ -1795,7 +1750,7 @@ bool CodeGenTileLangSunMMIO::TryLowerScalarTileReuse(const tir::ForNode *op) {
   const auto zero = EmitConstIndex(0);
   const auto one = EmitConstIndex(1);
   const auto index_type = zero.type;
-  const auto group_bound = EmitConstIndex(extent->value / rows);
+  const auto group_bound = EmitConstIndex(extent / rows);
   const auto lane_bound = EmitConstIndex(rows);
   const SunMMIOValue group{zero.dtype, NewValueName(), index_type};
   const SunMMIOValue lane{zero.dtype, NewValueName(), index_type};

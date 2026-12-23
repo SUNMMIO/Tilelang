@@ -276,6 +276,31 @@ def b08_dynamic_column_kernel(dtype, rows=32, alpha=1.0, *, aliased=False, extra
     return main
 
 
+@target("Sunmmio")
+def independent_tile_rows_kernel(dtype, stride, accumulate):
+    shape = (32, 64)
+    layout = make_zz_layout(shape)
+    out_shape, placement, out_layout = _matrix_output_spec(*shape, dtype)
+
+    @T.prim_func
+    def main(out: T.MeshTensor(out_shape, placement, dtype, layout=out_layout)):  # type: ignore
+        with T.Kernel() as cid:
+            src = T.alloc_shared(shape, dtype)
+            dst = T.alloc_shared(shape, dtype)
+            T.annotate_layout({src: layout, dst: layout})
+            T.fill(src, 1)
+            T.fill(dst, 0)
+            col = (3 * cid + 17) % 64
+            for r in T.Tiles([4], parallel=True):
+                if accumulate:
+                    dst[r * stride, col] = dst[r * stride, col] + src[r * stride, cid % 32]
+                else:
+                    dst[r * stride, col] = src[r * stride, cid % 32]
+            T.copy(dst, out[0, 0:32, 0:64])
+
+    return main
+
+
 def _validate_aligned_1d_bridge(kernel, tmp_path, filename):
     src = validate_sunmmio_codegen_with_npuir_opt(
         kernel,
@@ -433,6 +458,23 @@ def test_b08_dynamic_column_keeps_scalar_fallback(options, tmp_path):
         opt_args=STRICT_MLIR_OPT_ARGS,
     )
     assert "iter_args(" not in src
+
+
+@pytest.mark.parametrize(("dtype", "stride"), [(T.bfloat16, 8), (T.float32, 4)])
+@pytest.mark.parametrize("accumulate", [False, True], ids=["assign", "accumulate"])
+def test_independent_tile_rows_wait_once_before_dma(dtype, stride, accumulate, tmp_path):
+    src = validate_sunmmio_codegen_with_npuir_opt(
+        independent_tile_rows_kernel(dtype, stride, accumulate),
+        tmp_path,
+        expected_tokens=("suvm.tile.pick", "suvm.tile.set", "suvm.copy_async"),
+        opt_args=STRICT_MLIR_OPT_ARGS,
+    )
+    # The last loop updates one distinct physical tile per iteration.
+    body, after = src.rsplit("scf.for ", 1)[1].split("}", 1)
+    assert "suvm.tile.store" in body
+    assert "iter_args(" not in body
+    assert "suvm.sync" not in body
+    assert after.split("suvm.copy_async", 1)[0].count("suvm.sync vector,rsram") == 1
 
 
 if __name__ == "__main__":
