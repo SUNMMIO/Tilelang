@@ -24,6 +24,38 @@ from tilelang.jit import JITKernel
 from tilelang import __version__
 
 
+def sunmmio_pipeline_cache_key(target, execution_backend, pass_configs) -> tuple | None:
+    """Share planner settings between the JIT instance and memory/disk caches."""
+    if execution_backend is None:
+        execution_backend = env.get_default_execution_backend()
+    if execution_backend not in {"sunmmio", "sunmmio_sunsim"}:
+        if target is None:
+            target = env.get_default_target()
+        if target == "auto":
+            target = Target.current(allow_none=True)
+        if "sunmmio" not in str(target).lower():
+            return None
+
+    config = pass_configs or {}
+    mode = str(config.get("tl.sunmmio_pipeline_mode", "greedy")).strip().lower()
+    profile = config.get("tl.sunmmio_cost_model", os.getenv("TL_SUNMMIO_COST_MODEL")) or "heuristic"
+    strict = bool(config.get("tl.sunmmio_cost_model_strict", False))
+    fallback = not strict and bool(config.get("tl.sunmmio_cost_model_fallback", True))
+
+    # Greedy honors any explicit value. ILP consults the environment for
+    # non-positive values before selecting an automatic solver scale.
+    faster = config.get("tl.sunmmio_faster")
+    if faster is None or (mode == "ilp" and int(faster) <= 0):
+        faster = os.getenv("TL_SUNMMIO_FASTER")
+    disable_gcd = (
+        mode == "ilp"
+        and profile == "gem5_a4e_2026"
+        and not strict
+        and os.getenv("TL_SUNMMIO_DISABLE_GCD_SCALING", "").lower() in {"1", "true", "yes", "on"}
+    )
+    return mode, profile, strict, fallback, faster, disable_gcd
+
+
 class KernelCache:
     """
     Caches compiled kernels using a class and database persistence to avoid redundant compilation.
@@ -162,12 +194,9 @@ class KernelCache:
             "compile_flags": compile_flags,
             **self._get_base_key(),
         }
-        if (execution_backend in {"sunmmio", "sunmmio_sunsim"} or "sunmmio" in str(target)) and "tl.sunmmio_cost_model" not in (
-            pass_configs or {}
-        ):
-            profile = os.getenv("TL_SUNMMIO_COST_MODEL")
-            if profile is not None:
-                key_data["sunmmio_cost_model"] = profile
+        pipeline_key = sunmmio_pipeline_cache_key(target, execution_backend, pass_configs)
+        if pipeline_key is not None:
+            key_data["sunmmio_pipeline"] = pipeline_key
         # Sort keys to ensure consistency
         key_string = json.dumps(key_data, sort_keys=True)
         # Use SHA256 to generate hash key
