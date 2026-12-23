@@ -4200,6 +4200,8 @@ private:
       if (!(scalar && stmt.as<BufferStoreNode>()) &&
           !stmt.as<BlockRealizeNode>() && !stmt.as<EvaluateNode>() &&
           !stmt.as<ForNode>()) {
+        if (stmt.as<IfThenElseNode>())
+          mx_accesses_.CheckCoverage(op);
         For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
         Map<String, Any> annotations;
         for (const auto &kv : sequential->annotations) {

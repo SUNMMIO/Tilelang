@@ -1879,6 +1879,8 @@ public:
       bool scalar_store = scalar && stmt.as<BufferStoreNode>();
       if (!scalar_store && !stmt.as<BlockRealizeNode>() &&
           !stmt.as<EvaluateNode>() && !stmt.as<ForNode>()) {
+        if (stmt.as<IfThenElseNode>())
+          mx_accesses_.CheckCoverage(op);
         For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
         return MakePipelineFallback(fallback, "greedy", "planning",
                                     "unsupported_statement");

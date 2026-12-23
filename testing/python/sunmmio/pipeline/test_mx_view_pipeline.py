@@ -216,7 +216,7 @@ def partial_parent_copy_kernel(read_lower=False, *, stages=2):
 
 
 @target("sunmmio")
-def initialized_partial_payload_kernel(observe_row=None, *, stages=2, initial_extent=None):
+def initialized_partial_payload_kernel(observe_row=None, *, stages=2, initial_extent=None, tail_guard=None):
     placement = T.placement.replicated()
     half = BLOCK[0] // 2
     output_shape = (BATCH[0] // 2, BATCH[1])
@@ -247,6 +247,13 @@ def initialized_partial_payload_kernel(observe_row=None, *, stages=2, initial_ex
                 T.copy(A[k * BLOCK[0] : (k + 1) * BLOCK[0], :], src)
                 for i, j in T.Tiles(BLOCK):
                     data[i, j] = T.Cast(T.float8_e4m3fn, src[i, j])
+                if tail_guard == "inside":
+                    for i, j in T.Tiles((half, BLOCK[1])):
+                        if k < 3:
+                            data[i + BLOCK[0], j] = T.Cast(T.float8_e4m3fn, src[i, j])
+                elif tail_guard == "outside" and k < 3:
+                    for i, j in T.Tiles((half, BLOCK[1])):
+                        data[i + BLOCK[0], j] = T.Cast(T.float8_e4m3fn, src[i, j])
                 for i, j in T.Tiles((half, BLOCK[1])):
                     out[i, j] = T.Cast(T.bfloat16, data[i, j])
                 T.copy(out, Output[k * half : (k + 1) * half, :])
@@ -503,12 +510,13 @@ def test_mx_pipeline_live_out_uses_entry_extent(mode, initial_extent, tmp_path, 
 
 
 @pytest.mark.parametrize("mode", ["greedy", "ilp"])
-def test_mx_pipeline_rejects_unwritten_live_out_region(mode):
+@pytest.mark.parametrize("tail_guard", [None, "inside", "outside"], ids=["never-written", "inside-tiles", "outside-tiles"])
+def test_mx_pipeline_rejects_unwritten_live_out_region(mode, tail_guard):
     with (
         tilelang.transform.PassContext(config={"tl.sunmmio_pipeline_mode": mode}),
-        pytest.raises(tvm.error.InternalError, match=r"cannot prove complete payload writes for the tiles read after loop exit"),
+        pytest.raises(tvm.error.InternalError, match=r"cannot prove complete payload writes for the tiles read after loop exit.*T.serial"),
     ):
-        lower(initialized_partial_payload_kernel(observe_row=64), target="sunmmio")
+        lower(initialized_partial_payload_kernel(observe_row=64, tail_guard=tail_guard), target="sunmmio")
 
 
 @pytest.mark.parametrize("mode", ["greedy", "ilp"])

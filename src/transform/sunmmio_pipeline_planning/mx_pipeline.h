@@ -32,6 +32,9 @@ public:
   bool Owns(const tir::Buffer &buffer) const;
   bool IsField(const tir::Buffer &buffer) const;
   bool Touches(const tir::Stmt &stmt) const;
+  // Report incomplete MX writes even if a top-level guard would otherwise
+  // cause the planner to fall back before buffer versioning.
+  void CheckCoverage(const tir::ForNode *loop) const { Analyze(loop); }
   ffi::Array<tir::Buffer> VersionedFields(const tir::ForNode *loop) const;
   void Annotate(const tir::ForNode *loop,
                 ffi::Map<ffi::String, ffi::Any> *annotations) const;

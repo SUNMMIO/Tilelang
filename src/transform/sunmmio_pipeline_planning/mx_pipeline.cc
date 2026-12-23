@@ -145,7 +145,15 @@ std::optional<Rect> AccessBounds(const BufferRegion &region,
   arith::Analyzer analyzer;
   Optional<Array<arith::IntSet>> bounds;
   if (write) {
-    bounds = arith::EstimateRegionLowerBound(region->region, domains, predicate,
+    // Iter-map bounds only constrain axes in this command. A guard on
+    // the pipeline iteration (or another external value) can skip it entirely.
+    PrimExpr guard = analyzer.Simplify(predicate);
+    if (SideEffect(guard) > CallEffectKind::kPure ||
+        UsesVar(guard, [&](const VarNode *var) {
+          return !domains.count(ffi::GetRef<Var>(var));
+        }))
+      return std::nullopt;
+    bounds = arith::EstimateRegionLowerBound(region->region, domains, guard,
                                              &analyzer);
   } else {
     bounds = arith::EstimateRegionUpperBound(region->region, domains, predicate,
@@ -781,7 +789,7 @@ MXPipelineAccesses::Analyze(const ForNode *loop) const {
       ICHECK(!state.read_before_complete)
           << "MX view pipeline for '" << parent.buffer->name
           << "' cannot prove complete " << field_name
-          << " writes before a read";
+          << " writes before a read. Use T.serial if coverage is conditional.";
       std::vector<Rect> copy_regions;
       for (const Rect &read : reads_after_loop[i][role]) {
         // The copy must preserve other lanes in its native RSRAM tiles.
@@ -789,7 +797,8 @@ MXPipelineAccesses::Analyze(const ForNode *loop) const {
         ICHECK(parent_state.fully_written || Covers(copy, state.rectangles))
             << "MX view pipeline for '" << parent.buffer->name
             << "' cannot prove complete " << field_name
-            << " writes for the tiles read after loop exit";
+            << " writes for the tiles read after loop exit. Use T.serial if "
+               "coverage is conditional.";
         if (std::find(copy_regions.begin(), copy_regions.end(), copy) ==
             copy_regions.end())
           copy_regions.push_back(copy);
