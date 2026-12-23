@@ -145,3 +145,24 @@ def test_ilp_models_layout_transform_destination_as_write(tmp_path, profile):
         assert estimate["status"] == "fallback"
         assert estimate["fallback_reason"] == "missing_layout_context"
         assert estimate["latency_cycles"] > 0
+
+
+@pytest.mark.parametrize(("dtype", "rows"), [("bfloat16", 8), ("float32", 4)])
+@pytest.mark.parametrize(("kind", "cycles"), [("sum", 14), ("min", 2), ("max", 2)])
+def test_gem5_counts_each_in_tile_reduction(dtype, rows, kind, cycles):
+    src = tir.decl_buffer((rows, 32), dtype, scope="shared.rsram")
+    dst = tir.decl_buffer((128,), dtype, scope="shared.rsram")
+    i = tir.Var("i", "int32")
+    reduce = _async_call(
+        "tl.vector_core_in_tile_reduce",
+        tir.StringImm(kind),
+        _region(dst, [i * rows], 2, [rows]),
+        _region(src, [0, 0], 1, [rows, 32]),
+        1,
+    )
+    count = 128 // rows
+    loop = tir.For(i, 0, count, tir.ForKind.SERIAL, reduce)
+    with tvm.target.Target(SUNMMIO_TARGET_DESC):
+        estimate = tvm.get_global_func("tl.sunmmio.EstimateCostForTesting")(2, loop, "gem5_a4e_2026", False)
+    assert int(estimate["reduce_ops"]) == count
+    assert int(estimate["latency_cycles"]) == count * cycles

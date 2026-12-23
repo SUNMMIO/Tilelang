@@ -1899,8 +1899,9 @@ private:
           stats_->reason = "unknown_reduce_kind";
           return false;
         }
-        return AddForExpr(call->dtype, multiplicity, latency,
-                          &stats_->reduce_ops);
+        // Each intrinsic reduces one accumulator tile. Its handle result
+        // carries no element width for scalar-to-vector chunking.
+        return AddCost(latency, multiplicity, &stats_->reduce_ops);
       }
       return AnalyzeExpr(op->value, multiplicity);
     }
