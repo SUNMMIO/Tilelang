@@ -462,6 +462,55 @@ def test_scalar_index_write_precedes_dma(mode, dma_index, tmp_path, monkeypatch)
         assert graph["delta"][f"0,{dma}"] == 0
 
 
+@pytest.mark.parametrize("mode", ["greedy", "ilp"])
+def test_scalar_clear_flag_orders_both_mma_stripes(mode, tmp_path, monkeypatch):
+    shape = (32, 32)
+    placement = T.placement.replicated()
+    layout = make_zz_layout(shape)
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        B: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        Flags: T.MeshTensor((4, 256), placement, T.int32, layout=make_row_major((4, 256))),
+        C: T.MeshTensor(shape, placement, T.float32, layout=layout),
+    ):
+        with T.Kernel():
+            a = T.alloc_shared(shape, T.bfloat16)
+            b = T.alloc_shared(shape, T.bfloat16)
+            c = T.alloc_shared(shape, T.float32)
+            source = T.alloc_shared((256,), T.int32, scope="shared.rsram")
+            flag = T.alloc_shared((256,), T.int32, scope="shared.rsram")
+            T.clear(c)
+            T.copy(A, a)
+            T.copy(B, b)
+            for k in T.Pipelined(4, num_stages=2):
+                T.copy(Flags[k, :], source)
+                flag[0] = source[0]
+                T.gemm(a, b, c, clear_accum=flag[0] != 0)
+            T.copy(c, C)
+
+    graph_path = tmp_path / "graph.json"
+    env_var = "TL_SUNMMIO_PIPELINE_GRAPH_JSON" if mode == "greedy" else "TL_SUNMMIO_ILP_PROBLEM_JSON"
+    monkeypatch.setenv(env_var, str(graph_path))
+    planned, _ = _inspect_compile(main, mode)
+    _assert_applied(planned["k"], mode, fixed=("flag",))
+    graph = json.loads(graph_path.read_text())
+    commands = graph["commands"]
+    if mode == "greedy":
+        (store,) = [cmd["id"] for cmd in commands if "flag" in cmd["writes"]]
+        stripes = [cmd["id"] for cmd in commands if "flag" in cmd["reads"]]
+        edges = {(e["source"], e["target"], e["distance"]) for e in graph["edges"]}
+    else:
+        (store,) = [int(i) for i, cmd in commands.items() if "BufferStore" in cmd["name"]]
+        stripes = [int(i) for i, cmd in commands.items() if "mma_sunmmio" in cmd["name"]]
+        edges = {(src, dst, graph["delta"][f"{src},{dst}"]) for src, dst in graph["dep_edges"]}
+    assert len(stripes) == 2
+    for stripe in stripes:
+        assert (store, stripe, 0) in edges
+        assert (stripe, store, 1) in edges
+
+
 def _dma_copies_at_limit(func, limit_values):
     tir = tvm.tir
 

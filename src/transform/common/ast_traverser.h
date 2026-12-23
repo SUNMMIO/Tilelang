@@ -257,6 +257,8 @@ public:
         write_buffer_regions_.insert(writes.begin(), writes.end());
       }
     } else if (call->op.same_as(mma_sunmmio())) {
+      auto reads = buffer_region_collector(call->args[5]).first; // clear_accum
+      read_buffer_regions_.insert(reads.begin(), reads.end());
       read_buffer_regions_.insert(NormalizeToBufferRegion(call->args[0]));
       read_buffer_regions_.insert(NormalizeToBufferRegion(call->args[1]));
       read_buffer_regions_.insert(NormalizeToBufferRegion(call->args[2]));

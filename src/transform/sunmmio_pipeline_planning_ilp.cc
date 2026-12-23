@@ -1241,6 +1241,7 @@ private:
         return;
       }
       if (call->op.same_as(mma_sunmmio())) {
+        VisitExpr(call->args[5]); // clear_accum
         AddAccess(NormalizeToBufferRegion(call->args[0]), false);
         AddAccess(NormalizeToBufferRegion(call->args[1]), false);
         BufferRegion c_region = NormalizeToBufferRegion(call->args[2]);
