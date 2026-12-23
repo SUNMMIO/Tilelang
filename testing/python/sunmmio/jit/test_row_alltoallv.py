@@ -5,6 +5,7 @@ import pytest
 
 import tilelang
 import tilelang.language as T
+from tilelang.jit.adapter.sunmmio import SymmetricMemory, SymmetricTensorSpec
 
 
 @T.macro
@@ -83,14 +84,17 @@ def test_sparse_row_alltoallv_reuses_slots(tmp_path, dram):
     kernel = row_slots.compile(dram, world_size=world)
     shape = (16 * world, 4, 2, 32, 32)
     group = sunsim.CommGroup(devices=world)
-    args = [
-        (
-            group[r].global_tensor(data=np.full(shape, -1, np.float32), placement=sunsim.S16(0)),
-            group[r].global_tensor(data=np.full(4096, -1, np.int32), placement=sunsim.S16(0)),
-            1,
-        )
-        for r in range(world)
-    ]
+    placement = sunsim.S16(0)
+    if dram:
+        spec = SymmetricTensorSpec(shape, np.float32, placement)
+        outputs = SymmetricMemory.create(group=group, kernels=[kernel], tensors={"output": spec})["output"]
+    else:
+        outputs = [group[r].global_tensor(shape, np.float32, placement=placement) for r in range(world)]
+    args = []
+    for rank, output in enumerate(outputs):
+        output.array = np.full(shape, -1, np.float32)
+        seen = group[rank].global_tensor(data=np.full(4096, -1, np.int32), placement=placement)
+        args.append((output, seen, 1))
     result = kernel(group=group, rank_args=args, timeout=120, working_dir=tmp_path / "gem5")
     assert result.exit_code == 0
     for rank, (out, seen, seed) in enumerate(args):

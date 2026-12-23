@@ -21,6 +21,7 @@ from .libgen import (
     SunmmioSuDeckLibraryGenerator,
     SunmmioSunsimLibraryGenerator,
 )
+from .sunsim_symmetric_memory import SunsimSymmetricMemory
 
 
 class SunmmioKernelAdapter(BaseKernelAdapter):
@@ -235,10 +236,9 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
     ``rank_args=``. The compiled ``world_size`` must match the number of chips
     in the group. Tuple ``rank_args[r]`` goes to ``group[r]`` and the adapter inserts
     ``r`` at the parameter annotated with ``T.dist.RankId``. Supply the other
-    arguments in signature order. Allocate tensors on each chip in the same
-    order with ``group[r].global_tensor`` and bind each peer-writable DRAM
-    parameter to the same address across ranks. Read each output's ``result``
-    after the group runs successfully.
+    arguments in signature order. Declare peer-writable DRAM tensors together
+    with ``SymmetricMemory.create`` and use ``group[r].global_tensor`` for
+    ordinary tensors. Read each output's ``result`` after the group runs.
     """
 
     def _make_lib_generator(self, verbose: bool) -> SunmmioSunsimLibraryGenerator:
@@ -304,8 +304,17 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
         device_args = self._prepare_group_args(sunsim.commgroup.GlobalTensor, group, rank_args, rank_index)
 
         if self.abi.requires_sucomm:
-            # Match CodeGen's trailing heap control and optional global signal group.
-            bindings = self._stage_sucomm_heaps(group, sunsim, self.abi.dram_memory_signal_count)
+            memory = getattr(group, "_tilelang_symmetric_memory", None)
+            for target in self.abi.peer_writable_dram:
+                name = self.abi.device_param_names[target.index]
+                if memory is None:
+                    raise ValueError(f"Declare remote-writable DRAM argument {name!r} with SymmetricMemory.create before launch.")
+                memory.validate_tensor(name, [args[target.index] for args in device_args])
+
+            # Control and signals alone can be declared on the first launch.
+            if memory is None:
+                memory = SunsimSymmetricMemory.build(group, self.abi.dram_memory_signal_count, {})
+            bindings = memory.prepare_launch(self.abi.dram_memory_signal_count)
             for args, hidden in zip(device_args, bindings, strict=True):
                 args.extend(hidden)
         for rank, args in enumerate(device_args):
@@ -360,13 +369,6 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
         for target in self.abi.peer_writable_dram:
             index = target.index
             name = self.abi.device_param_names[index]
-            addresses = [args[index].addr for args in device_args]
-            if len(set(addresses)) != 1:
-                rank_addresses = ", ".join(f"rank {rank}={addr:#x}" for rank, addr in enumerate(addresses))
-                raise ValueError(
-                    f"Sunmmio remote-writable DRAM argument {name!r} must use the same address on every rank. Got {rank_addresses}."
-                )
-
             # Each sender computes the peer address using its own launch
             # scalars. Every potential receiver must cover the largest span.
             required = max(target.required_bytes(bindings) for bindings in rank_bindings)
@@ -433,68 +435,6 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
             if actual != expected:
                 raise ValueError(f"Sunmmio rank {rank} argument {name!r} shape[{dim}] must be {expected}, got {actual}.")
         return bindings
-
-    @staticmethod
-    def _sucomm_heap_size(allocator: Any, offset: int, pool_bytes: int, previous_bytes: int) -> int:
-        """Size one symmetric slot before Sunsim advances any rank's declaration counter."""
-        minimum = offset + pool_bytes
-        if allocator is None:
-            return minimum
-        available = allocator.capacity - allocator.high_water
-        available -= available % allocator.alignment
-        if minimum > available:
-            raise MemoryError(f"SuComm heap requires {minimum} bytes per core, only {available} available.")
-        # CommGroup retains previous allocations. Grow geometrically if there
-        # is enough room, otherwise use the exact aligned requirement.
-        doubled = offset + 2 * max(0, previous_bytes - offset)
-        return max(minimum, doubled) if doubled <= available else minimum
-
-    @classmethod
-    def _stage_sucomm_heaps(cls, group, sunsim, signal_count: int = 0) -> list[tuple[int, ...]]:
-        """Stage one symmetric control block and optional signal pool per core."""
-        from ctypes import c_int64
-
-        import numpy as np
-
-        make_blocks = tvm.ffi.get_global_func("tl.MakeSuCommControlBlocks")
-        offset, alignment = map(int, tvm.ffi.get_global_func("tl.SuCommHeapLayout")())
-        # SuComm reads the entire ODMA block containing a 64-bit signal.
-        signal_bytes = signal_count * np.dtype(np.uint64).itemsize
-        pool_bytes = (signal_bytes + alignment - 1) // alignment * alignment
-        core_count = sunsim.commgroup.MESH_CORES
-        previous = getattr(group, "_tilelang_sucomm_heaps", None)
-        heaps = previous
-        previous_bytes = previous[0].shape[1] if previous is not None else 0
-        if previous_bytes < offset + pool_bytes:
-            size = cls._sucomm_heap_size(getattr(group, "_dram", None), offset, pool_bytes, previous_bytes)
-            shape = (core_count, size)
-            heaps = [group[rank].global_tensor(shape, np.uint8, placement=sunsim.S16(0)) for rank in range(len(group))]
-        addresses = [heap.addr for heap in heaps]
-        if len(set(addresses)) != 1:
-            raise ValueError("SuComm heaps must share one device address. Declare tensors in matching order on every chip.")
-        if addresses[0] % alignment:
-            raise ValueError(f"SuComm heaps require {alignment}-byte alignment.")
-
-        # The FFI transports signed integers. Preserve the full aperture bit pattern.
-        apertures = [c_int64(subdevice.north_pcie_aperture).value for rank in range(len(group)) for subdevice in group[rank].subdevices]
-        for rank, heap in enumerate(heaps):
-            packed = make_blocks(rank, addresses, apertures)
-            controls = np.frombuffer(packed, dtype=np.uint8).reshape(core_count, offset)
-            # Global signals cannot be reset on device. Initialize all cores
-            # before registering any launch, including when reusing a pool.
-            if heap.shape[1] == offset:
-                heap.array = controls
-            else:
-                if heap.array is None:
-                    heap.array = np.empty(heap.shape, dtype=np.uint8)
-                heap.array[:, :offset] = controls
-                heap.array[:, offset:] = 0
-        if previous is not None and previous is not heaps:
-            # CommGroup retains old tensor slots. Stop staging their images.
-            for old in previous:
-                old.array = None
-        group._tilelang_sucomm_heaps = heaps
-        return [(addr, addr + offset) if signal_count else (addr,) for addr in addresses]
 
     @staticmethod
     def _import_sunsim():

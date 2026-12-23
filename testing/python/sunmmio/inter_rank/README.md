@@ -37,7 +37,7 @@ kernel factory 留在所属功能文件中，测试文件之间不相互导入�
 多 rank kernel 的 `T.dist.RankId` 取值范围为 `[0, world_size)`。编译器利用该范围消除可证明冗余的访存检查，普通整数参数不使用该范围。
 通过 `CommGroup` 启动时由适配器注入 RankId。直接启动时，调用方须传入范围内的整数，Sunsim 和 SuDeck 适配器会在启动前校验。
 在分配通信资源和登记计算任务前，适配器会逐 Rank 检查张量归属、dtype、Rank 形状、芯片内分片方式和每核容量。
-本地输入和输出按各自的物理布局计算容量，包括 padding，地址可以不同。远端可写的 DRAM 参数还须同址，并覆盖所有发送方所需的最大范围。
+本地输入和输出按各自的物理布局计算容量，包括 padding，地址可以不同。远端可写的 DRAM 参数须绑定同一项对称分配，并覆盖所有发送方所需的最大范围。
 [RankId 范围测试](test_dist_foundation.py) · [多芯片启动测试](../jit/test_multi_chip.py)
 
 多 rank kernel 在 DSL 检查 copy 区域、分配形状和 signal 数量时，以及在绑定 SunMMIO target 后的首次 TIR 化简前，使用同一套定宽规则。可证明保值的整数转换沿用原表达式。
@@ -46,12 +46,55 @@ kernel factory 留在所属功能文件中，测试文件之间不相互导入�
 在 `T.Tiles` 内，局部值按实际标量或 tile 操作数转换，地址仍按标量索引处理。FLAGREG 的接收期望值在编译期检查上限 255。MEMORY 的接收期望值上限为 `2**32 - 1`。可证明安全的更新直接写回，编译期已知超限时报错，其余更新在写回前检查。
 [整数转换 codegen 测试](../codegen/test_dist_integer_cast_policy_opt_validate.py)
 
+### SunSim 对称内存
+
 在 Sunsim 的 `CommGroup` 中，显式声明的 `DRAM_MEMORY` 和规划器自动选择的 DRAM 内存信号共用一个隐藏的设备参数。
 例如，向 DRAM 发送时，单个同类型的 `T.dist.signals(33)` 信号组超过了两种 FLAGREG 各自的容量。在每个接收成员只有一个物理发送方时，规划器可以将整组放入 DRAM。
-JIT 缓存保存信号总数。Host 在每核 SuComm 控制块之后预留对齐的信号区，每个槽位占 8 字节。每次启动前清零，跨启动只复用空间。
-扩容前按分配器的对齐要求检查剩余容量，空间不足以翻倍时按实际需要申请。若连最小申请也无法满足，在登记第一个 Rank 之前报错。
-调用者无需提供额外参数。信号总数为零时，设备签名不包含信号区指针。
-[信号资源测试](../codegen/test_dist_basic_opt_validate.py) · [自动回退、扩容和重复启动测试](../jit/test_multi_chip.py)
+JIT 缓存保存信号总数。
+
+跨 Rank 写入 DRAM 时，用 `SymmetricMemory.create` 一次声明通信组中的所有远端目标。声明按顺序分配，每个目标在各 Rank 上相对于本地 SuComm 控制块的字节偏移相同。直接申请的普通 Tensor 可用于本地读写和发送，即使各 Rank 的地址相同，也不能用作远端 DRAM 目标。
+
+下面以 [dram_signal_ring](../jit/test_multi_chip.py) 为例。每个 Rank 的 `inbox` 都会被对端写入。`src` 和 `observed` 只在本地访问。
+
+```python
+import numpy as np
+import sunsim
+from tilelang.jit.adapter.sunmmio import SymmetricMemory, SymmetricTensorSpec
+from testing.python.sunmmio.jit.test_multi_chip import dram_signal_ring
+
+kernel = dram_signal_ring.compile(world_size=2)
+group = sunsim.CommGroup(devices=2)
+placement = sunsim.S16(0)
+memory = SymmetricMemory.create(
+    group=group,
+    kernels=[kernel],
+    tensors={"inbox": SymmetricTensorSpec((4096,), np.int32, placement)},
+)
+
+args = []
+for rank, inbox in enumerate(memory["inbox"]):
+    inbox.array = np.full(4096, -1, np.int32)
+    src = group[rank].global_tensor(data=np.arange(8192, dtype=np.int32) + rank * 10000, placement=placement)
+    observed = group[rank].global_tensor((8192,), np.int32, placement=placement)
+    args.append((src, inbox, observed))
+
+result = kernel(group=group, rank_args=args)
+assert result.exit_code == 0
+for rank, (_, inbox, observed) in enumerate(args):
+    expected = args[1 - rank][0].array
+    np.testing.assert_array_equal(observed.result, expected)
+    np.testing.assert_array_equal(inbox.result.reshape(16, 256), expected.reshape(16, 512)[:, 256:])
+```
+
+- 每个 `CommGroup` 只构建一次。建议先声明对称资源，再申请普通 Tensor。构建时各 Rank 已声明的 SunSim slot 数量必须一致。
+- `shape` 描述单个 Rank 的逻辑形状，`placement` 和 `layout` 沿用 SunSim 规则。每个条目返回按 Rank 排列的原生 `GlobalTensor`。跨次仿真如需沿用上次输出，请显式设置 `tensor.array = tensor.result`。
+- 可选的 `heap_bytes` 限制每核控制块之后的地址跨度，包括信号池和分配间隙。SunSim 只分配实际需要的 slot。
+- `kernels` 传入共享这组资源的已编译 kernel。Host 取各 kernel 的 `dram_memory_signal_count` 最大值，按 ODMA 粒度对齐后分配独立信号池。每个信号占 8 字节，使用前清零。信号数为零的 kernel 不接收信号池指针。
+- 没有远端 DRAM 目标时，adapter 可以在第一次通信时自动构建控制块和所需信号池。后续启动不可扩容。若多个 kernel 的需求不同，请在首次启动前用 `SymmetricMemory.create(group=group, kernels=[...])` 统一声明。
+
+[信号资源测试](../codegen/test_dist_basic_opt_validate.py) · [对称内存测试](../jit/test_symmetric_memory.py) · [异址通信和重复启动测试](../jit/test_multi_chip.py)
+
+### 通信语义
 
 **接收可见性。** SuComm 保证同一写通道上 payload 与 MEMORY signal 的可见性顺序。
 发送端先写入 payload、再更新 MEMORY signal 时，接收端一旦观察到这次 signal 更新，对应的 payload 已经可见。

@@ -18,6 +18,14 @@ beta software, minor releases may still contain explicitly documented compatibil
   support for these operations. Device library linking and execution belong to
   the downstream integration; this change does not add runtime library packaging.
 
+### Changed
+
+- SunSim kernels that write to another rank's DRAM now require targets allocated
+  through `SymmetricMemory.create`. Declare all remote targets and pass all kernels
+  sharing the `CommGroup` before its first communication launch. The DRAM signal
+  pool has a fixed capacity once allocated. See the
+  [migration example](testing/python/sunmmio/inter_rank/README.md#sunsim-对称内存).
+
 ## [0.1.0] - 2026-09-04
 
 ### Highlights
