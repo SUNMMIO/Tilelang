@@ -1,0 +1,65 @@
+"""Scheduling regressions exposed by the A4E cost model."""
+
+import json
+
+import pytest
+import tilelang as tl
+import tilelang.language as T
+from tilelang.layout import make_row_major, make_zz_layout
+
+
+def _lower_and_read_graph(main, mode, profile, tmp_path, monkeypatch):
+    path = tmp_path / "graph.json"
+    var = "TL_SUNMMIO_ILP_PROBLEM_JSON" if mode == "ilp" else "TL_SUNMMIO_PIPELINE_GRAPH_JSON"
+    monkeypatch.setenv(var, str(path))
+    monkeypatch.delenv("TL_SUNMMIO_FASTER", raising=False)
+    config = {"tl.sunmmio_pipeline_mode": mode, "tl.sunmmio_cost_model": profile}
+    with tl.transform.PassContext(config=config):
+        tl.lower(main, target="sunmmio")
+    return json.loads(path.read_text())
+
+
+@pytest.mark.parametrize("mode", ["greedy", "ilp"])
+def test_gem5_vector_clear_flag_precedes_both_mma_stripes(mode, tmp_path, monkeypatch):
+    shape = (32, 32)
+    layout = make_zz_layout(shape)
+    rep = T.placement.replicated()
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(shape, rep, T.bfloat16, layout=layout),
+        B: T.MeshTensor(shape, rep, T.bfloat16, layout=layout),
+        Flags: T.MeshTensor((4, 256), rep, T.int32, layout=make_row_major((4, 256))),
+        C: T.MeshTensor(shape, rep, T.float32, layout=layout),
+    ):
+        with T.Kernel():
+            a = T.alloc_shared(shape, T.bfloat16)
+            b = T.alloc_shared(shape, T.bfloat16)
+            c = T.alloc_shared(shape, T.float32)
+            source = T.alloc_shared((256,), T.int32, scope="shared.rsram")
+            flag = T.alloc_shared((256,), T.int32, scope="shared.rsram")
+            T.clear(c)
+            T.copy(B, b)
+            for k in T.Pipelined(4, num_stages=2):
+                T.copy(A, a)
+                T.copy(Flags[k, :], source)
+                for pos in T.Tiles([256], parallel=True):
+                    flag[pos] = source[pos]
+                T.gemm(a, b, c, clear_accum=flag[0] != 0)
+            T.copy(c, C)
+
+    graph = _lower_and_read_graph(main, mode, "gem5_a4e_2026", tmp_path, monkeypatch)
+    commands = graph["commands"]
+    if mode == "greedy":
+        (store,) = [cmd["id"] for cmd in commands if "flag" in cmd["writes"]]
+        stripes = [cmd["id"] for cmd in commands if "flag" in cmd["reads"]]
+        edges = {(e["source"], e["target"]): e["distance"] for e in graph["edges"] if e["buffer"] == "flag"}
+    else:
+        (store,) = [int(i) for i, cmd in commands.items() if "store(flag@" in cmd["name"]]
+        stripes = [int(i) for i, cmd in commands.items() if "mma_sunmmio" in cmd["name"]]
+        edges = {(src, dst): graph["delta"][f"{src},{dst}"] for src, dst in graph["dep_edges"]}
+    assert len(stripes) == 2
+    for stripe in stripes:
+        assert edges[store, stripe] == 0
+    # Greedy records the last reader, ILP accounts for the number of slots.
+    assert edges[max(stripes), store] > 0
