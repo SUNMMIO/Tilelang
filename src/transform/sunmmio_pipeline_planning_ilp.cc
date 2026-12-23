@@ -1294,9 +1294,7 @@ void DedupAccesses(std::vector<AccessInfo> *accesses) {
 
 class SunmmioStmtAccessAnalyzer : public StmtExprVisitor {
 public:
-  explicit SunmmioStmtAccessAnalyzer(const PrimFunc &f,
-                                     bool track_transpose = false)
-      : track_transpose_(track_transpose) {
+  explicit SunmmioStmtAccessAnalyzer(const PrimFunc &f) {
     for (const auto &kv : f->buffer_map) {
       buffer_data_to_buffer_.Set(kv.second->data, kv.second);
     }
@@ -1312,8 +1310,6 @@ public:
   }
 
 private:
-  bool track_transpose_;
-
   void AddAccess(const BufferRegion &region, bool is_write,
                  const CallNode *shift_identity = nullptr) {
     accesses_.push_back(AccessInfo{region, is_write,
@@ -1342,7 +1338,7 @@ private:
       }
       if (call->op.same_as(sunmmio_layout_transform()) ||
           call->op.same_as(sunmmio_cumsum()) ||
-          (track_transpose_ && call->op.same_as(sunmmio_transpose()))) {
+          call->op.same_as(sunmmio_transpose())) {
         AddAccess(NormalizeToBufferRegion(call->args[0]), false);
         AddAccess(NormalizeToBufferRegion(call->args[1]), true);
         return;
@@ -2450,8 +2446,77 @@ BufferRegion MaterializeBufferRegion(const BufferRegion &region,
   return BufferRegion(region->buffer, materialized);
 }
 
-std::vector<Buffer>
-DetectVersionedBuffers(const std::vector<TemplateCommand> &commands) {
+// The injector assigns slot zero to uses outside the scheduled loop. Only
+// version RSRAM storage whose accesses belong to one pipeline. Transpose also
+// needs both operands to stay rank two, even when all uses are in that loop.
+class SingleSlotStorage : public StmtExprVisitor {
+public:
+  std::unordered_set<const VarNode *> Collect(const Stmt &body) {
+    VisitStmt(body);
+    return std::move(fixed_);
+  }
+
+private:
+  void Record(const Buffer &buffer) {
+    if (buffer.scope() != kSunmmioScopeRSRAM)
+      return;
+    const auto *data = buffer->data.get();
+    auto [it, inserted] = owners_.emplace(data, pipeline_);
+    if (!pipeline_ || (!inserted && it->second != pipeline_))
+      fixed_.insert(data);
+  }
+
+  void VisitStmt_(const ForNode *op) final {
+    if (!op->annotations.count("num_stages")) {
+      StmtExprVisitor::VisitStmt_(op);
+      return;
+    }
+    VisitExpr(op->min);
+    VisitExpr(op->extent);
+    if (op->step)
+      VisitExpr(op->step.value());
+    const auto *parent = pipeline_;
+    pipeline_ = op;
+    VisitStmt(op->body);
+    pipeline_ = parent;
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    Record(op->buffer);
+    StmtExprVisitor::VisitStmt_(op);
+    if (op->predicate)
+      VisitExpr(op->predicate.value());
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    Record(op->buffer);
+    StmtExprVisitor::VisitExpr_(op);
+    if (op->predicate)
+      VisitExpr(op->predicate.value());
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(sunmmio_transpose())) {
+      for (int i : {0, 1})
+        fixed_.insert(NormalizeToBufferRegion(op->args[i])->buffer->data.get());
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const VarNode *op) final {
+    // A raw handle can escape without a corresponding BufferLoad.
+    if (op->dtype.is_handle())
+      fixed_.insert(op);
+  }
+
+  const ForNode *pipeline_{nullptr};
+  std::unordered_map<const VarNode *, const ForNode *> owners_;
+  std::unordered_set<const VarNode *> fixed_;
+};
+
+std::vector<Buffer> DetectVersionedBuffers(
+    const std::vector<TemplateCommand> &commands,
+    const std::unordered_set<const VarNode *> &fixed_storage) {
   std::set<Buffer> used_buffers;
   std::unordered_set<const BufferNode *> consumer_used;
   std::unordered_set<const BufferNode *> producer_used;
@@ -2508,7 +2573,8 @@ DetectVersionedBuffers(const std::vector<TemplateCommand> &commands) {
 
   for (const Buffer &buffer : used_buffers) {
     const BufferNode *buf = buffer.get();
-    if (self_dependent_buffers.count(buf)) {
+    if (self_dependent_buffers.count(buf) ||
+        fixed_storage.count(buffer->data.get())) {
       continue;
     }
     auto it_w = first_write_index.find(buf);
@@ -2544,7 +2610,8 @@ DetectVersionedBuffers(const std::vector<TemplateCommand> &commands) {
         continue;
       }
       const BufferNode *buf = buffer.get();
-      if (self_dependent_buffers.count(buf)) {
+      if (self_dependent_buffers.count(buf) ||
+          fixed_storage.count(buffer->data.get())) {
         continue;
       }
       auto it_writes = write_indexes.find(buf);
@@ -3707,7 +3774,8 @@ public:
 
 private:
   SunmmioPipelinePlannerILP(const PrimFunc &f, bool debug)
-      : func_(f), traverser_(f), debug_(debug) {}
+      : func_(f), traverser_(f),
+        fixed_storage_(SingleSlotStorage().Collect(f->body)), debug_(debug) {}
 
   Optional<For> FindPipelineLoop(const Stmt &stmt) {
     Optional<For> result;
@@ -3787,7 +3855,7 @@ private:
     CostModelContext cost_context = CostModel::BuildContext(func_);
     const bool gem5_profile =
         cost_context.options.profile == CostModelProfile::kGem5A4E2026;
-    SunmmioStmtAccessAnalyzer access_analyzer(func_, gem5_profile);
+    SunmmioStmtAccessAnalyzer access_analyzer(func_);
     result.commands.reserve(pipeline_body_seq->seq.size());
 
     // Leave room for latency bumps, the loop total and the solver horizon.
@@ -3935,7 +4003,8 @@ private:
     for (const TemplateCommand &cmd : result.commands) {
       result.prob.P[cmd.id] = cmd.spec;
     }
-    result.versioned_buffers = DetectVersionedBuffers(result.commands);
+    result.versioned_buffers =
+        DetectVersionedBuffers(result.commands, fixed_storage_);
     std::sort(
         result.versioned_buffers.begin(), result.versioned_buffers.end(),
         [](const Buffer &a, const Buffer &b) { return a->name < b->name; });
@@ -4593,6 +4662,7 @@ private:
 
   PrimFunc func_;
   ASTTraverser traverser_;
+  std::unordered_set<const VarNode *> fixed_storage_;
   bool debug_{false};
 };
 

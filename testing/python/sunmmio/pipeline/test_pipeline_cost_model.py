@@ -63,3 +63,64 @@ def test_gem5_vector_clear_flag_precedes_both_mma_stripes(mode, tmp_path, monkey
         assert edges[store, stripe] == 0
     # Greedy records the last reader, ILP accounts for the number of slots.
     assert edges[max(stripes), store] > 0
+
+
+@pytest.mark.parametrize("profile", ["heuristic", "gem5_a4e_2026"])
+def test_ilp_keeps_loop_exit_read_in_single_slot(profile, tmp_path, monkeypatch):
+    rep = T.placement.replicated()
+    shape = (64, 64)
+    layout = make_row_major(shape)
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor((256, 64), rep, T.bfloat16, layout=make_zz_layout((256, 64))),
+        Out: T.MeshTensor((576, 64), rep, T.bfloat16, layout=make_row_major((576, 64))),
+    ):
+        with T.Kernel():
+            dst = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+            other = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+            T.annotate_layout({dst: layout, other: layout})
+            T.fill(other, 5)
+            for i in T.Pipelined(4, num_stages=2):
+                T.copy(A[i * 64 : (i + 1) * 64, :], dst)
+                T.copy(other, Out[(i + 4) * 64 : (i + 5) * 64, :])
+                T.copy(dst, Out[i * 64 : (i + 1) * 64, :])
+            T.copy(dst, Out[512:576, :])
+
+    graph = _lower_and_read_graph(main, "ilp", profile, tmp_path, monkeypatch)
+    assert "dst" not in graph["versioned_buffers"]
+    # The independent layout staging buffer can still use multiple slots.
+    assert graph["versioned_buffers"]
+
+
+@pytest.mark.parametrize("profile", ["heuristic", "gem5_a4e_2026"])
+@pytest.mark.parametrize("reload_src", [False, True], ids=["invariant-source", "pipelined-source"])
+def test_ilp_transpose_keeps_both_operands_rank_two(profile, reload_src, tmp_path, monkeypatch):
+    rep = T.placement.replicated()
+    width = 64 if reload_src else 32
+    input_shape = (128 if reload_src else 32, width)
+    output_shape = (4 * width, 32)
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(input_shape, rep, T.bfloat16, layout=make_zz_layout(input_shape)),
+        Out: T.MeshTensor(output_shape, rep, T.bfloat16, layout=make_zz_layout(output_shape)),
+    ):
+        with T.Kernel():
+            src = T.alloc_shared((32, width), T.bfloat16, scope="shared.rsram")
+            dst = T.alloc_shared((width, 32), T.bfloat16, scope="shared.rsram")
+            T.annotate_layout({src: make_zz_layout((32, width)), dst: make_zz_layout((width, 32))})
+            if not reload_src:
+                T.copy(A, src)
+            for i in T.Pipelined(4, num_stages=2):
+                if reload_src:
+                    T.copy(A[i * 32 : (i + 1) * 32, :], src)
+                T.transpose(src, dst)
+                T.copy(dst, Out[i * width : (i + 1) * width, :])
+
+    graph = _lower_and_read_graph(main, "ilp", profile, tmp_path, monkeypatch)
+    assert not {"src", "dst"}.intersection(graph["versioned_buffers"])
+    # Each consumer must see this iteration's write before the next overwrite.
+    for i in range(graph["N"] - 1):
+        assert graph["delta"][f"{i},{i + 1}"] == 0
+        assert graph["delta"][f"{i + 1},{i}"] == 1
