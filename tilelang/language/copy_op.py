@@ -445,8 +445,9 @@ def _prepare_sunmmio_singleton_copy(src: tir.Buffer, dst: tir.Buffer) -> tuple[t
                 "Sunmmio DMA copy requires matching effective region shapes after removing unit axes, "
                 f"src={_format_extents(src_shape)}, dst={_format_extents(dst_shape)}"
             )
-        if not 1 <= len(src_effective) <= 3:
-            raise ValueError("SunMMIO singleton DMA copy requires one to three effective axes")
+        # All-unit shapes use the existing single-element DMA view.
+        if len(src_effective) > 3:
+            raise ValueError("SunMMIO singleton DMA copy supports at most three effective axes")
 
     return (
         to_buffer_region(src, access_type="r", extents=src_shape),

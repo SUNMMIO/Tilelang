@@ -792,6 +792,32 @@ def test_compact_scalar_read_accepts_valid_conditional_access(monkeypatch, tmp_p
     validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
 
 
+@pytest.mark.parametrize("strict", [True, False])
+@target("Sunmmio")
+def test_all_unit_dma_round_trip(monkeypatch, tmp_path, strict):
+    monkeypatch.setattr(target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    layout = make_aligned_row_major((1, 1), T.bfloat16, align_bytes=1024)
+    local_layout = make_aligned_row_major((1,), T.bfloat16, align_bytes=1024)
+    placement = T.placement.replicated()
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor((1, 1), placement, T.bfloat16, layout=layout),
+        B: T.MeshTensor((1, 1), placement, T.bfloat16, layout=layout),
+    ):
+        with T.Kernel():
+            local = T.alloc_shared((1,), T.bfloat16, scope="shared.rsram")
+            T.annotate_layout({local: local_layout})
+            T.copy(A, local)
+            T.copy(local, B)
+
+    source = _production_copy_artifact(main).kernel_source
+    copies = [line for line in source.splitlines() if "suvm.copy_async" in line]
+    assert len(copies) == 2
+    assert all(line.count("!suvm.tile_view<512xbf16>") == 2 for line in copies)
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
 @target("Sunmmio")
 def aligned_singleton_copy_control(direction, row_offset):
     dram_shape = (1, 2 + row_offset, 500)
