@@ -19,6 +19,16 @@ namespace codegen {
 
 namespace {
 
+bool ContainsDistOp(mlir::Operation &op) {
+  auto result = op.walk<mlir::WalkOrder::PreOrder>([](mlir::Operation *nested) {
+    if (nested->getName().getStringRef().starts_with("suvm.dist.")) {
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return result.wasInterrupted();
+}
+
 SunmmioMlirContext::SyncUnitMask LinkUnits() {
   return SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::hlink) |
          SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vlink);
@@ -136,6 +146,19 @@ void SunmmioMlirFunction::BeginFunction(const std::string &name,
 }
 
 void SunmmioMlirFunction::EndFunction() {
+  // Signal resets precede init. Keep one wait in the entry block so it
+  // dominates every SuComm call, including those in branches and loops.
+  // With no remaining communication, wait before the implicit finalize.
+  mlir::Block &entry = current_func_.front();
+  for (auto init : entry.getOps<mlir::suvm::DistInitOp>()) {
+    mlir::Operation *anchor = init->getNextNode();
+    while (!anchor->hasTrait<mlir::OpTrait::IsTerminator>() &&
+           !ContainsDistOp(*anchor)) {
+      anchor = anchor->getNextNode();
+    }
+    mlir::OpBuilder builder(anchor);
+    mlir::suvm::DistInitWaitOp::create(builder, init.getLoc());
+  }
   current_func_ = mlir::func::FuncOp();
   ctx_.ClearFunctionState();
   ctx_.builder.setInsertionPointToEnd(ctx_.module->getBody());

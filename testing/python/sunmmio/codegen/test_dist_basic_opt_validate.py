@@ -296,6 +296,8 @@ def test_signal_resources_and_widths(tmp_path, kind):
     assert source.count("suvm.dist.signal_reset") == (0 if external else 1)
     if external:
         validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+    else:
+        assert source.index("suvm.dist.signal_reset") < source.index("suvm.dist.init ")
     update = next(line for line in source.splitlines() if "suvm.dist.batch_signal" in line)
     wait = next(line for line in source.splitlines() if "suvm.dist.signal_wait" in line)
     assert "cmp = ge" in wait
@@ -326,6 +328,9 @@ def test_multiple_peers_share_one_batch(tmp_path):
 )
 def test_payload_uses_existing_generation_once(tmp_path, kind, dst_global):
     result, source = generate(payload_kernel, tmp_path, kind=kind, dst_global=dst_global)
+    before, after = source.split("suvm.dist.init_wait")
+    assert before.index("suvm.dist.init ") < before.index("suvm.tile.fill")
+    assert "suvm.dist.batch_begin" in after.strip().splitlines()[0]
     put = collect_calls(result.device_mod, "tl.dist_put_")[0]
     assert put.args[5].dtype == ("uint64" if kind.value.endswith("memory") else "uint8")
     assert source.count("suvm.dist.batch_signal") == 1
@@ -494,6 +499,9 @@ def test_direct_byte_narrowing_keeps_32_alignment_at_width_boundaries(tmp_path, 
 
 def test_integer_wait_index_keeps_known_rank_bounds(tmp_path):
     result, source = generate(integer_wait_index_kernel, tmp_path)
+    before, after = source.split("suvm.dist.init_wait")
+    assert before.rindex("suvm.dist.signal_reset") < before.index("suvm.dist.init ")
+    assert "suvm.dist.signal_wait" in after.strip().splitlines()[0]
     for rank in range(4):
         _, events = trace_suvm_control_flow(result, source, rank_id=rank, pos=0)
         assert [e[1] for e in events if e[0] == "wait"] == [0]

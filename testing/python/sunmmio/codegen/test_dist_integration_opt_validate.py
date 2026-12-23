@@ -437,6 +437,22 @@ def test_source_reuse_tiles_and_natural_exit_keep_completion_order(tmp_path):
     assert source.count("suvm.dist.batch_submit") == 2
 
 
+@pytest.mark.parametrize("flush", [False, True])
+def test_init_wait_before_flush_or_implicit_finalize(tmp_path, flush):
+    # Keep the signal plan even when no batch or receive survives lowering.
+    kernel = isolation_kernel.get_tir(mode="plain", world_size=2)
+    func = single_prim_func(lower_to_device_tir(kernel).device_mod)
+    func = func.with_attr("tl.dist.signal_counts", {"sram_memory": 1})
+    if flush:
+        wait_send = tvm.tir.Evaluate(tvm.tir.Call("handle", tvm.ir.Op.get("tl.dist_wait_send"), []))
+        func = func.with_body(tvm.tir.SeqStmt([func.body, wait_send]))
+    source = codegen_sunmmio_suvm_mlir(tvm.IRModule({"main_kernel": func}))
+    before, after = source.split("suvm.dist.init_wait")
+    assert before.index("suvm.dist.init ") < before.index("suvm.copy_async")
+    assert after.strip().startswith("suvm.dist.flush" if flush else "return")
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
 def test_multiple_functions_do_not_share_resources_or_capture_state(tmp_path):
     modes = ["capture", "receive", "send", "plain"]
     functions = {}
@@ -455,6 +471,9 @@ def test_multiple_functions_do_not_share_resources_or_capture_state(tmp_path):
         if mode == "plain":
             assert "suvm.dist." not in section and "peer_writable" not in section
         if mode == "receive":
+            before, after = section.split("suvm.dist.init_wait")
+            assert before.rindex("suvm.dist.signal_reset") < before.index("suvm.dist.init ") < before.index("suvm.tile.fill")
+            assert "scf.while" in after.strip().splitlines()[0]
             assert "suvm.dist.signal_fetch" in section and "count = 2" in section
             assert "peer_writable" not in section and "suvm.dist.batch_begin" not in section
         if mode == "send":

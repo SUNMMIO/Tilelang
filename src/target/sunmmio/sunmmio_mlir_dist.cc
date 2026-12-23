@@ -27,7 +27,6 @@ template <typename Op> void VerifyDistOp(Op op) {
 void SunmmioMlirDist::Init(const SunMMIOValue &heap_ctrl) {
   mlir::suvm::DistInitOp::create(ctx_.builder, type_.Loc(),
                                  ctx_.LookupValue(heap_ctrl, "SuComm heap"));
-  mlir::suvm::DistInitWaitOp::create(ctx_.builder, type_.Loc());
 }
 
 void SunmmioMlirDist::SignalReset(const SunMMIOValue &signal,
