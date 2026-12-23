@@ -43,7 +43,7 @@ def _view_storage(src):
 
 
 @target("Sunmmio")
-def final_output_gemm_kernel(rows, dynamic, store_final, clear):
+def final_output_gemm_kernel(rows, dynamic, store_final, clear, *, read_destination=False):
     blocks = 2 if dynamic else 1
     a_shape = (128, 256 * blocks)
     b_shape = (256 * blocks, 128)
@@ -67,11 +67,28 @@ def final_output_gemm_kernel(rows, dynamic, store_final, clear):
             for k in T.serial(blocks):
                 T.copy(A[0:rows, k * 64 : (k + 1) * 64], a)
                 T.copy(B[k * 64 : (k + 1) * 64, 0:32], b)
-                T.gemm(a, b, c, clear_accum=k == 0 if dynamic else clear, final_out=d, write_final_out=k == 1 if dynamic else store_final)
+                if read_destination:
+                    if store_final:
+                        T.gemm(a, b, c, clear_accum=T.Cast(T.float32, d[0, 0]) == 0, final_out=d, write_final_out=True)
+                    else:
+                        T.gemm(a, b, c, clear_accum=c[0, 0] == 0)
+                else:
+                    T.gemm(
+                        a, b, c, clear_accum=k == 0 if dynamic else clear, final_out=d, write_final_out=k == 1 if dynamic else store_final
+                    )
             T.copy(c, C[0:rows, 0:32])
             T.copy(d, D[0:rows, 0:32])
 
     return main
+
+
+@pytest.mark.parametrize("store_final", [False, True], ids=["accumulator", "final-out"])
+def test_split_gemm_reads_clear_condition_once(tmp_path, store_final):
+    kernel = final_output_gemm_kernel(32, False, store_final, False, read_destination=True)
+    src = _lower_to_llvm(kernel, tmp_path)
+    assert src.count("suvm.tile.pick ") == 1
+    assert src.index("suvm.tile.pick ") < src.index("suvm.tc.mma ")
+    assert len(MMA.findall(src)) == 2
 
 
 @pytest.mark.parametrize(

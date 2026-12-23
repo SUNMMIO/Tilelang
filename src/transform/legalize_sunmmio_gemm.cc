@@ -942,6 +942,21 @@ bool ExprUsesStorage(const PrimExpr &expr, const BufferNode *buffer) {
   return finder.found();
 }
 
+// A logical GEMM evaluates clear_accum before either stripe writes back.
+bool ClearReadsOutput(const PrimExpr &clear, const CallNode *gemm) {
+  if (SideEffect(clear) == CallEffectKind::kPure)
+    return false;
+  auto reads = [&](size_t i) {
+    return ExprUsesStorage(
+        clear, NormalizeToBufferRegion(gemm->args[i])->buffer.get());
+  };
+  if (!GemmPyHasFinalOut(gemm))
+    return reads(2);
+  const PrimExpr &write = gemm->args[kGemmPyArgWriteFinalOut];
+  return (!is_one(write) && reads(2)) ||
+         (!is_zero(write) && reads(kGemmPyArgFinalOut));
+}
+
 bool CallReadsStorage(const CallNode *call, const BufferNode *buffer,
                       bool ignore_gemm_a) {
   auto arg_reads = [&](size_t index) {
@@ -1204,11 +1219,14 @@ private:
         continue;
       }
       ICHECK(core_id_ && !allocations_.empty());
+      // Keep both stripes under one guard when the predicate needs a
+      // snapshot. The staged path lets the regular GEMM expansion bind it.
+      bool twice = twice_ && !ClearReadsOutput(gemm->args[9], gemm);
       int peers = ncols;
       Array<Range> compact = MakeCompactRegion(src->region);
       Array<Range> gathered = compact;
       gathered.Set(0, Range::FromMinExtent(0, compact[0]->extent * peers));
-      if (twice_)
+      if (twice)
         gathered = CollectiveAsramRegion(compact, peers);
       std::string name =
           info->a_dist->name + "_put_" + std::to_string(next_id_++);
@@ -1216,7 +1234,7 @@ private:
                                           kSunmmioScopeRSRAM, name + "_send");
       Buffer receive = MakeCompactBufferLike(
           src->buffer, gathered,
-          twice_ ? kSunmmioScopeASRAM : kSunmmioScopeRSRAM, name + "_gather");
+          twice ? kSunmmioScopeASRAM : kSunmmioScopeRSRAM, name + "_gather");
       allocations_.back().push_back(send);
       allocations_.back().push_back(receive);
 
@@ -1233,13 +1251,13 @@ private:
           Call(DataType::Handle(), AllgatherOp::Get(),
                {send_read, receive_write, IntImm(DataType::Int(32), 0),
                 IntImm(DataType::Int(32), -1),
-                IntImm(DataType::Int(32), twice_ ? -1 : 0), core_id_.value()},
+                IntImm(DataType::Int(32), twice ? -1 : 0), core_id_.value()},
                {}));
 
       arith::Analyzer slot_analyzer;
       PrimExpr source_col = slot_analyzer.Simplify(
           floormod(put->src_core, IntImm(DataType::Int(32), ncols)));
-      if (twice_) {
+      if (twice) {
         ICHECK_EQ(buffer_uses_[info->a_dist.get()], 2)
             << "Two-communication guarded Put requires an A buffer used "
                "only by its writer and GEMM; use the default staged strategy";
@@ -1540,7 +1558,13 @@ FindGroupableRun(const Stmt &body,
         // The ordinary group rule assumes each GEMM only updates its C
         // stripes. Keep conditional stores and predicates ordered with
         // respect to other GEMMs until their independence can be established.
-        if (GemmPyHasFinalOut(call)) {
+        const PrimExpr &clear = call->args[9];
+        if (GemmPyHasFinalOut(call) ||
+            (SideEffect(clear) > CallEffectKind::kPure &&
+             std::any_of(consumers.begin(), consumers.end(),
+                         [&](const CallNode *other) {
+                           return ClearReadsOutput(clear, other);
+                         }))) {
           conflict = true;
           return;
         }
@@ -2142,20 +2166,29 @@ private:
       out->push_back(Evaluate(CloneWriterFromShadow(entry, /*offset=*/0)));
     }
 
-    // pass-1: the original gemm, untouched.
-    out->push_back(orig_gemm);
-
-    // restage A_dist to stripe-1.
-    if (entry.kind == ActionKind::ReissueFromShadow) {
-      out->push_back(Evaluate(CloneWriterFromShadow(entry, /*offset=*/stripe)));
-    } else {
-      // InPlace and ReissueFromSource re-issue the writer with the offset.
-      out->push_back(Evaluate(CloneWriter(entry.writer, /*offset=*/stripe)));
+    // Bind a conflicting load once, at the original call site. Both
+    // stripes must use the same scalar even if the first updates its source.
+    const PrimExpr &clear = entry.gemm->args[9];
+    const bool snapshot = ClearReadsOutput(clear, entry.gemm);
+    Var saved;
+    Stmt first = orig_gemm;
+    if (snapshot) {
+      saved = Var("gemm_clear", clear.dtype());
+      first = Evaluate(CloneGemmCallWithClearAccum(entry.gemm, saved));
     }
 
-    // pass-2: cloned GEMM with the second-stripe offsets.
-    out->push_back(Evaluate(
-        CloneGemmCallForSecondStripe(entry.gemm, target_, entry.c_dtype)));
+    Stmt restage = Evaluate(entry.kind == ActionKind::ReissueFromShadow
+                                ? CloneWriterFromShadow(entry, stripe)
+                                : CloneWriter(entry.writer, stripe));
+    Stmt second = Evaluate(CloneGemmCallForSecondStripe(
+        AsEvaluatedCall(first), target_, entry.c_dtype));
+    if (snapshot) {
+      out->push_back(LetStmt(saved, clear, SeqStmt({first, restage, second})));
+    } else {
+      out->push_back(first);
+      out->push_back(restage);
+      out->push_back(second);
+    }
 
     if (entry.restore_after) {
       EmitStripeZeroRestore(entry, out);
