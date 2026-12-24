@@ -53,16 +53,14 @@ JIT 缓存保存信号总数。Host 在每核 SuComm 控制块之后预留对齐
 调用者无需提供额外参数。信号总数为零时，设备签名不包含信号区指针。
 [信号资源测试](../codegen/test_dist_basic_opt_validate.py) · [自动回退、扩容和重复启动测试](../jit/test_multi_chip.py)
 
-**接收可见性验证。** 当前 [SUVM 信号类型](../../../../3rdparty/NPU-IR/include/npuir/Dialect/SUVM/IR/Types.td#L69) 和
-[signal_wait、signal_fetch](../../../../3rdparty/NPU-IR/include/npuir/Dialect/SUVM/IR/Ops.td#L552) 中，
-只有 increment / assign 的 wait 明确保证发送方此前在同一空间写入的数据可见。
-MEMORY 传递信号值，fetch 及 wait 后的本地读取顺序也有约束。两者都不足以单独证明接收端已看到对应的远端数据。
-当前仍允许显式使用 MEMORY 和自动回退。若使用 MEMORY 通知数据已到达，需在目标后端验证可见性。仅通知场景没有此项 payload 依赖。
+**接收可见性。** SuComm 保证同一写通道上 payload 与 MEMORY signal 的可见性顺序。
+发送端先写入 payload、再更新 MEMORY signal 时，接收端一旦观察到这次 signal 更新，对应的 payload 已经可见。
+显式指定 MEMORY 和规划器自动回退到 MEMORY 都适用这一保证。跨写通道时不能据此推断可见性顺序。
 
 [多芯片测试](../jit/test_multi_chip.py)中，`test_payload_wait_before_first_read_at_flag_boundary` 检查 32/33 成员组的信号选择及等待和读取的顺序。
 `test_dram_signal_ring_reuses_pool` 用两轮传输、两次启动和独立 ACK 检查收到的每个元素。
 `test_dram_signal_boundary_completion` 用显式 MEMORY 和 `wait_any` 检查跨 ODMA 块的两个成员、访问次数和重新启动后的状态。
-后两项需要运行时环境。单次设备运行通过也不能代替后端的可见性约定。
+后两项需要运行时环境。
 
 普通 `put` 的本地 copy、跨 row 搬运和远端发送共用拓扑规划确认的源。嵌套 signed 64 位循环的次数证明使用可验证的外层逻辑 IV 范围。
 消费式 `T.dist.wait_any` 的调用链须位于 kernel 或 `@T.macro` 中。需要按条件等待时，在显式 `if T.dist.has_pending(c)` 分支中取得成员，再将索引传给普通 Python helper。
