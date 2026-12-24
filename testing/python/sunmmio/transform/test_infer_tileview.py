@@ -241,6 +241,33 @@ def test_infer_tileview_zz_respects_execution_tile_limit(dtype, limit, expected_
     assert_scope_plan(mod, expected_tile_size=[expected_rows, 32], expected_execution_domain_axes=[0, 1])
 
 
+@pytest.mark.parametrize(("offset", "limit", "rows"), [(6, None, 2), (0, 192, 4)])
+def test_infer_tileview_respects_zz_block_height(offset, limit, rows):
+    """A 6-row tile divides 96 covered rows but would cross a 32-row block."""
+    shape = (96, 64)
+    layout = make_zz_layout(shape)
+    placement = T.placement.replicated()
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        B: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+    ):
+        with T.Kernel():
+            a = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+            b = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+            T.copy(A, a)
+            T.copy(A, b)
+            for i, j in T.Tiles([96 - offset, 64], parallel=True, max_tile_elements=limit):
+                b[i, j] = a[i + offset, j] + a[i + offset, j]
+            T.copy(b, B)
+
+    target = tvm.target.Target(SUNMMIO_TARGET_DESC)
+    with tvm.target.Target(target):
+        mod = apply_sunmmio_passes(IRModule({"main": main}), target)
+    assert_scope_plan(mod, expected_tile_size=[rows, 32], expected_execution_domain_axes=[0, 1])
+
+
 def test_infer_tileview_layout_bounded_rank1_uses_covered_extent_and_predicate():
     """A padded row-major buffer tiles its covered extent and masks logical padding."""
     N = 1000

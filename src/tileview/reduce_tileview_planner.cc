@@ -241,13 +241,10 @@ TrailingTilePattern ValidateManualSrcTilePattern(
     const Map<Buffer, Layout> &layout_map,
     const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer) {
   int src_rank = static_cast<int>(src_region->region.size());
-  auto extent_policy =
-      TileElements(manual_tv->TileShape()) > GetCapacityElems(config)
-          ? TileExtentPolicy::kReductionLayoutBounded
-          : TileExtentPolicy::kRegisterBounded;
   TrailingTilePattern pattern = ValidateManualTrailingTileView(
       src_region->buffer, manual_tv, src_rank == 1 ? 1 : 2, layout_map, config,
-      analyzer, {extent_policy, AlignmentMode::kStrict},
+      analyzer,
+      {TileExtentPolicy::kReductionLayoutBounded, AlignmentMode::kStrict},
       "Manual src TileView for Sunmmio reduction");
 
   for (size_t axis = 0; axis < pattern.tile_shape.size(); ++axis) {

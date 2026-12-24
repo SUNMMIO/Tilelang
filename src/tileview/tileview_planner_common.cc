@@ -411,16 +411,24 @@ std::vector<TrailingTilePattern> EnumerateInferredTrailingTilePatterns(
     return patterns;
   }
 
-  if (options.extent_policy == TileExtentPolicy::kTilesExecutionLayoutBounded ||
-      options.extent_policy == TileExtentPolicy::kReductionLayoutBounded) {
-    if (auto envelope =
-            GetTilesExecutionEnvelope(buffer, exec_rank, layout_map)) {
-      return EnumerateLayoutBoundedPatterns(buffer, exec_rank, config,
-                                            *envelope, options.alignment_mode);
+  // The register budget constrains the size, never the physical layout.
+  // A height of 6 divides 96 covered rows but crosses a 32-row ZZ block.
+  int capacity_elems = GetCapacityElems(config);
+  if (auto envelope =
+          GetTilesExecutionEnvelope(buffer, exec_rank, layout_map)) {
+    patterns = EnumerateLayoutBoundedPatterns(
+        buffer, exec_rank, config, *envelope, options.alignment_mode);
+    if (options.extent_policy == TileExtentPolicy::kRegisterBounded) {
+      patterns.erase(std::remove_if(patterns.begin(), patterns.end(),
+                                    [&](const TrailingTilePattern &pattern) {
+                                      return TileElements(pattern.tile_shape) >
+                                             capacity_elems;
+                                    }),
+                     patterns.end());
     }
+    return patterns;
   }
 
-  int capacity_elems = GetCapacityElems(config);
   auto steps = GetBufferContiguousSteps(buffer, layout_map);
 
   // Identify the trailing buffer dimensions (width = last, height =

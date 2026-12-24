@@ -259,13 +259,10 @@ std::vector<AccessTileCandidate> EnumerateManualCandidates(
     int exec_rank, const Map<Buffer, Layout> &layout_map,
     const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer) {
   std::vector<AccessTileCandidate> candidates;
-  auto extent_policy =
-      TileElements(manual_tv->TileShape()) > GetCapacityElems(config)
-          ? TileExtentPolicy::kTilesExecutionLayoutBounded
-          : TileExtentPolicy::kRegisterBounded;
   TrailingTilePattern pattern = ValidateManualTrailingTileView(
       buffer, manual_tv, exec_rank, layout_map, config, analyzer,
-      {extent_policy, AlignmentMode::kStrict}, "TileView inside T.Tiles");
+      {TileExtentPolicy::kTilesExecutionLayoutBounded, AlignmentMode::kStrict},
+      "TileView inside T.Tiles");
   AddCandidateFromPattern(&candidates, buffer, indices, bindings, pattern,
                           analyzer, /*strict_checks=*/true);
   return candidates;
@@ -276,12 +273,12 @@ std::vector<AccessTileCandidate> EnumerateInferredCandidates(
     const std::vector<IndexBinding> &bindings, int exec_rank,
     const Map<Buffer, Layout> &layout_map,
     const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer,
-    TileExtentPolicy extent_policy, AlignmentMode alignment_mode) {
+    AlignmentMode alignment_mode = AlignmentMode::kStrict) {
   std::vector<AccessTileCandidate> candidates;
   for (const TrailingTilePattern &pattern :
-       EnumerateInferredTrailingTilePatterns(buffer, exec_rank, layout_map,
-                                             config, analyzer,
-                                             {extent_policy, alignment_mode})) {
+       EnumerateInferredTrailingTilePatterns(
+           buffer, exec_rank, layout_map, config, analyzer,
+           {TileExtentPolicy::kTilesExecutionLayoutBounded, alignment_mode})) {
     AddCandidateFromPattern(&candidates, buffer, indices, bindings, pattern,
                             analyzer, /*strict_checks=*/false);
   }
@@ -293,7 +290,6 @@ std::vector<AccessTileCandidate> EnumerateAccessTileCandidates(
     int exec_rank, const TileViewMap &manual_tileviews,
     const Map<Buffer, Layout> &layout_map,
     const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer,
-    TileExtentPolicy extent_policy,
     AlignmentMode alignment_mode = AlignmentMode::kStrict) {
   auto manual_it = manual_tileviews.find(access.buffer->data);
   if (manual_it != manual_tileviews.end()) {
@@ -304,7 +300,7 @@ std::vector<AccessTileCandidate> EnumerateAccessTileCandidates(
 
   return EnumerateInferredCandidates(access.buffer, access.indices, bindings,
                                      exec_rank, layout_map, config, analyzer,
-                                     extent_policy, alignment_mode);
+                                     alignment_mode);
 }
 
 bool IsEligibleForAligned1DBridgeSearch(
@@ -652,8 +648,7 @@ std::optional<std::vector<AccessInfo>> AnalyzeAccessesForExecutionAxes(
     const std::vector<int> &execution_domain_axes, int exec_rank,
     const TileViewMap &manual_tileviews, const Map<Buffer, Layout> &layout_map,
     const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer,
-    TileExtentPolicy extent_policy, bool rank_reduction_search,
-    std::optional<int> cross_carrier_domain_extent,
+    bool rank_reduction_search, std::optional<int> cross_carrier_domain_extent,
     std::unordered_set<const BufferNode *> *warned_unsupported_bridge_buffers) {
   ICHECK_EQ(execution_loop_vars.size(), execution_domain_axes.size());
   ICHECK(warned_unsupported_bridge_buffers != nullptr);
@@ -692,7 +687,7 @@ std::optional<std::vector<AccessInfo>> AnalyzeAccessesForExecutionAxes(
 
     std::vector<AccessTileCandidate> candidates = EnumerateAccessTileCandidates(
         access, bindings, exec_rank, manual_tileviews, layout_map, config,
-        analyzer, extent_policy);
+        analyzer);
     auto limit_scale_padding = [&](std::vector<AccessTileCandidate> *choices) {
       if (!access.buffer->dtype.is_float8_e8m0fnu() ||
           manual_it != manual_tileviews.end())
@@ -726,7 +721,7 @@ std::optional<std::vector<AccessInfo>> AnalyzeAccessesForExecutionAxes(
     if (IsEligibleForAligned1DBridgeSearch(access, bindings, exec_rank)) {
       relaxed_candidates = EnumerateAccessTileCandidates(
           access, bindings, exec_rank, manual_tileviews, layout_map, config,
-          analyzer, extent_policy, AlignmentMode::kRelaxed);
+          analyzer, AlignmentMode::kRelaxed);
       limit_scale_padding(&relaxed_candidates);
       if (cross_carrier_domain_extent.has_value() &&
           manual_it == manual_tileviews.end()) {
@@ -1072,9 +1067,6 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
     max_tile_elements = Downcast<Integer>((*limit).second)->value;
     ICHECK_GT(max_tile_elements, 0);
   }
-  auto extent_policy = max_tile_elements > default_limit
-                           ? TileExtentPolicy::kTilesExecutionLayoutBounded
-                           : TileExtentPolicy::kRegisterBounded;
   ExecutionTileLimits limits{max_tile_elements, default_limit,
                              has_wide_manual_view};
 
@@ -1117,7 +1109,7 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
 
   auto full_rank_accesses = AnalyzeAccessesForExecutionAxes(
       accesses, loop_vars, all_domain_axes, exec_rank, manual_tileviews,
-      layout_map, tile_processor_config, &analyzer, extent_policy,
+      layout_map, tile_processor_config, &analyzer,
       /*rank_reduction_search=*/false, cross_carrier_domain_extent,
       &warned_unsupported_bridge_buffers);
   if (full_rank_accesses.has_value()) {
@@ -1145,7 +1137,6 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
       auto rank1_accesses = AnalyzeAccessesForExecutionAxes(
           accesses, rank1_loop_vars, rank1_domain_axes, /*exec_rank=*/1,
           manual_tileviews, layout_map, tile_processor_config, &analyzer,
-          extent_policy,
           /*rank_reduction_search=*/true,
           /*cross_carrier_domain_extent=*/std::nullopt,
           &warned_unsupported_bridge_buffers);
