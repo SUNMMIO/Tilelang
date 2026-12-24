@@ -72,6 +72,18 @@ def test_tiles_per_axis_hints_follow_logical_axes():
     assert "tile.loop_unroll_and_jam" not in inner.annotations
 
 
+@pytest.mark.parametrize("hint", [None, 4, (4, None), (None, 4), (None, None)])
+def test_unroll_hints_have_identical_axis_semantics(hint):
+    inner, outer = _collect_tiles_loops(_make_frontend_kernel(hint, hint))
+    expected = hint if isinstance(hint, tuple) else (hint, None)
+    for loop, factor in zip((outer, inner), expected):
+        for key in ("tile.loop_unroll", "tile.loop_unroll_and_jam"):
+            if factor is None:
+                assert key not in loop.annotations
+            else:
+                assert int(loop.annotations[key]) == factor
+
+
 @pytest.mark.parametrize("hint", [(2,), (1, 2, 4), (None, 3), (True, None)])
 def test_tiles_rejects_invalid_axis_hints(hint):
     with pytest.raises((TypeError, ValueError), match="unroll_and_jam"):

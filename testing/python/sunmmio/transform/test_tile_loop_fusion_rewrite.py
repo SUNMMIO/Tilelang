@@ -72,6 +72,8 @@ def two_consecutive_tile_scopes_kernel(
     dtype="float16",
     first_unroll=None,
     second_unroll=None,
+    first_jam=None,
+    second_jam=None,
 ):
     @T.prim_func
     def main(A: T.Tensor((block_m, block_n), dtype), B: T.Tensor((block_m, block_n), dtype)):
@@ -96,9 +98,9 @@ def two_consecutive_tile_scopes_kernel(
             )
 
             T.copy(A[0:block_m, 0:block_n], A_shared)
-            for i, j in T.Tiles([block_m, block_n], parallel=True, unroll=first_unroll):
+            for i, j in T.Tiles([block_m, block_n], parallel=True, unroll=first_unroll, unroll_and_jam=first_jam):
                 Tmp_shared[i, j] = A_shared[i, j]
-            for i, j in T.Tiles([block_m, block_n], parallel=True, unroll=second_unroll):
+            for i, j in T.Tiles([block_m, block_n], parallel=True, unroll=second_unroll, unroll_and_jam=second_jam):
                 B_shared[i, j] = Tmp_shared[i, j]
             T.copy(B_shared, B[0:block_m, 0:block_n])
 
@@ -958,6 +960,24 @@ def test_sunmmio_tile_loop_fusion_merges_unroll_hints(first_unroll, second_unrol
         assert "tile.loop_unroll" not in annotations
     else:
         assert int(annotations["tile.loop_unroll"]) == expected_unroll
+
+
+def test_fusion_merges_hints_per_axis_and_per_kind():
+    kernel = two_consecutive_tile_scopes_kernel(
+        block_m=64,
+        block_n=128,
+        first_unroll=(4, None),
+        second_unroll=(2, 4),
+        first_jam=(2, 4),
+        second_jam=(None, 2),
+    )
+    mod = apply_sunmmio_tile_loop_fusion(IRModule({"main": kernel}))
+    (outer,) = _find_scope_entry_loops(_tilelang_root_seq(mod), tile_size=[8, 32], extent=8)
+    inner = outer.body
+    assert int(outer.annotations["tile.loop_unroll"]) == 2
+    assert int(outer.annotations["tile.loop_unroll_and_jam"]) == 2
+    assert int(inner.annotations["tile.loop_unroll"]) == 4
+    assert int(inner.annotations["tile.loop_unroll_and_jam"]) == 2
 
 
 def test_sunmmio_tile_loop_fusion_rewrites_buffer_access_predicates():

@@ -73,11 +73,30 @@ def Parallel(
     return _ffi_api.Parallel(extents, annotations)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
+_TileHint = int | tuple[int | None, ...] | None
+_TILE_FACTORS = (1, 2, 4, 8, 16)
+
+
+def _tile_factors(name: str, hint: _TileHint, rank: int) -> tuple[IntImm | None, ...]:
+    """Normalize the scalar shorthand to a factor on the outermost axis."""
+    factors = hint if isinstance(hint, tuple) else (hint,) + (None,) * (rank - 1)
+    if len(factors) != rank:
+        raise ValueError(f"T.Tiles {name} requires one factor per logical axis")
+    for factor in factors:
+        if factor is None:
+            continue
+        if type(factor) is not int:
+            raise TypeError(f"T.Tiles {name} must be a static Python integer")
+        if factor not in _TILE_FACTORS:
+            raise ValueError(f"T.Tiles {name} must be one of {_TILE_FACTORS}, but got {factor}")
+    return tuple(IntImm("int32", factor) if factor is not None else None for factor in factors)
+
+
 def Tiles(
     domain: tir.Buffer | Iterable[int | tir.PrimExpr],
     parallel: bool = False,
-    unroll: int | tuple[int | None, ...] | None = None,
-    unroll_and_jam: int | tuple[int | None, ...] | None = None,
+    unroll: _TileHint = None,
+    unroll_and_jam: _TileHint = None,
     *,
     max_tile_elements: int | None = None,
 ):
@@ -103,40 +122,19 @@ def Tiles(
         Optional positive ceiling on the logical execution tile for this loop.
         Bounds inferred TileViews subject to the buffer layouts and domain.
     """
-    if isinstance(domain, tir.Buffer):
-        extents = tuple(domain.shape)
-    else:
-        extents = tuple(domain)
-
-    annotations = {
-        "tile.loop_parallel": tir.IntImm("int32", 1 if parallel else 0),
+    extents = tuple(domain.shape if isinstance(domain, tir.Buffer) else domain)
+    annotations: dict[str, Any] = {
+        "tile.loop_parallel": IntImm("int32", 1 if parallel else 0),
         "tile.domain": extents,
-        # This indicates how many passes the tile loop has gone through. init value 0
-        # after passing through the `Legalizetilesloop` pass, the value will be set to 1,
-        # and after passing through the `Tilesloop` pass, it set to 2.
-        "tile.loop_stage": tir.IntImm("int32", 0),
+        "tile.loop_stage": IntImm("int32", 0),  # Before tile loop legalization.
     }
     if max_tile_elements is not None:
         if type(max_tile_elements) is not int or not 0 < max_tile_elements < 2**63:
             raise ValueError("T.Tiles max_tile_elements must be a positive static int64")
-        annotations["tile.max_elements"] = tir.IntImm("int64", max_tile_elements)
-    supported_factors = (1, 2, 4, 8, 16)
+        annotations["tile.max_elements"] = IntImm("int64", max_tile_elements)
     for name, hint in (("unroll", unroll), ("unroll_and_jam", unroll_and_jam)):
-        if hint is None:
-            continue
-        factors = hint if isinstance(hint, tuple) else (hint,)
-        if isinstance(hint, tuple) and len(factors) != len(extents):
-            raise ValueError(f"T.Tiles {name} requires one factor per logical axis")
-        for factor in factors:
-            if factor is None:
-                continue
-            if type(factor) is not int:
-                raise TypeError(f"T.Tiles {name} must be a static Python integer")
-            if factor not in supported_factors:
-                raise ValueError(f"T.Tiles {name} must be one of {supported_factors}, but got {factor}")
-        annotations[f"tile.loop_{name}"] = (
-            tuple(tir.IntImm("int32", factor or 0) for factor in factors) if isinstance(hint, tuple) else tir.IntImm("int32", hint)
-        )
+        if hint is not None:
+            annotations[f"tile.loop_{name}"] = _tile_factors(name, hint, len(extents))
     return _ffi_api.Tiles(extents, annotations)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
