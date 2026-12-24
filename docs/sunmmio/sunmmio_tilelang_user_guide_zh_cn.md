@@ -675,7 +675,7 @@ T.annotate_tileview({buffer: (tile_shape, index_map)})
 **`T.alloc_shared`**
 
 ```python
-T.alloc_shared(shape, dtype, scope="shared.dyn")
+T.alloc_shared(shape, dtype, scope="shared.dyn", bank=None, *, reuse_group=None)
 ```
 
 `T.alloc_shared` 申请 core 内片上 SRAM buffer。
@@ -692,6 +692,55 @@ T.alloc_shared(shape, dtype, scope="shared.dyn")
 - `shared.rsram`：结果操作数、中间结果、Vector Core 处理数据。
 
 普通 GEMM 代码可以先使用默认 shared buffer；需要明确绑定硬件路径时再显式写 scope。
+
+**手排 SRAM 复用**
+
+`bank` 指定 ASRAM 或 WSRAM 的物理 bank。对流水版本化的 buffer，
+它指定逻辑迭代 0 使用的 bank。`reuse_group` 指定同一 bank 内共享零偏移基址的面板。
+以下示例仅展示两次 GEMM 的权重声明，省略搬运和计算。
+
+```python
+upgate_panel = T.alloc_shared(
+    (128 * T.mesh_nrows(), 640), T.bfloat16,
+    scope="shared.wsram", bank="ping", reuse_group="weight",
+)
+down_panel = T.alloc_shared(
+    (320 * T.mesh_nrows(), 224), T.bfloat16,
+    scope="shared.wsram", bank="ping", reuse_group="weight",
+)
+```
+
+分组键为（设备函数、存储作用域、最终物理 bank、组名）。同一个设备函数内允许跨
+`T.block` 使用同一组名。流水拆分出的 ping 和 pong 各自独立分组。以 4×4 mesh 为例，
+这两个稠密权重面板分别占 640 KiB 和 560 KiB，复用计划需要 640 KiB。
+物理布局占用最大的成员提供底层存储类型，大小相同时选择先声明的成员。
+
+第一版要求非空白组名、显式 bank 和静态 BF16 面板。切换成员后，再读原面板前必须完整重填。
+同步能等到在途访问结束，无法恢复被覆盖的数据。规划器检查整块传输和规则全网格
+all-gather。无法确认当前数据归属时，读取会报错。硬件单元同步会考虑组内别名。
+
+可在 `OptimizeForTarget` 之后检查设备 TIR。每个成员保留原有逻辑形状和布局，
+`Allocate` 携带 `tl.sunmmio_reuse_group_id`、`tl.sunmmio_reuse_bytes`
+和 `tl.sunmmio_reuse_backing`。Codegen 在设备函数入口为每组创建一个
+`suvm.alloc`，每个成员用 `suvm.reinterpret_cast` 直接引用该分配。
+起点是源布局的全零逻辑坐标，视图保留各自的形状和布局，无需额外搬运。
+即使最大的成员在另一个 block 中较晚声明，所有视图也都能访问底层分配。
+省略 `reuse_group` 时沿用原有分配路径。
+
+本功能依赖支持 [`suvm.reinterpret_cast`](https://github.com/SUNMMIO/NPU-IR/pull/455)
+的 NPU-IR。切换子模块版本后需要一起重建 TileLang 和 NPU-IR 工具。
+
+下方命令中的 SwiGLU 测例
+在两段流水之间复用 `x_panel` 和 `mid_panel` 所占的 ASRAM，同时复用上面的权重面板。
+每轮都要先用完 `x_panel`，再完整写入 `mid_panel`。下一轮读取 `x_panel` 前，
+需要重新执行输入的 all-gather。若要提前预取下一轮输入，请为仍在使用的中间结果保留独立空间。
+
+在仓库根目录运行以下命令，可检查 Greedy 和 ILP 两种调度生成的 LLVM IR 中各 bank 的分配大小。
+安装 SunMMIO 工具链、sunsim 和 gem5 后，去掉 `-m` 筛选条件可同时验证数值结果。
+
+```bash
+python -m pytest -q testing/python/sunmmio/pipeline/test_sunmmio_mlp_reuse.py -m "not sunmmio_closed_runtime"
+```
 
 **`T.clear`**
 
