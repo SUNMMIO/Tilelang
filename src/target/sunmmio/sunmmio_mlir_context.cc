@@ -41,10 +41,6 @@ SunmmioMlirContext::SyncUnitMask SunmmioMlirContext::PendingSyncUnits() const {
   return units;
 }
 
-bool SunmmioMlirContext::HasPendingSyncUnits(SyncUnitMask units) const {
-  return (PendingSyncUnits() & units) != kNoSyncUnits;
-}
-
 void SunmmioMlirContext::CompletePendingSyncUnits(SyncUnitMask units) {
   for (auto it = pending_sync_state.operations.begin();
        it != pending_sync_state.operations.end();) {
@@ -102,7 +98,8 @@ void SunmmioMlirContext::SubmitPreparedMcasts(mlir::Location loc) {
         prepared.config.getDefiningOp<mlir::suvm::MulticastConfigOp>();
     ICHECK(config && llvm::succeeded(config.verify()))
         << "tl.broadcast_ generated an invalid SUVM config";
-    auto *scope = config->getParentWithTrait<mlir::OpTrait::IsIsolatedFromAbove>();
+    auto *scope =
+        config->getParentWithTrait<mlir::OpTrait::IsIsolatedFromAbove>();
     ICHECK(scope) << "tl.broadcast_ requires an enclosing isolated scope";
     mlir::ModuleAnalysisManager analyses(scope, nullptr);
     ICHECK(llvm::succeeded(config.verifyWithDeviceArch(

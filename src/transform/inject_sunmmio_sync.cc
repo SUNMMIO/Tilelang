@@ -603,6 +603,16 @@ bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
     return false;
   }
 
+  // SUVM conservatively aliases a shifted multicast source with a write
+  // through the original RSRAM memtensor, even across separate stage indices.
+  // Complete the link before the write.
+  if ((lhs.units & (kSunmmioSyncHlink | kSunmmioSyncVlink)) && !lhs.write &&
+      rhs.write && IsRsramBuffer(lhs.buffer) &&
+      lhs.extra_byte_offset.defined() &&
+      !analyzer->CanProveEqual(lhs.extra_byte_offset, 0)) {
+    return true;
+  }
+
   BufferRegion left_region(lhs.buffer, lhs.region);
   BufferRegion right_region(rhs.buffer, rhs.region);
   std::optional<SunmmioPhysicalRegion> left_physical =

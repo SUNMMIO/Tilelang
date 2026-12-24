@@ -375,7 +375,8 @@ def test_comm_broadcast_kernel_codegen_validates_with_npuir_opt(tmp_path):
         src,
         tmp_path,
         mlir_filename="comm_broadcast_kernel_scheduled_suvm.mlir",
-        opt_args=("--verify-each", "--suvm-schedule-odma-config"),
+        # Mirror the NPU-IR pipeline: the ODMA scheduler consumes element offsets.
+        opt_args=("--verify-each", "--suvm-convert-partitioned-tile-views", "--suvm-schedule-odma-config"),
     ).stdout
     scheduled_lines = scheduled.splitlines()
     scheduled_config = next(i for i, line in enumerate(scheduled_lines) if "suvm.mcast.config" in line)
