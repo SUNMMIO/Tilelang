@@ -135,6 +135,23 @@ public:
   }
 
 private:
+  Stmt VisitStmt(const Stmt &stmt) final {
+    // A write in a branch or a possibly empty loop need not reach a later
+    // GEMM. A syntactically complete copy alone does not prove that it does.
+    if (InInfoCollectionPhase() && !final_outputs_.empty() &&
+        !conditional_write_) {
+      const auto *block = stmt.as<BlockRealizeNode>();
+      if (stmt.as<IfThenElseNode>() || stmt.as<WhileNode>() ||
+          stmt.as<ForNode>() || (block && !is_one(block->predicate))) {
+        conditional_write_ = true;
+        Stmt result = IRMutatorWithAnalyzer::VisitStmt(stmt);
+        conditional_write_ = false;
+        return result;
+      }
+    }
+    return IRMutatorWithAnalyzer::VisitStmt(stmt);
+  }
+
   Stmt VisitStmt_(const LetStmtNode *op) final {
     if (IsMXFieldHandle(op->value) || HasMXShapePlaceholder(op->value)) {
       // Scope inference revisits the body while replacing allocation handles.
@@ -356,9 +373,11 @@ private:
       }
       // Changing operand banks must stage from the live value. The recorded
       // copy source can have been overwritten or belong to a later copy.
-      // A different view can also hide the writer from GEMM legalization.
+      // Without a preceding copy to this exact view, the writer may be
+      // missing or hidden behind an alias.
       if (auto out = final_outputs_.Get(buffer->data);
-          out && (conflict || !buffer.same_as(out.value()))) {
+          out && (conflict || !buffer.same_as(out.value()) ||
+                  !buffer_source_map_.count(buffer))) {
         PinFinalOutputToRsram(buffer);
       }
       return;
@@ -656,6 +675,22 @@ private:
     return store;
   }
 
+  // BF16 ASRAM legalization replays a single writer for the second stripe.
+  // A full, unconditional overwrite replaces the previous definition.
+  // Otherwise preserve the assembled value in RSRAM.
+  bool CanReplayFinalOutputCopy(const CopyNode *copy) const {
+    if (conditional_write_) {
+      return false;
+    }
+    const auto &shape = copy->dst->shape;
+    return std::equal(copy->dst_range.begin(), copy->dst_range.end(),
+                      shape.begin(), shape.end(),
+                      [&](const Range &range, const PrimExpr &extent) {
+                        return analyzer_->CanProveEqual(range->min, 0) &&
+                               analyzer_->CanProveEqual(range->extent, extent);
+                      });
+  }
+
   PrimExpr VisitExpr_(const CallNode *op) final {
     if (InInfoCollectionPhase()) {
       if (op->op.same_as(Op::Get("tl.tileop.comm_allgather"))) {
@@ -673,8 +708,9 @@ private:
         if (dst->buffer.scope() == "shared" ||
             dst->buffer.scope() == "shared.dyn") {
           gather_destinations_.insert(dst->buffer);
-          if (forward_from_dst)
+          if (forward_from_dst || final_outputs_.count(dst->buffer->data)) {
             copy_source_buffers_.insert(dst->buffer);
+          }
           buffers_to_infer.insert(dst->buffer);
         }
         for (const Range &range : dst->region) {
@@ -690,7 +726,8 @@ private:
         if (copy->dst.defined() && copy->src.defined() &&
             copy->dst.scope() != "global") {
           if (auto out = final_outputs_.Get(copy->dst->data);
-              out && !copy->dst.same_as(out.value())) {
+              out && (!copy->dst.same_as(out.value()) ||
+                      !CanReplayFinalOutputCopy(copy))) {
             PinFinalOutputToRsram(copy->dst);
           }
           buffer_source_map_[copy->dst] =
@@ -827,6 +864,7 @@ private:
       copy_source_buffers_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> gemm_operand_vars_;
   Map<Var, Buffer> final_outputs_;
+  bool conditional_write_ = false;
 
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       gather_destinations_;

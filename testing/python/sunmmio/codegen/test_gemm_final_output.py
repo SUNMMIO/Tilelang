@@ -190,7 +190,7 @@ def gemm_reuses_final_output(reuse, write_final_out=True):
         B: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
         Output: T.MeshTensor(shape, placement, T.float32, layout=layout),
     ):
-        with T.Kernel(T.mesh_ncores()):
+        with T.Kernel(T.mesh_ncores()) as cid:
             reused = T.alloc_shared(shape, T.bfloat16)
             activation = T.alloc_shared(shape, T.bfloat16)
             weight = T.alloc_shared(shape, T.bfloat16)
@@ -204,6 +204,14 @@ def gemm_reuses_final_output(reuse, write_final_out=True):
             elif reuse == "copy-view":
                 dst = T.decl_buffer(shape, T.bfloat16, data=reused.data, scope="shared")
                 T.copy(A, dst)
+            elif reuse == "split-init":
+                T.copy(A[:16, :], reused[:16, :])
+                T.copy(B[16:, :], reused[16:, :])
+            elif reuse == "branch-init":
+                if cid % 2 == 0:
+                    T.copy(A, reused)
+                else:
+                    T.copy(B, reused)
             else:
                 T.copy(A, reused)
             T.copy(A, activation)
@@ -226,7 +234,15 @@ def gemm_reuses_final_output(reuse, write_final_out=True):
             elif reuse == "buffer-view":
                 view = T.decl_buffer(shape, T.bfloat16, data=reused.data, scope="shared")
                 T.gemm(view, weight, result, clear_accum=True)
+            elif reuse == "conditional-update":
+                if cid % 2 == 1:
+                    T.copy(B, reused)
+                T.gemm(reused, weight, result, clear_accum=True)
             else:
+                if reuse == "partial-update":
+                    T.copy(B[16:, :], reused[16:, :])
+                elif reuse == "full-update":
+                    T.copy(B, reused)
                 T.gemm(reused, weight, result, clear_accum=True)
             T.copy(result, Output)
 
@@ -259,8 +275,9 @@ def test_gemm_infers_rsram_for_reused_final_output(tmp_path, mode, reuse):
         assert re.search(r"^\s*suvm\.sync [^\n]*\btc\b", src[final.end() : after.start()], re.M)
 
 
-def test_disabled_final_output_preserves_activation_scope(tmp_path):
-    src = _lower_to_llvm(gemm_reuses_final_output("same-buffer", write_final_out=False), tmp_path)
+@pytest.mark.parametrize("reuse", ["same-buffer", "full-update"])
+def test_disabled_final_output_preserves_activation_scope(tmp_path, reuse):
+    src = _lower_to_llvm(gemm_reuses_final_output(reuse, write_final_out=False), tmp_path)
     storage = _view_storage(src)
     mmas = list(MMA.finditer(src))
     assert len(mmas) == 6
@@ -269,19 +286,23 @@ def test_disabled_final_output_preserves_activation_scope(tmp_path):
     assert storage[mmas[0].group(2)] != storage[mmas[2].group(2)]
 
 
-# A is all ones, B is all twos. A disabled writeback leaves the initial A
-# intact, including when the last GEMM consumes it as the right operand.
-DISABLED_REUSE_RESULTS = {
+# A is all ones, B is all twos. The base value applies to rows/cores
+# that have not been updated with B.
+DISABLED_REUSE_BASE_VALUES = {
     "overwrite-source": 32,
     "later-write": 32,
     "buffer-view": 64,
     "copy-view": 64,
     "tile-read": 33,
     "tile-write": 128,
+    "split-init": 64,
+    "partial-update": 64,
+    "branch-init": 64,
+    "conditional-update": 64,
 }
 
 
-@pytest.mark.parametrize("reuse", DISABLED_REUSE_RESULTS)
+@pytest.mark.parametrize("reuse", DISABLED_REUSE_BASE_VALUES)
 def test_disabled_final_output_preserves_live_storage(tmp_path, reuse):
     src = _lower_to_llvm(gemm_reuses_final_output(reuse, write_final_out=False), tmp_path)
     storage = _view_storage(src)
@@ -295,7 +316,7 @@ def test_disabled_final_output_preserves_live_storage(tmp_path, reuse):
         return storage[copies[-1].group(1)]
 
     # The original copy source may have changed. Both roles must consume
-    # the same live allocation, with no intervening DMA overwriting it.
+    # the same live allocation, including any explicit updates to it.
     live = staging_source(mmas[0], 2)
     if reuse == "tile-read":
         loads = re.findall(r"suvm\.tile\.load (%\w+) ", src[mmas[-1].end() :])
@@ -303,12 +324,15 @@ def test_disabled_final_output_preserves_live_storage(tmp_path, reuse):
     else:
         operand = 3 if reuse in ("overwrite-source", "later-write") else 2
         assert staging_source(mmas[4], operand) == live
-        assert not any(storage[c.group(2)] == live for c in COPY.finditer(src, mmas[0].end(), mmas[4].start()))
+        updates = [c for c in COPY.finditer(src, mmas[0].end(), mmas[4].start()) if storage[c.group(2)] == live]
+        assert len(updates) == int(reuse in ("partial-update", "conditional-update"))
+        if reuse == "split-init":
+            assert sum(storage[c.group(2)] == live for c in COPY.finditer(src, 0, mmas[0].start())) == 2
 
 
 @pytest.mark.sunmmio_closed_runtime
-@pytest.mark.parametrize("reuse, expected", DISABLED_REUSE_RESULTS.items())
-def test_disabled_final_output_values(tmp_path, reuse, expected):
+@pytest.mark.parametrize("reuse, base_value", [*DISABLED_REUSE_BASE_VALUES.items(), ("same-buffer", 64), ("full-update", 128)])
+def test_disabled_final_output_values(tmp_path, reuse, base_value):
     import numpy as np
     import sunsim
     from ml_dtypes import bfloat16
@@ -327,6 +351,11 @@ def test_disabled_final_output_values(tmp_path, reuse, expected):
     assert result.exit_code == 0
     output = program.adapter.abi.device_param_names.index("Output")
     for core in range(16):
+        expected = np.full(shape, base_value, dtype=np.float32)
+        if reuse in ("split-init", "partial-update"):
+            expected[16:, :] = 128
+        elif reuse in ("branch-init", "conditional-update") and core % 2 == 1:
+            expected[:, :] = 128
         values = np.fromfile(tmp_path / "outputs" / f"arg{output}" / f"core{core}.dat", np.float32).reshape(shape)
         np.testing.assert_array_equal(values, expected)
 
