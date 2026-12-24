@@ -10,6 +10,7 @@
 #include "common/ast_traverser.h"
 #include "common/loop_fusion_utils.h"
 #include "common/remap_buffer_rewriter.h"
+#include "common/sunmmio_alloc_metadata.h"
 #include "common/sunmmio_pipeline_utils.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "tir/transforms/ir_utils.h"
@@ -125,7 +126,7 @@ public:
     }
 
     substituter.RewriteFunctionLayoutAttrs(f);
-    substituter.RecordDefaultPingPongAttrs(f);
+    substituter.RewriteFunctionAllocationAttrs(f);
 
     f.CopyOnWrite()->body =
         RemapBufferRewriter::Substitute(f->body, substituter.buffer_remap_);
@@ -134,34 +135,22 @@ public:
   }
 
 private:
-  void RecordDefaultPingPongAttrs(PrimFunc &f) {
+  void RewriteFunctionAllocationAttrs(PrimFunc &f) {
     if (buffer_remap_.empty()) {
       return;
     }
 
-    Map<Var, String> alloc_ping_pong;
-    if (auto existing =
-            f->GetAttr<Map<Var, String>>(tl::attr::kSunmmioAllocPingPong)) {
-      for (const auto &[var, bank] : existing.value()) {
-        alloc_ping_pong.Set(var_remap_.count(var) ? var_remap_[var] : var,
-                            bank);
+    for (const char *key :
+         {attr::kSunmmioAllocPingPong, attr::kSunmmioAllocReuseGroup}) {
+      auto values = f->GetAttr<Map<Var, String>>(key);
+      bool banks = key == attr::kSunmmioAllocPingPong;
+      if (values || (banks && !bank_peer_buffers_.empty())) {
+        auto remapped = RemapSunmmioAllocationMap(
+            values.value_or(Map<Var, String>()), var_remap_, bank_peer_buffers_,
+            banks, /*record_all_banks=*/banks);
+        f = WithAttr(std::move(f), key, remapped);
       }
     }
-    for (const auto &[buffer, remapped] : buffer_remap_) {
-      auto peer_it = bank_peer_buffers_.find(buffer.get());
-      if (peer_it == bank_peer_buffers_.end()) {
-        continue;
-      }
-      alloc_ping_pong.Set(remapped->data, String("ping"));
-      alloc_ping_pong.Set(peer_it->second->data, String("pong"));
-    }
-
-    if (alloc_ping_pong.empty()) {
-      return;
-    }
-
-    f = WithAttr(std::move(f), tl::attr::kSunmmioAllocPingPong,
-                 alloc_ping_pong);
   }
 
   void RewriteFunctionLayoutAttrs(PrimFunc &f) {
@@ -515,32 +504,14 @@ private:
       block.CopyOnWrite()->annotations.Set(attr::kTileViewMap, new_map);
     }
 
-    if (block->annotations.count(attr::kSunmmioAllocPingPong)) {
-      auto map = block->annotations.Get(attr::kSunmmioAllocPingPong)
-                     ->as<Map<Var, String>>()
-                     .value();
-      Map<Var, String> new_map;
-      for (const auto &[var, bank] : map) {
-        auto buffer_it = buffer_data_to_buffer_.find(var);
-        if (buffer_it == buffer_data_to_buffer_.end()) {
-          new_map.Set(var_remap_.count(var) ? var_remap_[var] : var, bank);
-          continue;
-        }
-        const Buffer &buffer = (*buffer_it).second;
-        auto remap_it = buffer_remap_.find(buffer);
-        auto peer_it = bank_peer_buffers_.find(buffer.get());
-        if (remap_it == buffer_remap_.end() ||
-            peer_it == bank_peer_buffers_.end()) {
-          new_map.Set(
-              remap_it == buffer_remap_.end() ? var : (*remap_it).second->data,
-              bank);
-          continue;
-        }
-        new_map.Set((*remap_it).second->data, String("ping"));
-        new_map.Set(peer_it->second->data, String("pong"));
+    for (const char *key :
+         {attr::kSunmmioAllocPingPong, attr::kSunmmioAllocReuseGroup}) {
+      if (auto values = block->annotations.Get(key)) {
+        auto remapped = RemapSunmmioAllocationMap(
+            Downcast<Map<Var, String>>(values.value()), var_remap_,
+            bank_peer_buffers_, key == attr::kSunmmioAllocPingPong);
+        block.CopyOnWrite()->annotations.Set(key, remapped);
       }
-      block.CopyOnWrite()->annotations.Set(attr::kSunmmioAllocPingPong,
-                                           new_map);
     }
 
     block.CopyOnWrite()->reads.MutateByApply(

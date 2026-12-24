@@ -361,9 +361,9 @@ SubstituteAnnotations(const Map<String, ffi::Any> &annotations,
                       arith::Analyzer *analyzer) {
   Map<String, ffi::Any> result;
   for (const auto &[key, value] : annotations) {
-    // Buffer Vars and string bank names do not contain mesh symbols. Avoid
-    // treating this type-erased map as a generic annotation map.
-    if (key == tl::attr::kSunmmioAllocPingPong) {
+    // Both maps contain buffer Vars and strings, never mesh symbols.
+    if (key == tl::attr::kSunmmioAllocPingPong ||
+        key == tl::attr::kSunmmioAllocReuseGroup) {
       result.Set(key, value);
     } else {
       result.Set(key, SubstituteAnnotationValue(value, vmap, analyzer));

@@ -19,6 +19,7 @@
 
 #include "../layout/utils.h"
 #include "../op/builtin.h"
+#include "../op/comm.h"
 #include "../op/copy.h"
 #include "../op/parallel.h"
 #include "../op/region.h"
@@ -220,18 +221,16 @@ private:
   }
 
   void RewriteBlockAnnotations(Block *block_ptr) {
-    if ((*block_ptr)->annotations.count(attr::kSunmmioAllocPingPong)) {
-      auto map = (*block_ptr)
-                     ->annotations.Get(attr::kSunmmioAllocPingPong)
-                     ->as<Map<Var, String>>()
-                     .value();
-      Map<Var, String> new_map;
-      for (const auto &[var, bank] : map) {
-        new_map.Set(var_remap_.count(var) ? var_remap_[var] : var, bank);
+    for (const char *key :
+         {attr::kSunmmioAllocPingPong, attr::kSunmmioAllocReuseGroup}) {
+      if (auto annotation = (*block_ptr)->annotations.Get(key)) {
+        auto map = Downcast<Map<Var, String>>(annotation.value());
+        Map<Var, String> new_map;
+        for (const auto &[var, value] : map) {
+          new_map.Set(var_remap_.count(var) ? var_remap_[var] : var, value);
+        }
+        (*block_ptr).CopyOnWrite()->annotations.Set(key, new_map);
       }
-      (*block_ptr)
-          .CopyOnWrite()
-          ->annotations.Set(attr::kSunmmioAllocPingPong, new_map);
     }
 
     if ((*block_ptr)->annotations.count(attr::kLayoutMap)) {
@@ -606,6 +605,24 @@ private:
 
   PrimExpr VisitExpr_(const CallNode *op) final {
     if (InInfoCollectionPhase()) {
+      if (op->op.same_as(AllgatherOp::Get())) {
+        // The destination region describes a write. Its address marker must
+        // not be diagnosed as a scalar read of an explicit A/W panel.
+        VisitExpr(op->args[0]);
+        BufferRegion dst = NormalizeToBufferRegion(op->args[1]);
+        if (dst->buffer.scope() == "shared" ||
+            dst->buffer.scope() == "shared.dyn") {
+          buffers_to_infer.insert(dst->buffer);
+        }
+        for (const auto &range : dst->region) {
+          VisitExpr(range->min);
+          VisitExpr(range->extent);
+        }
+        for (size_t i = 2; i < op->args.size(); ++i) {
+          VisitExpr(op->args[i]);
+        }
+        return ffi::GetRef<Call>(op);
+      }
       auto tile_op = ParseOperator(tvm::ffi::GetRef<Call>(op));
       if (auto *copy = tile_op.as<CopyNode>()) {
         if (copy->dst.defined() && copy->src.defined() &&

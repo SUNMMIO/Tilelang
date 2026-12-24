@@ -55,6 +55,10 @@ public:
             tl::attr::kSunmmioAllocPingPong)) {
       lower.alloc_ping_pong_map_ = existing.value();
     }
+    if (auto existing = fptr->attrs.GetAttr<Map<Var, String>>(
+            tl::attr::kSunmmioAllocReuseGroup)) {
+      lower.alloc_reuse_groups_ = existing.value();
+    }
     lower.storage_align_ = CollectStorageAlignAnnotation(fptr->body);
     fptr->body = lower(std::move(fptr->body));
     if (!lower.local_var_init_map_.empty()) {
@@ -118,6 +122,12 @@ private:
       if (reduce_temp_it != reduce_register_temp_role_map_.end()) {
         allocate_annotations.Set(tl::attr::kSunmmioReduceRegisterTemp,
                                  (*reduce_temp_it).second);
+      }
+      if (auto group = alloc_reuse_groups_.Get(buffer->data)) {
+        ICHECK(allocate_annotations.count(tl::attr::kSunmmioAllocPingPong))
+            << "reuse_group requires explicit bank for " << buffer->name;
+        allocate_annotations.Set(tl::attr::kSunmmioAllocReuseGroup,
+                                 group.value());
       }
       body = Allocate(buffer->data, buffer->dtype, allocation_shape,
                       const_true(), std::move(body), allocate_annotations);
@@ -286,23 +296,25 @@ private:
         for (const auto &pair : roles.value()) {
           reduce_register_temp_role_map_.Set(pair.first, pair.second);
         }
-      } else if (key == tl::attr::kSunmmioAllocPingPong) {
-        ICHECK(is_block)
-            << "`" << tl::attr::kSunmmioAllocPingPong
-            << "` is only supported as a per-buffer block annotation";
-        auto banks = kv.second.try_cast<Map<Var, String>>();
-        ICHECK(banks.has_value())
-            << "Expected `" << tl::attr::kSunmmioAllocPingPong
-            << "` to be Map<Var, String>, but got " << kv.second.GetTypeKey();
-        for (const auto &pair : banks.value()) {
-          ICHECK(pair.second == "ping" || pair.second == "pong")
-              << "Invalid SunMMIO SRAM bank `" << pair.second << "`";
-          auto existing = alloc_ping_pong_map_.find(pair.first);
-          ICHECK(existing == alloc_ping_pong_map_.end() ||
-                 (*existing).second == pair.second)
-              << "Conflicting SunMMIO SRAM banks for allocation `"
-              << pair.first->name_hint << "`";
-          alloc_ping_pong_map_.Set(pair.first, pair.second);
+      } else if (key == tl::attr::kSunmmioAllocPingPong ||
+                 key == tl::attr::kSunmmioAllocReuseGroup) {
+        ICHECK(is_block) << key << " requires a per-buffer block annotation";
+        auto entries = kv.second.try_cast<Map<Var, String>>();
+        ICHECK(entries.has_value())
+            << "Expected " << key << " to be Map<Var, String>";
+        bool is_bank = key == tl::attr::kSunmmioAllocPingPong;
+        auto &values = is_bank ? alloc_ping_pong_map_ : alloc_reuse_groups_;
+        for (const auto &[var, value] : entries.value()) {
+          if (is_bank) {
+            ICHECK(value == "ping" || value == "pong")
+                << "Invalid SunMMIO SRAM bank `" << value << "`";
+          }
+          auto existing = values.Get(var);
+          ICHECK(!existing || existing.value() == value)
+              << "Conflicting SunMMIO "
+              << (is_bank ? "SRAM banks" : "reuse groups")
+              << " for allocation `" << var->name_hint << "`";
+          values.Set(var, value);
         }
       } else if (!is_block) {
         // the loop annotation is preserved
@@ -343,6 +355,7 @@ private:
 
   /*! \brief SunMMIO alloc ping-pong attrs collected from function attrs. */
   Map<Var, String> alloc_ping_pong_map_;
+  Map<Var, String> alloc_reuse_groups_;
 
   /*! \brief SunMMIO reduction role transferred to Allocate annotations. */
   Map<Var, Integer> reduce_register_temp_role_map_;

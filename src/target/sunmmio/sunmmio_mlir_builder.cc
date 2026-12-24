@@ -162,6 +162,13 @@ SunMMIOValue SuvmSunmmioBuilder::Alloc(
                         dtype, std::move(ping_pong));
 }
 
+SunMMIOValue
+SuvmSunmmioBuilder::ReinterpretAtOrigin(const std::string &result_name,
+                                        const SunMMIOValue &storage,
+                                        const SunMMIOType &view_type) {
+  return memory_->ReinterpretAtOrigin(result_name, storage, view_type);
+}
+
 SunMMIOValue SuvmSunmmioBuilder::Load(const std::string &result_name,
                                       const std::string &buffer_handle,
                                       const std::vector<SunMMIOValue> &indices,

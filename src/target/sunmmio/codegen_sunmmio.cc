@@ -270,6 +270,7 @@ class DeclBufferCollector final : public tir::StmtExprVisitor {
 public:
   std::unordered_map<const tir::VarNode *, tir::Buffer> buffer_data_to_buffer;
   std::unordered_map<const tir::VarNode *, int> reduce_register_temp_roles;
+  std::vector<const tir::AllocateNode *> reuse_backings;
 
 private:
   void VisitExpr_(const tir::CallNode *op) final {
@@ -284,6 +285,15 @@ private:
   }
 
   void VisitStmt_(const tir::AllocateNode *op) final {
+    if (op->annotations.count(tl::attr::kSunmmioAllocReuseGroup)) {
+      auto backing = op->annotations.Get(tl::attr::kSunmmioReuseBacking);
+      ICHECK(backing && op->annotations.count(tl::attr::kSunmmioReuseGroupId))
+          << "Missing storage plan for " << op->buffer_var
+          << ". Run ResolveSunmmioReuseGroups before synchronization";
+      if (Downcast<Bool>(backing.value())) {
+        reuse_backings.push_back(op);
+      }
+    }
     auto role_attr = op->annotations.Get(tl::attr::kSunmmioReduceRegisterTemp);
     if (role_attr) {
       const auto *role = role_attr.value().as<IntImmNode>();
@@ -955,11 +965,13 @@ void CodeGenTileLangSunMMIO::CollectExpectedCoverage(const tir::PrimFunc &f) {
   }
 }
 
-void CodeGenTileLangSunMMIO::CollectDeclBuffers(const tir::Stmt &stmt) {
+std::vector<const tir::AllocateNode *>
+CodeGenTileLangSunMMIO::CollectDeclBuffers(const tir::Stmt &stmt) {
   DeclBufferCollector collector;
   collector(stmt);
   buffer_data_to_buffer_ = std::move(collector.buffer_data_to_buffer);
   reduce_register_temp_roles_ = std::move(collector.reduce_register_temp_roles);
+  return std::move(collector.reuse_backings);
 }
 
 bool CodeGenTileLangSunMMIO::IsSunmmioReduceRegisterTempBuffer(
@@ -1121,7 +1133,7 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
   ICHECK(builder_) << "CodeGenTileLangSunMMIO builder is not initialized";
   CopyRegionAlignmentVerifier()(f->body);
   CollectExpectedCoverage(f);
-  CollectDeclBuffers(f->body);
+  auto reuse_backings = CollectDeclBuffers(f->body);
 
   SunMMIOBuilder::TirLayoutMap layout_map;
   SunMMIOBuilder::TirLayoutMap global_layout_map;
@@ -1169,6 +1181,23 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
   builder_->BeginFunction(gvar->name_hint, args);
   for (const PendingExternalBuffer &pending : pending_external_buffers) {
     BindExternalBufferLayout(pending);
+  }
+  // A larger backing panel can be declared later or in a sibling block.
+  // Emit each static root at function entry so it dominates all logical views.
+  reuse_roots_.clear();
+  for (const auto *op : reuse_backings) {
+    auto id =
+        Downcast<Integer>(op->annotations.at(tl::attr::kSunmmioReuseGroupId))
+            .IntValue();
+    auto bank =
+        Downcast<String>(op->annotations.at(tl::attr::kSunmmioAllocPingPong));
+    const auto &buffer = buffer_data_to_buffer_.at(op->buffer_var.get());
+    auto storage =
+        builder_->Alloc(NewValueName(), MapBufferType(buffer), {},
+                        buffer.scope(), buffer->dtype, std::string(bank));
+    bool inserted = reuse_roots_.emplace(id, std::move(storage)).second;
+    ICHECK(inserted) << "Multiple backing allocations for SRAM reuse group "
+                     << id;
   }
   VisitStmtTracked(f->body);
   builder_->EmitReturn();
@@ -1476,9 +1505,18 @@ void CodeGenTileLangSunMMIO::EmitAlloc(
         static_cast<std::string>(Downcast<ffi::String>((*ping_pong_it).second));
   }
 
-  SunMMIOValue alloc =
-      builder_->Alloc(NewValueName(), memtensor_type, dyn_extents, scope_hint,
-                      buffer->dtype, std::move(ping_pong));
+  SunMMIOValue alloc;
+  if (auto group = annotations.Get(tl::attr::kSunmmioReuseGroupId)) {
+    auto id = Downcast<Integer>(group.value()).IntValue();
+    auto root = reuse_roots_.find(id);
+    ICHECK(root != reuse_roots_.end())
+        << "Missing backing allocation for SRAM reuse group " << id;
+    alloc = builder_->ReinterpretAtOrigin(NewValueName(), root->second,
+                                          memtensor_type);
+  } else {
+    alloc = builder_->Alloc(NewValueName(), memtensor_type, dyn_extents,
+                            scope_hint, buffer->dtype, std::move(ping_pong));
+  }
   BindVar(buffer->data, alloc);
 
   auto it = buffer_registry_.find(buffer.get());

@@ -249,6 +249,11 @@ file(GLOB TILE_LANG_SRCS
   src/target/intrin_rule*.cc
 )
 
+# The reuse planner queries the embedded NPU-IR SDK for bank capacities.
+if(NOT USE_SUNMMIO)
+  list(REMOVE_ITEM TILE_LANG_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/transform/resolve_sunmmio_reuse_groups.cc")
+endif()
+
 # The ILP passes and their solver are part of the Sunmmio backend. Keep them out
 # of backend-disabled builds so a regular TileLang build does not require HiGHS.
 set(TILELANG_SUNMMIO_ILP_SRCS
