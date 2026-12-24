@@ -675,7 +675,7 @@ Use this API when the access pattern in `T.Tiles` is complex, or when a stable t
 **`T.alloc_shared`**
 
 ```python
-T.alloc_shared(shape, dtype, scope="shared.dyn")
+T.alloc_shared(shape, dtype, scope="shared.dyn", bank=None, *, reuse_group=None)
 ```
 
 `T.alloc_shared` allocates an on-chip SRAM buffer inside a core.
@@ -692,6 +692,64 @@ Common scopes:
 - `shared.rsram`: result operand, intermediate results, and Vector Core processed data.
 
 Ordinary GEMM code can start with default shared buffers. Explicit scopes are only needed when users want to bind hardware data paths more directly.
+
+**Manual SRAM reuse**
+
+Use `bank` to pick an ASRAM or WSRAM bank. For a pipeline this anchors
+logical iteration zero. Use `reuse_group` to request that several logical
+panels share offset zero in that bank. This example declares the weight
+panels for two successive GEMMs. The compute and transfer calls are omitted.
+
+```python
+upgate_panel = T.alloc_shared(
+    (128 * T.mesh_nrows(), 640), T.bfloat16,
+    scope="shared.wsram", bank="ping", reuse_group="weight",
+)
+down_panel = T.alloc_shared(
+    (320 * T.mesh_nrows(), 224), T.bfloat16,
+    scope="shared.wsram", bank="ping", reuse_group="weight",
+)
+```
+
+The key is (device function, memory scope, final physical bank, group name).
+The same name can span blocks. Ping and pong remain separate when the
+pipeline creates both versions. On a 4×4 mesh these two dense panels require
+640 and 560 KiB. Their group needs 640 KiB. The largest physical layout
+span selects the backing type, with declaration order breaking ties.
+
+The first implementation requires a nonblank group name, an explicit bank,
+and static BF16 panels. Refill each panel completely before reading it
+after switching members. Waiting for the Tensor Core protects a pending
+access, but cannot restore overwritten values. The planner checks full
+transfers and regular full-mesh all-gathers and rejects reads with no
+definite owner. Unit synchronization accounts for aliases in the group.
+
+Inspect the device TIR after `OptimizeForTarget`. Each grouped `Allocate`
+retains its logical shape and layout and carries `tl.sunmmio_reuse_group_id`,
+`tl.sunmmio_reuse_bytes` and `tl.sunmmio_reuse_backing`. Codegen emits one
+typed `suvm.alloc` per group at function entry. Each member becomes a
+`suvm.reinterpret_cast` of that root at all-zero source coordinates.
+The view keeps the member's own shape and layout. No copy is needed.
+The root dominates all uses even if the largest member is declared later
+or in another block. Omitting `reuse_group` keeps the normal allocation path.
+
+This integration uses NPU-IR with
+[`suvm.reinterpret_cast`](https://github.com/SUNMMIO/NPU-IR/pull/455).
+Rebuild TileLang and its NPU-IR tools together when changing the submodule.
+
+The SwiGLU test below
+also shares ASRAM between `x_panel` and `mid_panel`. Finish consuming
+`x_panel` before gathering `mid_panel`, then gather `x_panel` again on
+the next iteration. Keep separate storage if a prefetch for the next
+iteration would overwrite a live intermediate.
+
+Run the following from the repository root to check the LLVM storage
+sizes for Greedy and ILP. With the SunMMIO toolchain, sunsim and gem5
+installed, omit the `-m` filter to include the numerical check.
+
+```bash
+python -m pytest -q testing/python/sunmmio/pipeline/test_sunmmio_mlp_reuse.py -m "not sunmmio_closed_runtime"
+```
 
 **`T.clear`**
 

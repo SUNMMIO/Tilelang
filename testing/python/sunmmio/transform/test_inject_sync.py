@@ -56,7 +56,7 @@ def _broadcast(src, dst, *, direction=0, mask=15, src_core=None):
     )
 
 
-def _broadcast_regions(src_region, dst_region, *, direction=0, mask=15, src_core=None):
+def _broadcast_regions(src_region, dst_region, *, direction=0, mask=15, src_core=None, src_offset_byte=0):
     args = [
         src_region,
         dst_region,
@@ -65,7 +65,7 @@ def _broadcast_regions(src_region, dst_region, *, direction=0, mask=15, src_core
         mask if isinstance(mask, tvm.tir.PrimExpr) else tvm.tir.IntImm("int64", mask),
         tvm.tir.IntImm("int64", -1),
         mask if isinstance(mask, tvm.tir.PrimExpr) else tvm.tir.IntImm("int64", mask),
-        tvm.tir.IntImm("int32", 0),
+        tvm.tir.IntImm("int32", src_offset_byte),
     ]
     if src_core is not None:
         args.append(src_core if isinstance(src_core, tvm.tir.PrimExpr) else tvm.tir.IntImm("int32", src_core))
@@ -995,6 +995,22 @@ def test_independent_control_flow_preserves_incoming_link(control_kind):
     else:
         control = next(i for i, line in enumerate(lines) if line.strip().startswith("while "))
     assert broadcast < control < sync < dma
+
+
+@pytest.mark.parametrize("offset", [0, 1024])
+def test_shifted_multicast_read_before_rsram_refill(offset):
+    # Disjoint slices of the same RSRAM allocation. A nonzero source shift
+    # creates a separate SUVM coordinate base and requires an explicit wait.
+    def body(src, dst):
+        return [
+            _broadcast_regions(_region_slice(src, 1, 8, 8), _region_slice(dst, 2, 8, 8), src_offset_byte=offset),
+            _dma_regions(_region_slice(dst, 1, 0, 8), _region_slice(src, 2, 0, 8), unit="odma0"),
+        ]
+
+    result = _apply(_make_module(body))
+    script = result.script()
+    assert script.count("T.sunmmio_sync(8)") == 1
+    assert (script.index("T.sunmmio_sync(8)") < script.index("T.dma_copy")) == (offset != 0)
 
 
 def test_broadcast_link_sync_is_placed_before_dependent_consumer():

@@ -181,6 +181,34 @@ def test_unit_sync_marker_codegen_validates_with_original_npuir(tmp_path):
     assert "suvm.wait_token" not in src
 
 
+def test_combined_wait_skips_link_already_completed_by_pre_barrier(tmp_path):
+    x, a, w, b = [tvm.tir.decl_buffer((32, 32), "bfloat16", name=n, scope="shared.rsram") for n in ("x", "a", "w", "b")]
+    body = tvm.tir.SeqStmt(
+        [
+            tvm.tir.Evaluate(_broadcast(x, a, direction=0)),
+            tvm.tir.Evaluate(_broadcast(w, b, direction=1)),
+            tvm.tir.Evaluate(_unit_sync(8)),
+            tvm.tir.Evaluate(_broadcast(x, a, direction=0)),
+            tvm.tir.Evaluate(_unit_sync(8 | 16)),
+        ]
+    )
+    src = _validate_stmt_codegen(
+        _with_decl_buffers(_with_thread_extent(body), [x, a, w, b]),
+        tmp_path,
+        params=[buf.data for buf in (x, a, w, b)],
+        mlir_filename="mcast_replace_one_link.mlir",
+        opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
+    )
+    # The second HLink launch drains VLink at its pre-barrier. The final
+    # combined TIR wait must only complete the new HLink transfer.
+    lines = src.splitlines()
+    submit = [i for i, line in enumerate(lines) if "suvm.mcast.submit" in line]
+    waits = [i for i, line in enumerate(lines) if "suvm.sync" in line and "vlink" in line]
+    assert len(submit) == 3 and len(waits) == 1
+    assert submit[1] < waits[0] < submit[2]
+    assert any("suvm.sync hlink" in line for line in lines[submit[2] + 1 :])
+
+
 def test_broadcast_dynamic_row_mask_uses_per_group_barrier_ids(tmp_path):
     stmt, params = _broadcast_stmt()
     src = _validate_stmt_codegen(

@@ -491,11 +491,18 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
         emit_raw_barrier_arrive_and_wait(barrier_it->second);
       };
 
+  const auto link_mask_bits =
+      SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::hlink) |
+      SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vlink);
   auto emit_sync = [&](SunmmioMlirContext::SyncUnitMask requested_units) {
-    if (!ctx_.HasPendingSyncUnits(requested_units)) {
+    const auto pending = ctx_.PendingSyncUnits();
+    if (!(pending & requested_units)) {
       return;
     }
-    SunmmioMlirContext::SyncUnitMask units_mask = requested_units;
+    // A pre-barrier drain can complete one link before a combined TIR wait.
+    // SUVM forbids waiting on an idle link. Preserve other unit masks intact.
+    SunmmioMlirContext::SyncUnitMask units_mask =
+        requested_units & (~link_mask_bits | pending);
     mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
     mlir::suvm::SyncOp::create(
         ctx_.builder, type.MakeDebugLoc("sunmmio_sync"),
@@ -506,10 +513,7 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
   auto drain_pending_before_barrier = [&]() {
     SunmmioMlirContext::SyncUnitMask pending = ctx_.PendingSyncUnits();
     emit_sync(pending);
-    SunmmioMlirContext::SyncUnitMask links =
-        SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::hlink) |
-        SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vlink);
-    ctx_.CloseCompletedMcastEpochs(links,
+    ctx_.CloseCompletedMcastEpochs(link_mask_bits,
                                    type.MakeDebugLoc("multicast_post_barrier"));
     ICHECK_EQ(ctx_.PendingSyncUnits(), SunmmioMlirContext::kNoSyncUnits)
         << "barrier reached with pending asynchronous operations";

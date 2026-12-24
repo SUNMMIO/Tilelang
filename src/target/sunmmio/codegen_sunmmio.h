@@ -127,6 +127,10 @@ public:
                              const std::string &scope_name, DataType dtype,
                              std::optional<std::string> ping_pong) = 0;
 
+  virtual SunMMIOValue ReinterpretAtOrigin(const std::string &result_name,
+                                           const SunMMIOValue &storage,
+                                           const SunMMIOType &view_type) = 0;
+
   virtual SunMMIOValue Load(const std::string &result_name,
                             const std::string &buffer_handle,
                             const std::vector<SunMMIOValue> &indices,
@@ -406,7 +410,8 @@ private:
   SunMMIOValue EvalExpr(const tvm::PrimExpr &expr);
   void VisitStmtTracked(const tir::Stmt &stmt);
   void CollectExpectedCoverage(const tir::PrimFunc &f);
-  void CollectDeclBuffers(const tir::Stmt &stmt);
+  std::vector<const tir::AllocateNode *>
+  CollectDeclBuffers(const tir::Stmt &stmt);
   bool IsSunmmioReduceRegisterTempBuffer(const tir::Buffer &buffer) const;
   bool IsSunmmioReduceLoopCarriedTempBuffer(const tir::Buffer &buffer) const;
   bool IsSunmmioReduceLocalTempBuffer(const tir::Buffer &buffer) const;
@@ -497,6 +502,7 @@ private:
   std::unordered_map<const tir::BufferNode *, BufferBinding> buffer_registry_;
   std::unordered_map<const tir::VarNode *, tir::Buffer> buffer_data_to_buffer_;
   std::unordered_map<const tir::VarNode *, int> reduce_register_temp_roles_;
+  std::unordered_map<int64_t, SunMMIOValue> reuse_roots_;
   std::vector<ScopedAttr> attr_stack_;
 
   std::vector<const tir::VarNode *> scoped_vars_;

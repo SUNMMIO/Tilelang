@@ -122,21 +122,21 @@ git submodule update --init --recursive
 git submodule status 3rdparty/NPU-IR
 ```
 
-Build the SunMMIO-only configuration:
+Install the LLVM/MLIR SDK matching `LLVM_BUILD_COMMIT_HASH` in
+`3rdparty/NPU-IR/cmake/IncludeLLVM.cmake`. The prefix must contain
+`lib/cmake/llvm`, `lib/cmake/mlir`, `bin/llvm-tblgen` and `bin/mlir-tblgen`.
+For builds that only have a matching LLVM source checkout, replace
+`-DNPUIR_USE_LLVM_INSTALL_DIR=/path/to/llvm-install` with
+`-DNPUIR_USE_LLVM_SOURCE_DIR=/path/to/llvm-project` in the command below.
+TileLang then builds and installs a private SDK during CMake configuration.
+The installed SDK option takes precedence and avoids this extra build.
 
 The SunMMIO backend requires Z3 and must be built with `USE_Z3=ON`.
 Python builds install `z3-solver` by default. To use a system Z3 installation,
 keep `USE_Z3=ON` and set `USE_PYPI_Z3=OFF`.
 
 ```bash
-CMAKE_ARGS="-DTILELANG_UPDATE_SUBMODULES=OFF -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON" \
-  python -m pip install . -v
-```
-
-Reuse an existing LLVM source checkout for NPU-IR:
-
-```bash
-CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON -DNPUIR_USE_LLVM_SOURCE_DIR=/path/to/llvm-project" \
+CMAKE_ARGS="-DTILELANG_UPDATE_SUBMODULES=OFF -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON -DNPUIR_USE_LLVM_INSTALL_DIR=/path/to/llvm-install" \
   python -m pip install . -v
 ```
 
@@ -154,7 +154,7 @@ python -m pip install --upgrade pip setuptools wheel "build[uv]"
 python -m pip install -r requirements-dev.txt
 
 # Authorized SUNMMIO development build
-CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON" \
+CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON -DNPUIR_USE_LLVM_INSTALL_DIR=/path/to/llvm-install" \
   python -m pip install --no-build-isolation --editable . -v
 ```
 
@@ -162,7 +162,7 @@ For frequent C++ changes, build with CMake and Ninja directly:
 
 ```bash
 cmake -S . -B build -G Ninja \
-  -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON
+  -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON -DNPUIR_USE_LLVM_INSTALL_DIR=/path/to/llvm-install
 ninja -C build
 ```
 
@@ -179,7 +179,8 @@ python -c "import tilelang; print(tilelang.__version__)"
 | --- | --- |
 | `USE_SUNMMIO` | Enable the SunMMIO backend and NPU-IR integration |
 | `TILELANG_UPDATE_SUBMODULES` | Allow CMake to update Git submodules |
-| `NPUIR_USE_LLVM_SOURCE_DIR` | Reuse an existing LLVM source checkout |
+| `NPUIR_USE_LLVM_INSTALL_DIR` | Installed LLVM/MLIR SDK prefix required for SunMMIO builds |
+| `NPUIR_USE_LLVM_SOURCE_DIR` | Optional local checkout for building a private SDK when no install prefix is supplied |
 | `NO_VERSION_LABEL` | Disable backend and Git local-version suffixes |
 
 The release workflow sets `USE_CUDA=OFF`, `USE_ROCM=OFF`, `USE_METAL=OFF`, and

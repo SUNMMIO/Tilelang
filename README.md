@@ -87,7 +87,8 @@ CMAKE_ARGS="-DTILELANG_UPDATE_SUBMODULES=OFF -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE
 
 ## Build from Source With SUNMMIO
 
-This path requires GitHub access to the SSH-based NPU-IR submodule:
+This path requires GitHub access to the NPU-IR submodule and an installed LLVM/MLIR SDK.
+See the [installation guide](docs/get_started/Installation.md#build-with-sunmmio) for the SDK revision.
 
 The SunMMIO backend requires Z3 and must be built with `USE_Z3=ON`.
 Python builds install `z3-solver` by default. To use a system Z3 installation,
@@ -98,14 +99,7 @@ git clone --recursive https://github.com/SUNMMIO/Tilelang.git
 cd Tilelang
 git submodule update --init --recursive
 python -m pip uninstall -y tilelang
-CMAKE_ARGS="-DTILELANG_UPDATE_SUBMODULES=OFF -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON" \
-  python -m pip install . -v
-```
-
-To reuse an existing LLVM source checkout for NPU-IR:
-
-```bash
-CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON -DNPUIR_USE_LLVM_SOURCE_DIR=/path/to/llvm-project" \
+CMAKE_ARGS="-DTILELANG_UPDATE_SUBMODULES=OFF -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON -DNPUIR_USE_LLVM_INSTALL_DIR=/path/to/llvm-install" \
   python -m pip install . -v
 ```
 
@@ -114,7 +108,7 @@ CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE
 Editable development build:
 
 ```bash
-CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON" \
+CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON -DNPUIR_USE_LLVM_INSTALL_DIR=/path/to/llvm-install" \
   python -m pip install -e . -v
 ```
 
@@ -122,7 +116,7 @@ For frequent C++ development, configure once and rebuild with Ninja:
 
 ```bash
 cmake -S . -B build -G Ninja \
-  -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON
+  -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON -DUSE_Z3=ON -DNPUIR_USE_LLVM_INSTALL_DIR=/path/to/llvm-install
 ninja -C build
 ```
 

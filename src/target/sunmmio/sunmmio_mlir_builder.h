@@ -78,6 +78,10 @@ public:
                      const std::string &scope_name, DataType dtype,
                      std::optional<std::string> ping_pong) final;
 
+  SunMMIOValue ReinterpretAtOrigin(const std::string &result_name,
+                                   const SunMMIOValue &storage,
+                                   const SunMMIOType &view_type) final;
+
   SunMMIOValue Load(const std::string &result_name,
                     const std::string &buffer_handle,
                     const std::vector<SunMMIOValue> &indices,
