@@ -23,6 +23,12 @@ The profile uses the heuristic for unsupported estimates by default. Set
 unscaled ILP cycles. The profile reports raw cycles and fallback reasons in
 `TL_SUNMMIO_PIPELINE_GRAPH_JSON` (Greedy) and `TL_SUNMMIO_ILP_PROBLEM_JSON` (ILP).
 
+The calibrated TensorCore estimate assumes that the accumulator and store
+destination coincide. An MMA that may write a separate BF16 `final_out` uses
+the heuristic by default and reports `separate_final_out`. This affects the
+latency estimate only. The planner can still pipeline the loop. A provably
+disabled writeback keeps the ordinary MMA estimate.
+
 The earlier experiment below records historical timing observations.
 
 ## Experimental Model

@@ -95,6 +95,9 @@ NormalizeSunmmioPhysicalRegion(const tir::BufferRegion &region,
   }
 
   arith::IntSet element_set = arith::EvalSet(linear_element, domains);
+  if (!element_set.HasLowerBound() || !element_set.HasUpperBound()) {
+    return std::nullopt;
+  }
   PrimExpr eight = tir::make_const(DataType::Int(64), 8);
   PrimExpr extra_bits = extra_byte_offset.defined()
                             ? AsI64(extra_byte_offset) * eight
@@ -147,6 +150,9 @@ std::optional<SunmmioPhysicalRegion> NormalizeSunmmioLayoutPhysicalRegion(
     return std::nullopt;
   }
   arith::IntSet element_set = arith::EvalSet(AsI64(physical[0]), domains);
+  if (!element_set.HasLowerBound() || !element_set.HasUpperBound()) {
+    return std::nullopt;
+  }
   PrimExpr eight = tir::make_const(DataType::Int(64), 8);
   PrimExpr base_bits =
       tir::make_const(DataType::Int(64), base_byte_offset) * eight;

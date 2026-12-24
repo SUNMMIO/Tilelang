@@ -16,6 +16,12 @@ namespace tl {
 
 using namespace tir;
 
+inline constexpr size_t kGemmPyArgAccOffset = 19;
+inline constexpr size_t kGemmPyArgFinalOut = 20;
+inline constexpr size_t kGemmPyArgWriteFinalOut = 21;
+inline constexpr size_t kGemmPyArgFinalOutOffset = 22;
+inline constexpr size_t kGemmPyFinalOutArgCount = 23;
+
 class GemmPyNode : public TileOperatorNode {
 public:
   bool checkWgmma() const;
@@ -39,6 +45,9 @@ public:
   // Byte offset added to the accumulator pointer at codegen. Set by the
   // Sunmmio bf16 GEMM legalization pass. User code leaves it at 0.
   int accOffsetByte_ = 0;
+  BufferRegion finalOutRegion_;
+  PrimExpr writeFinalOut_ = const_false();
+  int finalOutOffsetByte_ = 0;
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.GemmPy", GemmPyNode, TileOperatorNode);
 
@@ -66,7 +75,10 @@ public:
         .def_ro("kPack", &GemmPyNode::kPack_)
         .def_ro("wgWait", &GemmPyNode::wgWait_)
         .def_ro("policy", &GemmPyNode::policy_)
-        .def_ro(kFieldAccOffsetByte, &GemmPyNode::accOffsetByte_);
+        .def_ro(kFieldAccOffsetByte, &GemmPyNode::accOffsetByte_)
+        .def_ro("finalOutRegion", &GemmPyNode::finalOutRegion_)
+        .def_ro("writeFinalOut", &GemmPyNode::writeFinalOut_)
+        .def_ro("finalOutOffsetByte", &GemmPyNode::finalOutOffsetByte_);
   }
 
   Stmt Lower(const LowerArgs &T, arith::Analyzer *analyzer) const override;
@@ -89,6 +101,11 @@ public:
                  Map<String, ObjectRef> annotations = Map<String, ObjectRef>());
   static const Op &Get();
 };
+
+inline bool GemmPyHasFinalOut(const CallNode *call) {
+  return call->op.same_as(GemmPy::Get()) &&
+         call->args.size() == kGemmPyFinalOutArgCount;
+}
 
 } // namespace tl
 } // namespace tvm

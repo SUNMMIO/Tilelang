@@ -56,6 +56,47 @@ def test_gem5_mma_cost_with_dynamic_clear_accum(columns, reduction, clear_cycles
         assert dynamic["fallback_reason"] == "dynamic_clear_accum"
 
 
+def test_gem5_mma_separate_writeback_uses_final_output_heuristic():
+    shape = (32, 32)
+    a = tir.decl_buffer(shape, "bfloat16", scope="shared.asram")
+    w = tir.decl_buffer(shape, "bfloat16", scope="shared.wsram")
+    c = tir.decl_buffer(shape, "float32", scope="shared.rsram")
+    out = tir.decl_buffer(shape, "bfloat16", scope="shared.rsram")
+    estimate = tvm.get_global_func("tl.sunmmio.EstimateCostForTesting")
+
+    def mma(write):
+        call = _async_call(
+            "tl.mma_sunmmio",
+            _region(a, [0, 0], 1, shape),
+            _region(w, [0, 0], 1, shape),
+            _region(c, [0, 0], 3, shape),
+            False,
+            False,
+            True,
+            0,
+            _region(out, [0, 0], 2, shape),
+            write,
+            0,
+        )
+        return tir.BlockRealize([], True, tir.Block([], [], [], "mma", call))
+
+    assert estimate(1, mma(False), "gem5_a4e_2026", True)["status"] == "exact_static"
+    for write in (True, tir.Var("last_k", "bool")):
+        stmt = mma(write)
+        result = estimate(1, stmt, "gem5_a4e_2026", True)
+        assert result["fallback_reason"] == "separate_final_out"
+        assert result["latency_cycles"] == estimate(1, stmt, "heuristic", True)["latency_cycles"]
+
+
+def test_gem5_standalone_scalar_store_reads_destination_tile():
+    dst = tir.decl_buffer((32,), "int32", scope="shared.rsram")
+    store = tir.BufferStore(dst, tir.IntImm("int32", 7), [0])
+    with tvm.target.Target(SUNMMIO_TARGET_DESC):
+        estimate = tvm.get_global_func("tl.sunmmio.EstimateCostForTesting")(2, store, "gem5_a4e_2026", False)
+    assert int(estimate["load_ops"]) == 1
+    assert int(estimate["store_ops"]) == 1
+
+
 def _make_layout_transform_pipeline():
     A = tir.decl_buffer((8, 16), "float32", name="A")
     B = tir.decl_buffer((8, 16), "float32", name="B")

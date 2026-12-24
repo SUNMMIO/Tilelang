@@ -11,8 +11,11 @@
 #include "common/mx_view.h"
 #include "common/sunmmio_lowered_alias.h"
 #include "common/sunmmio_pipeline_utils.h"
+#include "sunmmio_pipeline_planning/final_out.h"
+#include "sunmmio_pipeline_planning/mx_pipeline.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "sunmmio_pipeline_planning/resource_types_for_ilp.h"
+#include "sunmmio_pipeline_planning/scalar_pipeline.h"
 #include "tvm/arith/pattern.h"
 #include "tvm/ffi/reflection/registry.h"
 #include "tvm/runtime/logging.h"
@@ -1331,9 +1334,17 @@ private:
     if (const auto *call = op->value.as<CallNode>()) {
       if (call->op.same_as(dma_copy())) {
         ICHECK_GE(call->args.size(), 3U);
-        AddAccess(NormalizeToBufferRegion(call->args[0]), false,
+        BufferRegion source = NormalizeToBufferRegion(call->args[0]);
+        BufferRegion destination = NormalizeToBufferRegion(call->args[1]);
+        AddAccess(source, false,
                   SunmmioLoweredShiftIdentity(call, call->args[2]));
-        AddAccess(NormalizeToBufferRegion(call->args[1]), true);
+        AddAccess(destination, true);
+        for (const BufferRegion &region : {source, destination}) {
+          for (const Range &range : region->region) {
+            VisitExpr(range->min);
+            VisitExpr(range->extent);
+          }
+        }
         return;
       }
       if (call->op.same_as(sunmmio_layout_transform()) ||
@@ -1362,6 +1373,10 @@ private:
         BufferRegion c_region = NormalizeToBufferRegion(call->args[2]);
         AddAccess(c_region, false);
         AddAccess(c_region, true);
+        if (MmaSunmmioHasFinalOut(call)) {
+          AddAccess(NormalizeToBufferRegion(call->args[kMmaSunmmioArgFinalOut]),
+                    true);
+        }
         return;
       }
       if (call->op.same_as(broadcast_())) {
@@ -2446,74 +2461,6 @@ BufferRegion MaterializeBufferRegion(const BufferRegion &region,
   return BufferRegion(region->buffer, materialized);
 }
 
-// The injector assigns slot zero to uses outside the scheduled loop. Only
-// version RSRAM storage whose accesses belong to one pipeline. Transpose also
-// needs both operands to stay rank two, even when all uses are in that loop.
-class SingleSlotStorage : public StmtExprVisitor {
-public:
-  std::unordered_set<const VarNode *> Collect(const Stmt &body) {
-    VisitStmt(body);
-    return std::move(fixed_);
-  }
-
-private:
-  void Record(const Buffer &buffer) {
-    if (buffer.scope() != kSunmmioScopeRSRAM)
-      return;
-    const auto *data = buffer->data.get();
-    auto [it, inserted] = owners_.emplace(data, pipeline_);
-    if (!pipeline_ || (!inserted && it->second != pipeline_))
-      fixed_.insert(data);
-  }
-
-  void VisitStmt_(const ForNode *op) final {
-    if (!op->annotations.count("num_stages")) {
-      StmtExprVisitor::VisitStmt_(op);
-      return;
-    }
-    VisitExpr(op->min);
-    VisitExpr(op->extent);
-    if (op->step)
-      VisitExpr(op->step.value());
-    const auto *parent = pipeline_;
-    pipeline_ = op;
-    VisitStmt(op->body);
-    pipeline_ = parent;
-  }
-
-  void VisitStmt_(const BufferStoreNode *op) final {
-    Record(op->buffer);
-    StmtExprVisitor::VisitStmt_(op);
-    if (op->predicate)
-      VisitExpr(op->predicate.value());
-  }
-
-  void VisitExpr_(const BufferLoadNode *op) final {
-    Record(op->buffer);
-    StmtExprVisitor::VisitExpr_(op);
-    if (op->predicate)
-      VisitExpr(op->predicate.value());
-  }
-
-  void VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(sunmmio_transpose())) {
-      for (int i : {0, 1})
-        fixed_.insert(NormalizeToBufferRegion(op->args[i])->buffer->data.get());
-    }
-    StmtExprVisitor::VisitExpr_(op);
-  }
-
-  void VisitExpr_(const VarNode *op) final {
-    // A raw handle can escape without a corresponding BufferLoad.
-    if (op->dtype.is_handle())
-      fixed_.insert(op);
-  }
-
-  const ForNode *pipeline_{nullptr};
-  std::unordered_map<const VarNode *, const ForNode *> owners_;
-  std::unordered_set<const VarNode *> fixed_;
-};
-
 std::vector<Buffer> DetectVersionedBuffers(
     const std::vector<TemplateCommand> &commands,
     const std::unordered_set<const VarNode *> &fixed_storage) {
@@ -2655,7 +2602,8 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
                                   int iter_mod,
                                   const std::vector<Buffer> &versioned_buffers,
                                   const Var &pipeline_loop_var,
-                                  const BankFlipMode &mode, Problem *problem) {
+                                  const BankFlipMode &mode, Problem *problem,
+                                  const PipelineStorageRoots &scalar_storage) {
   std::unordered_set<const BufferNode *> versioned;
   std::unordered_set<const BufferNode *> banked_versioned;
   std::unordered_set<const BufferNode *> bank_rotating_versioned;
@@ -3052,6 +3000,16 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
   }
   if (all_gather_ids.size() > 1) {
     maybe_record_edge(all_gather_ids.back(), all_gather_ids.front(), 1);
+  }
+
+  ScalarStorageDependencies scalar_dependencies(scalar_storage);
+  for (const auto &cmd : commands) {
+    for (const auto &access : cmd.accesses) {
+      scalar_dependencies.Add(cmd.id, access.buffer(), access.is_write);
+    }
+  }
+  for (const auto &[source, target, distance] : scalar_dependencies.Edges()) {
+    maybe_record_edge(source, target, distance);
   }
 
   for (const auto &kv : best_delta) {
@@ -3774,8 +3732,22 @@ public:
 
 private:
   SunmmioPipelinePlannerILP(const PrimFunc &f, bool debug)
-      : func_(f), traverser_(f),
-        fixed_storage_(SingleSlotStorage().Collect(f->body)), debug_(debug) {}
+      : func_(f), fixed_final_out_storage_(
+                      CollectFinalOutStorage(CollectFinalOutMmas(f->body))),
+        scalar_pipeline_(f,
+                         [&](const Stmt &body) {
+                           SunmmioStmtAccessAnalyzer collector(f);
+                           PipelineStorageRoots roots;
+                           for (const AccessInfo &access :
+                                collector.Collect(body)) {
+                             if (access.is_write) {
+                               roots.insert(access.buffer()->data.get());
+                             }
+                           }
+                           return roots;
+                         }),
+        storage_versioning_(f, /*ilp=*/true), traverser_(f), mx_accesses_(f),
+        debug_(debug) {}
 
   Optional<For> FindPipelineLoop(const Stmt &stmt) {
     Optional<For> result;
@@ -3790,28 +3762,6 @@ private:
       }
     });
     return result;
-  }
-
-  const SeqStmtNode *GetPipelineBodySeq(const For &loop) {
-    Stmt current = loop->body;
-    if (const auto *realize = current.as<BlockRealizeNode>()) {
-      current = realize->block->body;
-    }
-    while (true) {
-      if (const auto *seq = current.as<SeqStmtNode>()) {
-        return seq;
-      }
-      if (const auto *if_node = current.as<IfThenElseNode>()) {
-        ICHECK(!if_node->else_case.defined());
-        current = if_node->then_case;
-        continue;
-      }
-      if (const auto *let_node = current.as<LetStmtNode>()) {
-        current = let_node->body;
-        continue;
-      }
-      return nullptr;
-    }
   }
 
   struct IlpLoopAnalysis {
@@ -3869,9 +3819,11 @@ private:
       const Stmt &stmt = pipeline_body_seq->seq[i];
       TemplateCommand cmd(i, stmt);
       role_marker(stmt);
-      cmd.role = role_marker.GetRole(stmt);
+      bool scalar_store = stmt.as<BufferStoreNode>() != nullptr;
+      cmd.role = scalar_store ? Role::kConsumer : role_marker.GetRole(stmt);
       traverser.traverse_stmt(stmt);
-      cmd.type = HardwareMapper::Map(stmt);
+      cmd.type =
+          scalar_store ? DeviceType::VectorCore : HardwareMapper::Map(stmt);
       cmd.accesses = access_analyzer.Collect(stmt, loop->loop_var);
       cmd.cost_estimate = CostModel::Estimate(cmd.type, stmt, cost_context);
       ICHECK(!cost_context.options.strict_calibration ||
@@ -3881,6 +3833,14 @@ private:
           cmd.cost_estimate.latency_cycles, 1, max_command_latency));
       cmd.spec.resources =
           BuildIlpResources(stmt, cmd.type, cmd.accesses, gem5_profile);
+      auto &accesses = cmd.accesses;
+      accesses.erase(std::remove_if(accesses.begin(), accesses.end(),
+                                    [&](const AccessInfo &access) {
+                                      return mx_accesses_.Owns(access.buffer());
+                                    }),
+                     accesses.end());
+      for (const auto &access : mx_accesses_.Collect(stmt))
+        accesses.push_back({access.region, access.write, 0});
       cmd.spec.name = cmd.name + ": " + SummarizeStmtForName(stmt);
       for (int resource : cmd.spec.resources) {
         resource_set.insert(resource);
@@ -4003,8 +3963,25 @@ private:
     for (const TemplateCommand &cmd : result.commands) {
       result.prob.P[cmd.id] = cmd.spec;
     }
+    auto ordinary_single_slot_storage = storage_versioning_.FixedStorage();
+    const auto &scalar_storage = scalar_pipeline_.FixedStorage();
+    ordinary_single_slot_storage.insert(scalar_storage.begin(),
+                                        scalar_storage.end());
+    auto single_slot_storage = ordinary_single_slot_storage;
+    single_slot_storage.insert(fixed_final_out_storage_.begin(),
+                               fixed_final_out_storage_.end());
     result.versioned_buffers =
-        DetectVersionedBuffers(result.commands, fixed_storage_);
+        DetectVersionedBuffers(result.commands, single_slot_storage);
+    auto &versions = result.versioned_buffers;
+    versions.erase(std::remove_if(versions.begin(), versions.end(),
+                                  [&](const Buffer &buffer) {
+                                    return mx_accesses_.IsField(buffer);
+                                  }),
+                   versions.end());
+    if (num_stages == 2) {
+      for (const Buffer &field : mx_accesses_.VersionedFields(loop.get()))
+        versions.push_back(field);
+    }
     std::sort(
         result.versioned_buffers.begin(), result.versioned_buffers.end(),
         [](const Buffer &a, const Buffer &b) { return a->name < b->name; });
@@ -4022,7 +3999,7 @@ private:
     }
     BuildTemplateDependencyGraph(result.commands, num_stages,
                                  result.versioned_buffers, loop->loop_var, mode,
-                                 &result.prob);
+                                 &result.prob, ordinary_single_slot_storage);
     result.graph_valid = ValidateProblemGraph(result.commands, result.prob);
     return result;
   }
@@ -4338,6 +4315,19 @@ private:
     if (op->annotations.find("num_stages") == op->annotations.end()) {
       return StmtExprMutator::VisitStmt_(op);
     }
+    if (storage_versioning_.HasUnsupportedAlias(op)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(fallback, "ilp", "planning",
+                                  "unsupported_pipeline_storage_alias");
+    }
+    const ScalarPipelineLoop *scalar = scalar_pipeline_.Find(op);
+    if (scalar && (scalar->error || scalar->single_command)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(fallback, "ilp", "planning",
+                                  scalar->error ? scalar->error
+                                                : "single_command",
+                                  scalar->error != nullptr);
+    }
 
     // A single logical iteration has no cross-iteration overlap to schedule.
     // Leaving it in the ILP window model can manufacture an out-of-range
@@ -4358,16 +4348,35 @@ private:
                                   "short_extent_unsupported");
     }
 
-    const SeqStmtNode *pipeline_body_seq = GetPipelineBodySeq(loop);
+    auto final_out_mmas = CollectFinalOutMmas(loop->body);
+    auto fixed_storage = CollectFinalOutStorage(final_out_mmas);
+    if (const char *error = CheckFinalOutPipeline(
+            op, func_->body, final_out_mmas, fixed_storage)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(
+          fallback, PipelineDiagnostic{false, "ilp", "planning",
+                                       "unsupported_final_out", error});
+    }
+
+    if (scalar) {
+      loop.CopyOnWrite()->body = scalar->body;
+    }
+    Stmt command_body = GetPipelineCommandBody(loop->body);
+    const SeqStmtNode *pipeline_body_seq = command_body.as<SeqStmtNode>();
     if (!pipeline_body_seq) {
-      For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
-      sequential.CopyOnWrite()->annotations.erase("num_stages");
-      return MakePipelineFallback(sequential, "ilp", "planning",
-                                  "non_sequence_body");
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      fallback.CopyOnWrite()->annotations.erase("num_stages");
+      bool mx = mx_accesses_.Touches(op->body);
+      return MakePipelineFallback(
+          fallback, "ilp", "planning",
+          mx ? "single_command" : "unsupported_statement", !mx);
     }
     for (const Stmt &stmt : pipeline_body_seq->seq) {
-      if (!stmt.as<BlockRealizeNode>() && !stmt.as<EvaluateNode>() &&
+      if (!(scalar && stmt.as<BufferStoreNode>()) &&
+          !stmt.as<BlockRealizeNode>() && !stmt.as<EvaluateNode>() &&
           !stmt.as<ForNode>()) {
+        if (stmt.as<IfThenElseNode>())
+          mx_accesses_.CheckCoverage(op);
         For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
         Map<String, Any> annotations;
         for (const auto &kv : sequential->annotations) {
@@ -4397,7 +4406,7 @@ private:
     int threads = GetEnvInt("HIGHS_THREADS", 20);
     IlpLoopAnalysis analysis;
     SolveResult sol;
-    if (ShouldEnableStageShrink()) {
+    if (ShouldEnableStageShrink() && !mx_accesses_.Touches(loop->body)) {
       StageShrinkResult shrink_result =
           SolveWithStageShrink(loop, pipeline_body_seq, threads);
       analysis = std::move(shrink_result.analysis);
@@ -4499,6 +4508,8 @@ private:
         analysis.runtime_bank_read_delta_parities,
         analysis.runtime_bank_writer_phases,
         analysis.runtime_bank_reader_phases, analysis.runtime_bank_flip_modes);
+    if (analysis.iterations == 2)
+      mx_accesses_.Annotate(op, &annotations);
     annotations.Set("iterations", Integer(analysis.iterations));
     annotations.Set("ii", Integer(sol.II));
     annotations.Set("makespan", Integer(sol.makespan));
@@ -4587,12 +4598,21 @@ private:
     annotations.Set("used_buffers", used_buffers_array);
     Array<Buffer> versioned_buffers_array(analysis.versioned_buffers.begin(),
                                           analysis.versioned_buffers.end());
+    auto remove_mx_fields = [&](const Array<Buffer> &buffers) {
+      Array<Buffer> filtered;
+      for (const Buffer &buffer : buffers) {
+        if (!mx_accesses_.IsField(buffer))
+          filtered.push_back(buffer);
+      }
+      return filtered;
+    };
+    versioned_buffers_array = remove_mx_fields(versioned_buffers_array);
     annotations.Set("versioned_buffers", versioned_buffers_array);
     Array<Buffer> runtime_multiversion_buffers_array(
         analysis.runtime_multiversion_buffers.begin(),
         analysis.runtime_multiversion_buffers.end());
     annotations.Set("runtime_multiversion_buffers",
-                    runtime_multiversion_buffers_array);
+                    remove_mx_fields(runtime_multiversion_buffers_array));
     Array<Buffer> runtime_banked_buffers_array(
         analysis.runtime_banked_buffers.begin(),
         analysis.runtime_banked_buffers.end());
@@ -4652,7 +4672,7 @@ private:
     }
     annotations.Set("runtime_bank_flip_modes", runtime_bank_flip_modes);
 
-    Stmt body = this->VisitStmt(op->body);
+    Stmt body = this->VisitStmt(loop->body);
     For new_loop = loop;
     ForNode *loop_ptr = new_loop.CopyOnWrite();
     loop_ptr->body = body;
@@ -4661,8 +4681,11 @@ private:
   }
 
   PrimFunc func_;
+  std::unordered_set<const VarNode *> fixed_final_out_storage_;
+  ScalarPipelineAnalysis scalar_pipeline_;
+  PipelineStorageVersioning storage_versioning_;
   ASTTraverser traverser_;
-  std::unordered_set<const VarNode *> fixed_storage_;
+  MXPipelineAccesses mx_accesses_;
   bool debug_{false};
 };
 
@@ -4670,6 +4693,7 @@ tvm::transform::Pass SunmmioPipelinePlanningILP(bool debug = false) {
   using namespace tir::transform;
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
     CheckMXViewPipeline(f);
+    f = PrepareMXPipelineBindings(std::move(f));
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = SunmmioPipelinePlannerILP::Substitute(f, debug);
     return f;
