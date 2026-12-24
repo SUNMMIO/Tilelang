@@ -371,6 +371,12 @@ def test_full_workload_codegen_validates(tmp_path, factory, world_size):
     assert "suvm.tc.mma" in source
     assert "suvm.dist.signal_wait" in source or "suvm.dist.signal_fetch" in source
     assert source.rindex("suvm.dist.flush") < source.rindex("return")
+    if factory is gemm_reduce_scatter_direct_kernel_factory:
+        # Only channel-idle before submit and local completion at exit remain.
+        assert len(collect_calls(result.device_mod, "tl.dist_wait_send")) == 2
+        before, after = source.split("suvm.dist.batch_submit")
+        assert before.count("suvm.dist.flush") == after.count("suvm.dist.flush") == 1
+        assert before.rindex("suvm.tc.mma") < before.index("suvm.dist.batch_put") < before.index("suvm.dist.flush")
 
 
 if __name__ == "__main__":

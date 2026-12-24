@@ -104,3 +104,39 @@ def test_source_reuse_uses_invariant_physical_dimensions(tmp_path, matrix, submi
     if submitted:
         window = source.split("suvm.dist.batch_submit", 1)[1].split("suvm.tile.store", 1)[0]
         assert ("suvm.dist.flush" in window) == overlap
+
+
+@tilelang.jit(target="sunmmio")
+def slot_kernel(period, partial, world_size: int = 1):
+    width = 256 if partial else 512
+
+    @T.prim_func
+    def main(A: T.MeshTensor((width,), T.placement.replicated(), T.int32), rank_id: T.dist.RankId):
+        with T.Kernel():
+            src = T.alloc_shared((2048,), T.int32)
+            dst = T.alloc_shared((512,), T.int32)
+            ready = T.dist.signal(expect="manual")
+            if partial:
+                T.fill(src, 0)
+            for i in T.serial(4):
+                slot = (rank_id + i) % period if period else i
+                start = slot * 512
+                write = (i - 1) % 4 * 512 if partial else start
+                T.copy(A, src[write : write + width])
+                T.dist.put(src[start : start + 512], dst, (rank_id + 1) % world_size, signal=ready, submit=True)
+
+    return main
+
+
+@pytest.mark.parametrize(
+    "period,partial,needs_wait",
+    [(0, False, False), (4, False, False), (2, False, True), (1, False, True), (0, True, True)],
+    ids=["linear", "rotation", "wrap", "same-slot", "partial-overlap"],
+)
+def test_cross_iteration_copy_protects_previous_sends(tmp_path, period, partial, needs_wait):
+    _, source = generate(slot_kernel, tmp_path, period=period, partial=partial)
+    before_copy, after_copy = source.split("suvm.copy_async")
+    assert ("suvm.dist.flush" in before_copy) == needs_wait
+    before_submit, after_submit = after_copy.split("suvm.dist.batch_submit")
+    assert before_submit.count("suvm.dist.flush") == 1
+    assert after_submit.count("suvm.dist.flush") == 1

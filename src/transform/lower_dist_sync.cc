@@ -20,6 +20,7 @@
 #include "../op/comm.h"
 #include "../op/utils.h"
 #include "../target/sunmmio_access_range.h"
+#include "../target/sunmmio_cross_iteration_analysis.h"
 #include "../tileview/tileview_planner_common.h"
 #include "common/sunmmio_call_access.h"
 #include "dist_transform_utils.h"
@@ -76,15 +77,29 @@ BufferRegions CallWriteRegions(const CallNode *call) {
   return writes;
 }
 
-// The flag says whether the source captured by this enqueue still has its
-// recorded symbolic address. The numeric envelope is valid across iterations.
-using Sources = std::unordered_map<const CallNode *, uint64_t>;
+struct SourceState {
+  // Bits identify dimensions whose symbolic address still holds at the
+  // current program point. Other dimensions retain their numeric envelope.
+  uint64_t current{UINT64_MAX};
+  // Non-null only when every reaching send at this site comes from a
+  // strictly earlier iteration of this particular loop invocation.
+  const ForNode *earlier{nullptr};
+
+  bool operator==(const SourceState &rhs) const {
+    return current == rhs.current && earlier == rhs.earlier;
+  }
+};
+
+using Sources = std::unordered_map<const CallNode *, SourceState>;
 
 Sources JoinSources(Sources lhs, const Sources &rhs) {
-  for (auto [call, current] : rhs) {
-    auto [it, fresh] = lhs.emplace(call, current);
-    if (!fresh)
-      it->second &= current;
+  for (auto [call, state] : rhs) {
+    auto [it, fresh] = lhs.emplace(call, state);
+    if (!fresh) {
+      it->second.current &= state.current;
+      if (it->second.earlier != state.earlier)
+        it->second.earlier = nullptr;
+    }
   }
   return lhs;
 }
@@ -104,6 +119,14 @@ public:
     for (const auto &param : func->params) {
       escaped_.insert(param.get());
       binding_depth_[param.get()] = 0;
+    }
+    if (auto index = func->GetAttr<Integer>("tl.dist.rank_id_param_index")) {
+      if (auto world = func->GetAttr<Integer>(kDistWorldSizeAttr)) {
+        const auto &rank = func->params[index.value()->value];
+        auto range = Range::FromMinExtent(0, world.value());
+        invariants_.Set(rank, range);
+        context_.analyzer.Bind(rank, range);
+      }
     }
     // Only substitute a private, non-escaping scalar with a single store.
     // Its initialization must also dominate the use (see VisitStmt below).
@@ -158,40 +181,50 @@ public:
     return it->second;
   }
   bool Uses(const Sources &sources, const Var &data) const {
-    for (auto [call, current] : sources)
+    for (const auto &[call, state] : sources)
       if (reads_.at(call)->buffer->data.same_as(data))
         return true;
     return false;
   }
   void CrossBackedge(const StmtNode *loop, Sources *sources) const {
-    for (auto &[call, mask] : *sources) {
+    for (auto &[call, state] : *sources) {
       auto found = exact_reads_.find(call);
       if (found == exact_reads_.end())
         continue;
       for (size_t i = 0; i < found->second.size(); ++i)
         if (VariesIn(loop, found->second[i]))
-          mask &= ~(uint64_t{1} << i);
+          state.current &= ~(uint64_t{1} << i);
     }
   }
   bool Overlaps(const Sources &sources, const BufferRegions &writes,
                 bool at_leaf = false) const {
-    for (auto [call, current] : sources) {
+    for (const auto &[call, state] : sources) {
       const auto &src = reads_.at(call);
       for (const auto &w : writes) {
         if (!BufferRegionsMayOverlap(src->buffer, src->region, w->buffer,
                                      w->region))
           continue;
-        if (current && exact_reads_.count(call)) {
+        auto exact = exact_reads_.find(call);
+        if (exact == exact_reads_.end())
+          return true;
+        const Region &write = at_leaf && exact_writes_.count(w.get())
+                                  ? exact_writes_.at(w.get())
+                                  : w->region;
+        if (state.current) {
           Region read = src->region;
           for (size_t i = 0; i < read.size(); ++i)
-            if (current & (uint64_t{1} << i))
-              read.Set(i, exact_reads_.at(call)[i]);
-          const Region &write = at_leaf && exact_writes_.count(w.get())
-                                    ? exact_writes_.at(w.get())
-                                    : w->region;
+            if (state.current & (uint64_t{1} << i))
+              read.Set(i, exact->second[i]);
           if (!BufferRegionsMayOverlap(src->buffer, read, w->buffer, write))
             continue;
         }
+        // The original index is only meaningful under separate bindings
+        // for the earlier send and the current write.
+        if (state.earlier &&
+            CanProveDisjointAcrossIterations(
+                BufferRegion(src->buffer, exact->second),
+                BufferRegion(w->buffer, write), {*state.earlier, invariants_}))
+          continue;
         return true;
       }
     }
@@ -343,6 +376,7 @@ private:
   const SunmmioTileProcessorConfig &config_;
   int depth_{0};
   SunmmioAccessContext context_;
+  Map<Var, Range> invariants_;
   std::unordered_set<const VarNode *> payload_, escaped_;
   std::unordered_map<const VarNode *, int> store_count_;
   std::unordered_map<const StmtNode *, BufferRegions> leaves_, loops_;
@@ -540,7 +574,7 @@ private:
     SetState(Join(then_state, else_state));
   }
 
-  void VisitLoop(const Stmt &body) {
+  void VisitLoop(const Stmt &body, const ForNode *loop = nullptr) {
     auto widen = [&](State state) {
       writes_.CrossBackedge(body.get(), &state.queued_sources);
       writes_.CrossBackedge(body.get(), &state.inflight_sources);
@@ -555,10 +589,22 @@ private:
       State body_state = VisitBranch(body, entry);
       // Continue reaches the next iteration; break only reaches the loop exit.
       State backedge = Join(body_state, loop_exits_.back().continues);
+      // A backedge separates all sends made inside this loop from the
+      // next iteration, even if some paths skipped submit. A site already
+      // present on entry may also represent a previous invocation.
+      if (loop) {
+        for (auto &[site, src] : backedge.inflight_sources)
+          if (!incoming.inflight_sources.count(site) &&
+              !incoming.queued_sources.count(site))
+            src.earlier = loop;
+      }
       State next = Join(incoming, widen(std::move(backedge)));
       if (SameLoopState(next, entry)) {
         // Include zero iterations and exhaustion after a normal/continue path.
         SetState(Join(next, widen(loop_exits_.back().breaks)));
+        for (auto &[site, src] : inflight_sources_)
+          if (src.earlier == loop)
+            src.earlier = nullptr;
         break;
       }
       entry = next;
@@ -576,7 +622,7 @@ private:
     }
     VisitExpr(op->min);
     VisitExpr(op->extent);
-    VisitLoop(op->body);
+    VisitLoop(op->body, op);
   }
 
   void VisitStmt_(const WhileNode *op) final {
@@ -669,7 +715,7 @@ private:
     }
     if (call->op.same_as(dist_put_())) {
       ICHECK_EQ(call->args.size(), 6U);
-      queued_sources_.emplace(call, UINT64_MAX);
+      queued_sources_.try_emplace(call);
       queue_pending_ = true;
       return;
     }
