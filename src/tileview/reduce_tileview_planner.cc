@@ -154,8 +154,7 @@ bool IsLegalProjectedDstTileView(const BufferRegion &dst_region,
   for (const TrailingTilePattern &pattern :
        EnumerateInferredTrailingTilePatterns(
            dst_region->buffer, exec_rank, layout_map, config, analyzer,
-           {TileExtentPolicy::kReductionLayoutBounded,
-            AlignmentMode::kRelaxed})) {
+           {TileExtentPolicy::kLayoutBounded, AlignmentMode::kRelaxed})) {
     std::vector<int> projected_pattern_dims;
     std::vector<int> projected_pattern_shape;
     for (size_t axis = 0; axis < pattern.tile_shape.size(); ++axis) {
@@ -190,12 +189,12 @@ bool IsLegalProjectedDstTileView(const BufferRegion &dst_region,
   return false;
 }
 
-ReduceTileCandidate
-MakeCandidate(const Array<PrimExpr> &source_domain,
-              const Array<PrimExpr> &dst_domain,
-              const std::vector<int> &src_dim_to_dst_dim, int reduce_dim,
-              const TrailingTilePattern &src_pattern, int src_capacity_elems,
-              int dst_capacity_elems, arith::Analyzer *analyzer) {
+ReduceTileCandidate MakeCandidate(const Array<PrimExpr> &source_domain,
+                                  const Array<PrimExpr> &dst_domain,
+                                  const std::vector<int> &src_dim_to_dst_dim,
+                                  int reduce_dim,
+                                  const TrailingTilePattern &src_pattern,
+                                  int capacity_elems) {
   int dst_rank = static_cast<int>(dst_domain.size());
   int tile_rank = static_cast<int>(src_pattern.tile_shape.size());
   Array<PrimExpr> src_tile_shape = MakeTileShapeExpr(src_pattern.tile_shape);
@@ -205,7 +204,7 @@ MakeCandidate(const Array<PrimExpr> &source_domain,
   candidate.src_tileview = MakeTrailingTileView(source_domain, src_pattern);
   candidate.src_tile_elems = TileElements(src_pattern.tile_shape);
   candidate.src_partitions =
-      (candidate.src_tile_elems + src_capacity_elems - 1) / src_capacity_elems;
+      (candidate.src_tile_elems + capacity_elems - 1) / capacity_elems;
 
   Array<PrimExpr> dst_tile_shape;
   std::vector<int> dst_exec_axes;
@@ -232,7 +231,7 @@ MakeCandidate(const Array<PrimExpr> &source_domain,
       makeTileView(dst_domain, dst_tile_shape, dst_index_map);
   candidate.dst_tile_elems = TileElements(dst_tile_shape);
   candidate.dst_partitions =
-      (candidate.dst_tile_elems + dst_capacity_elems - 1) / dst_capacity_elems;
+      (candidate.dst_tile_elems + capacity_elems - 1) / capacity_elems;
   return candidate;
 }
 
@@ -243,8 +242,6 @@ TrailingTilePattern ValidateManualSrcTilePattern(
   int src_rank = static_cast<int>(src_region->region.size());
   TrailingTilePattern pattern = ValidateManualTrailingTileView(
       src_region->buffer, manual_tv, src_rank == 1 ? 1 : 2, layout_map, config,
-      analyzer,
-      {TileExtentPolicy::kReductionLayoutBounded, AlignmentMode::kStrict},
       "Manual src TileView for Sunmmio reduction");
 
   for (size_t axis = 0; axis < pattern.tile_shape.size(); ++axis) {
@@ -269,7 +266,7 @@ std::vector<ReduceTileCandidate> EnumerateInferredCandidates(
     TileExtentPolicy extent_policy) {
   std::vector<ReduceTileCandidate> candidates;
   int exec_rank = static_cast<int>(source_domain.size()) == 1 ? 1 : 2;
-  int capacity_elems = GetCapacityElems(config);
+  int capacity_elems = GetDefaultTileElements(config);
   for (const TrailingTilePattern &pattern :
        EnumerateInferredTrailingTilePatterns(
            src_region->buffer, exec_rank, layout_map, config, analyzer,
@@ -288,9 +285,9 @@ std::vector<ReduceTileCandidate> EnumerateInferredCandidates(
       continue;
     }
 
-    candidates.push_back(
-        MakeCandidate(source_domain, dst_domain, src_dim_to_dst_dim, reduce_dim,
-                      pattern, capacity_elems, capacity_elems, analyzer));
+    candidates.push_back(MakeCandidate(source_domain, dst_domain,
+                                       src_dim_to_dst_dim, reduce_dim, pattern,
+                                       capacity_elems));
   }
   return candidates;
 }
@@ -307,10 +304,9 @@ std::vector<ReduceTileCandidate> EnumerateManualCandidates(
       src_rank, static_cast<int>(dst_domain.size()), reduce_dim);
   TrailingTilePattern pattern = ValidateManualSrcTilePattern(
       src_region, manual_tv, layout_map, config, analyzer);
-  int capacity_elems = GetCapacityElems(config);
+  int capacity_elems = GetDefaultTileElements(config);
   return {MakeCandidate(source_domain, dst_domain, src_dim_to_dst_dim,
-                        reduce_dim, pattern, capacity_elems, capacity_elems,
-                        analyzer)};
+                        reduce_dim, pattern, capacity_elems)};
 }
 
 } // namespace
@@ -372,7 +368,7 @@ PlanReduceTileViews(const BufferRegion &src_region,
       auto candidates = EnumerateInferredCandidates(
           src_region, dst_region, source_domain, dst_domain, src_dim_to_dst_dim,
           reduce_dim, layout_map, tile_processor_config, analyzer,
-          TileExtentPolicy::kReductionLayoutBounded);
+          TileExtentPolicy::kLayoutBounded);
       candidates.erase(
           std::remove_if(candidates.begin(), candidates.end(),
                          [&](const ReduceTileCandidate &candidate) {
@@ -388,7 +384,7 @@ PlanReduceTileViews(const BufferRegion &src_region,
     }
     score_aligned_results = compatible_candidates.size() != register_candidates;
     if (compatible_candidates.empty() && hints.dst_tileview.defined())
-      collect_inferred(TileExtentPolicy::kReductionLayoutBounded);
+      collect_inferred(TileExtentPolicy::kLayoutBounded);
   }
 
   ICHECK(!compatible_candidates.empty())
@@ -398,7 +394,7 @@ PlanReduceTileViews(const BufferRegion &src_region,
       << ". The source candidates are incompatible with the reduction "
          "projection and any manual dst TileView hint.";
 
-  // Score candidates to minimize estimated physical tile-unit dispatches.
+  // Score candidates using the shared BF16 element budget.
   //
   // The Sunmmio reduction algorithm (see reduce.cc MakeSunmmioTileReduce)
   // accumulates element-wise across K/t_K iterations, then calls a single
@@ -413,8 +409,8 @@ PlanReduceTileViews(const BufferRegion &src_region,
   // determined by the score:
   //
   // The second term accounts for the partition-local reduction/combine work;
-  // the last term accounts for destination partitions. This keeps semantic
-  // layout tiles distinct from the 4096-bit physical work used to rank them.
+  // the last term accounts for destination partitions. These counts estimate
+  // work in BF16-sized units, even for other operand types.
   //
   // When K is statically known (IntImm), we compare scores exactly via
   // cross-multiplication. When K is dynamic, we compare the asymptotic
@@ -459,7 +455,7 @@ PlanReduceTileViews(const BufferRegion &src_region,
           if (lhs != rhs)
             return lhs < rhs;
         } else {
-          // Dynamic K: compare the asymptotic per-K physical work.
+          // Dynamic K: compare the asymptotic per-K work.
           __int128 lhs = static_cast<__int128>(a.src_partitions) *
                          b.reduce_tile_extent * b.dst_tile_elems;
           __int128 rhs = static_cast<__int128>(b.src_partitions) *

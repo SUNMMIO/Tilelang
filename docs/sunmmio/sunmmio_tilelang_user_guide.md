@@ -776,7 +776,7 @@ ODMA transpose is asynchronous. The compiler inserts synchronization before a de
 **`T.Tiles`**
 
 ```python
-for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, max_tile_elements=None):
+for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, tile_shape=None):
     ...
 ```
 
@@ -786,8 +786,19 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ma
 - `parallel`: whether to declare that there is no cross-iteration dependency between different tile iterations. The default is `False`.
 - `unroll` requests loop unrolling by a factor of `1`, `2`, `4`, `8`, or `16`. A single factor applies to the outermost loop. A tuple gives one factor per logical axis. For example, `unroll=(None, 4)` leaves the first axis unspecified and requests four iterations on the second.
 - `unroll_and_jam` requests unrolling with fusion of the inner loops. It accepts the same factors and tuples as `unroll`. When scopes fuse, the compiler takes the smallest explicit factor for each hint on each shared loop. Scalar fallback drops both hints.
-- `max_tile_elements` sets a positive upper bound for the number of elements in an inferred execution tile. By default, planning uses the number of BF16 elements in a register. A larger bound allows wider tiles when the layout supports them and the tile divides the domain.
+- `tile_shape` specifies the exact execution tile for this loop only. Pass a tuple or list of positive integers in logical `domain` order, one per axis. Omit it for automatic planning with a default budget of one vector register in BF16 elements (256 on A4E).
 - Return value: tile loop iteration variables. The number of variables is determined by the rank of `domain`.
+
+Different loops over the same buffer can request different tile shapes. For a BF16 matrix with a `32×32` ZZ block, tune `tile_m` over `8`, `16`, and `32` to use 1, 2, or 4 vector registers per full tile.
+
+```python
+for i, j in T.Tiles([M, N], parallel=True, tile_shape=(tile_m, 32)):
+    B_shared[i, j] = A_shared[i, j] + A_shared[i, j]
+```
+
+The shape must respect the layout, access offsets, and any existing `T.annotate_tileview` constraints. Each full-tile operand must span a whole number of vector registers. On A4E, `prod(tile_shape) × dtype.bits` must be a multiple of 4096. For example, `(4, 32)` fits FP32 but would cover only half a register for a full BF16 input. Broadcast vectors keep their own access widths. This count is per operand. Peak register usage also depends on temporary values and their live ranges.
+
+With `for j, i in T.Tiles([N, M], tile_shape=(32, 16))`, an access to `A_shared[i, j]` uses a `16×32` matrix tile. Use extent 1 for serial axes. Tail tiles keep the usual predicates. Incompatible requests fail at compile time so the tuner can discard those candidates.
 
 When the loop body contains accumulation, reduction, or cross-iteration dependencies, do not set `parallel` to `True`.
 `unroll` does not request fast math and does not guarantee that the final backend will unroll the loop. Downstream optimization may preserve, change, or ignore the hint, so the optimized LLVM IR and final ELF can remain unchanged. Treat it as a kernel tuning parameter and validate correctness, code size, register/stack use, and cycles for the selected workload.

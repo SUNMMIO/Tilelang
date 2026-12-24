@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -42,6 +43,7 @@ struct AccessTileCandidate {
 };
 
 struct AccessInfo {
+  Buffer buffer;
   std::unordered_set<int> used_domain_axes;
   std::vector<AccessTileCandidate> strict_candidates;
   std::vector<AccessTileCandidate> relaxed_candidates;
@@ -52,10 +54,11 @@ struct ExecutionPlanCandidate {
   std::vector<int> tile_shape;
 };
 
-struct ExecutionTileLimits {
+struct ExecutionTileRequest {
   int64_t max_elements;
-  int64_t register_elements;
-  bool has_wide_manual_view;
+  int register_bits;
+  // Empty for inference. A user shape is indexed by logical domain axis.
+  Array<PrimExpr> shape;
 };
 
 class BufferAccessCollector : public StmtExprVisitor {
@@ -259,10 +262,9 @@ std::vector<AccessTileCandidate> EnumerateManualCandidates(
     int exec_rank, const Map<Buffer, Layout> &layout_map,
     const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer) {
   std::vector<AccessTileCandidate> candidates;
-  TrailingTilePattern pattern = ValidateManualTrailingTileView(
-      buffer, manual_tv, exec_rank, layout_map, config, analyzer,
-      {TileExtentPolicy::kTilesExecutionLayoutBounded, AlignmentMode::kStrict},
-      "TileView inside T.Tiles");
+  TrailingTilePattern pattern =
+      ValidateManualTrailingTileView(buffer, manual_tv, exec_rank, layout_map,
+                                     config, "TileView inside T.Tiles");
   AddCandidateFromPattern(&candidates, buffer, indices, bindings, pattern,
                           analyzer, /*strict_checks=*/true);
   return candidates;
@@ -278,7 +280,7 @@ std::vector<AccessTileCandidate> EnumerateInferredCandidates(
   for (const TrailingTilePattern &pattern :
        EnumerateInferredTrailingTilePatterns(
            buffer, exec_rank, layout_map, config, analyzer,
-           {TileExtentPolicy::kTilesExecutionLayoutBounded, alignment_mode})) {
+           {TileExtentPolicy::kLayoutBounded, alignment_mode})) {
     AddCandidateFromPattern(&candidates, buffer, indices, bindings, pattern,
                             analyzer, /*strict_checks=*/false);
   }
@@ -785,7 +787,7 @@ std::optional<std::vector<AccessInfo>> AnalyzeAccessesForExecutionAxes(
           relaxed_candidates.end());
     }
 
-    analyzed_accesses.push_back({std::move(used_domain_axes),
+    analyzed_accesses.push_back({access.buffer, std::move(used_domain_axes),
                                  std::move(candidates),
                                  std::move(relaxed_candidates)});
   }
@@ -872,8 +874,8 @@ CollectRank2PlanCandidates(const std::vector<AccessTileCandidate> &candidates) {
 std::optional<TileViewPlan>
 TrySelectPlan(const Array<PrimExpr> &domain,
               const std::vector<AccessInfo> &accesses, int domain_rank,
-              int exec_rank, arith::Analyzer *analyzer, AlignmentMode mode,
-              ExecutionTileLimits limits, int rank1_domain_axis = 0) {
+              int exec_rank, AlignmentMode mode,
+              const ExecutionTileRequest &request, int rank1_domain_axis = 0) {
   for (const auto &access : accesses) {
     if (exec_rank == 1 &&
         access.used_domain_axes.count(rank1_domain_axis) == 0) {
@@ -887,19 +889,36 @@ TrySelectPlan(const Array<PrimExpr> &domain,
                         const std::vector<int> &execution_axes)
       -> std::optional<TileViewPlan> {
     Array<PrimExpr> tiled_dims;
-    // Explicit views can intentionally span padding. Keep their predicates
-    // while restricting inferred wide execution tiles to complete partitions.
-    bool requires_full_tiles =
-        !limits.has_wide_manual_view &&
-        TileElements(tile_shape) > limits.register_elements;
     for (size_t axis = 0; axis < tile_shape.size(); ++axis) {
       int domain_axis = execution_axes[axis];
-      if (requires_full_tiles &&
-          !CanProveDivisible(analyzer, domain[domain_axis],
-                             GetStaticIntValue(tile_shape[axis]))) {
+      if (!request.shape.empty() &&
+          GetStaticIntValue(request.shape[domain_axis]) !=
+              GetStaticIntValue(tile_shape[axis]))
         return std::nullopt;
-      }
       tiled_dims.push_back(Integer(domain_axis - domain_rank));
+    }
+
+    if (!request.shape.empty()) {
+      // Any remaining serial axes must have been requested with extent 1.
+      if (TileElements(tile_shape) != request.max_elements)
+        return std::nullopt;
+      for (const auto &access : accesses) {
+        // A projected operand (e.g. bias[j] in a matrix loop) uses a slice.
+        if (!std::all_of(execution_axes.begin(), execution_axes.end(),
+                         [&](int axis) {
+                           return is_one(request.shape[axis]) ||
+                                  access.used_domain_axes.count(axis);
+                         }))
+          continue;
+        int bits = GetElementBits(access.buffer);
+        int group =
+            request.register_bits / std::gcd(request.register_bits, bits);
+        ICHECK_EQ(request.max_elements % group, 0)
+            << "T.Tiles tile_shape " << request.shape << " for "
+            << access.buffer->name << " (" << access.buffer->dtype
+            << ") must span whole " << request.register_bits
+            << "-bit vector registers (" << group << " elements per group).";
+      }
     }
     return TileViewPlan{makeTileView(domain, tile_shape, tiled_dims),
                         execution_axes, mode == AlignmentMode::kRelaxed};
@@ -924,7 +943,7 @@ TrySelectPlan(const Array<PrimExpr> &domain,
     std::sort(plan_extents.begin(), plan_extents.end(), std::greater<int>());
 
     for (int tile_extent : plan_extents) {
-      if (tile_extent > limits.max_elements)
+      if (tile_extent > request.max_elements)
         continue;
       bool all_supported = true;
       for (const auto &access : accesses) {
@@ -1002,7 +1021,7 @@ TrySelectPlan(const Array<PrimExpr> &domain,
       });
 
   for (const auto &plan_candidate : plan_candidates) {
-    if (TileElements(plan_candidate.tile_shape) > limits.max_elements)
+    if (TileElements(plan_candidate.tile_shape) > request.max_elements)
       continue;
     const auto &exec_domain_axes = plan_candidate.execution_domain_axes;
     int tile_height = plan_candidate.tile_shape[0];
@@ -1052,23 +1071,24 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
   int domain_rank = static_cast<int>(domain.size());
   int exec_rank = domain_rank == 1 ? 1 : 2;
 
-  int64_t default_limit = GetCapacityElems(tile_processor_config);
-  int64_t max_tile_elements = default_limit;
-  for (const auto &access : accesses) {
-    auto hint = manual_tileviews.find(access.buffer->data);
-    if (hint != manual_tileviews.end())
-      max_tile_elements =
-          std::max(max_tile_elements, TileElements(hint->second->TileShape()));
-  }
-  bool has_wide_manual_view = max_tile_elements > default_limit;
+  ExecutionTileRequest request{GetDefaultTileElements(tile_processor_config),
+                               tile_processor_config.register_bits,
+                               {}};
   const auto &annotations = scope_loops.front()->annotations;
-  auto limit = annotations.find(attr::kTileMaxElements);
-  if (limit != annotations.end()) {
-    max_tile_elements = Downcast<Integer>((*limit).second)->value;
-    ICHECK_GT(max_tile_elements, 0);
+  if (auto shape = annotations.Get(attr::kTileRequestedShape)) {
+    request.shape = Downcast<Array<PrimExpr>>(shape.value());
+    ICHECK_EQ(request.shape.size(), domain.size());
+    request.max_elements = TileElements(request.shape);
+  } else {
+    // Existing per-buffer views may deliberately span padding or many
+    // registers.
+    for (const auto &access : accesses) {
+      auto hint = manual_tileviews.find(access.buffer->data);
+      if (hint != manual_tileviews.end())
+        request.max_elements = std::max(
+            request.max_elements, TileElements(hint->second->TileShape()));
+    }
   }
-  ExecutionTileLimits limits{max_tile_elements, default_limit,
-                             has_wide_manual_view};
 
   arith::Analyzer analyzer;
   std::unordered_set<const BufferNode *> warned_unsupported_bridge_buffers;
@@ -1087,13 +1107,16 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
     cross_carrier_domain_extent = static_cast<int>(static_domain_extent);
   }
 
-  std::optional<TileViewPlan> small_2d_plan =
-      TryPlanDomainSizedSmall2D(domain, loop_vars, accesses, manual_tileviews,
-                                layout_map, tile_processor_config, &analyzer);
-  if (small_2d_plan &&
-      TileElements(small_2d_plan->execution_tileview->TileShape()) >
-          limits.max_elements)
-    small_2d_plan.reset();
+  std::optional<TileViewPlan> small_2d_plan;
+  if (request.shape.empty()) {
+    small_2d_plan =
+        TryPlanDomainSizedSmall2D(domain, loop_vars, accesses, manual_tileviews,
+                                  layout_map, tile_processor_config, &analyzer);
+    if (small_2d_plan &&
+        TileElements(small_2d_plan->execution_tileview->TileShape()) >
+            request.max_elements)
+      small_2d_plan.reset();
+  }
   auto choose_normal_or_small = [&](const TileViewPlan &normal_plan) {
     if (small_2d_plan.has_value() &&
         normal_plan.execution_tileview->TileDim() == 2 &&
@@ -1113,15 +1136,15 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
       /*rank_reduction_search=*/false, cross_carrier_domain_extent,
       &warned_unsupported_bridge_buffers);
   if (full_rank_accesses.has_value()) {
-    if (auto plan = TrySelectPlan(domain, full_rank_accesses.value(),
-                                  domain_rank, exec_rank, &analyzer,
-                                  AlignmentMode::kStrict, limits)) {
+    if (auto plan =
+            TrySelectPlan(domain, full_rank_accesses.value(), domain_rank,
+                          exec_rank, AlignmentMode::kStrict, request)) {
       return choose_normal_or_small(plan.value());
     }
 
-    if (auto plan = TrySelectPlan(domain, full_rank_accesses.value(),
-                                  domain_rank, exec_rank, &analyzer,
-                                  AlignmentMode::kRelaxed, limits)) {
+    if (auto plan =
+            TrySelectPlan(domain, full_rank_accesses.value(), domain_rank,
+                          exec_rank, AlignmentMode::kRelaxed, request)) {
       return choose_normal_or_small(plan.value());
     }
   }
@@ -1143,16 +1166,14 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
       if (!rank1_accesses.has_value()) {
         continue;
       }
-      if (auto plan =
-              TrySelectPlan(domain, rank1_accesses.value(), domain_rank,
-                            /*exec_rank=*/1, &analyzer, AlignmentMode::kStrict,
-                            limits, domain_axis)) {
+      if (auto plan = TrySelectPlan(domain, rank1_accesses.value(), domain_rank,
+                                    /*exec_rank=*/1, AlignmentMode::kStrict,
+                                    request, domain_axis)) {
         return plan;
       }
-      if (auto plan =
-              TrySelectPlan(domain, rank1_accesses.value(), domain_rank,
-                            /*exec_rank=*/1, &analyzer, AlignmentMode::kRelaxed,
-                            limits, domain_axis)) {
+      if (auto plan = TrySelectPlan(domain, rank1_accesses.value(), domain_rank,
+                                    /*exec_rank=*/1, AlignmentMode::kRelaxed,
+                                    request, domain_axis)) {
         return plan;
       }
     }

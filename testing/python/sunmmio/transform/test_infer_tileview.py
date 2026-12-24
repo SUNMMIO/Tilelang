@@ -207,10 +207,21 @@ def test_infer_tileview_2d_with_layout_annotation():
     assert_scope_plan(mod, expected_tile_size=[8, 32], expected_execution_domain_axes=[0, 1])
 
 
-@pytest.mark.parametrize(("limit", "expected_rows"), [(None, 8), (128, 4), (512, 16), (1024, 32)])
-@pytest.mark.parametrize("dtype", ["float16", "float32"])
-def test_infer_tileview_zz_respects_execution_tile_limit(dtype, limit, expected_rows):
-    """An explicit bound can shrink or widen a ZZ tile across element types."""
+@pytest.mark.parametrize(
+    ("dtype", "tile_shape", "expected_rows"),
+    [
+        ("float16", None, 8),
+        ("float32", None, 8),
+        ("float32", (4, 32), 4),
+        ("float16", (8, 32), 8),
+        ("bfloat16", (16, 32), 16),
+        ("float32", (16, 32), 16),
+        ("bfloat16", (32, 32), 32),
+        ("float32", (32, 32), 32),
+    ],
+)
+def test_zz_execution_tile_shape(dtype, tile_shape, expected_rows):
+    """Explicit extents are exact, while the inferred budget is shared across dtypes."""
     M, N = 128, 128
 
     @T.prim_func
@@ -230,7 +241,7 @@ def test_infer_tileview_zz_respects_execution_tile_limit(dtype, limit, expected_
             )
 
             T.copy(A, A_shared)
-            for i, j in T.Tiles([M, N], parallel=True, max_tile_elements=limit):
+            for i, j in T.Tiles([M, N], parallel=True, tile_shape=tile_shape):
                 B_shared[i, j] = A_shared[i, j] + A_shared[i, j]
             T.copy(B_shared, B)
 
@@ -241,8 +252,8 @@ def test_infer_tileview_zz_respects_execution_tile_limit(dtype, limit, expected_
     assert_scope_plan(mod, expected_tile_size=[expected_rows, 32], expected_execution_domain_axes=[0, 1])
 
 
-@pytest.mark.parametrize(("offset", "limit", "rows"), [(6, None, 2), (0, 192, 4)])
-def test_infer_tileview_respects_zz_block_height(offset, limit, rows):
+@pytest.mark.parametrize(("offset", "rows"), [(6, 2), (12, 4)])
+def test_infer_tileview_respects_zz_block_height(offset, rows):
     """A 6-row tile divides 96 covered rows but would cross a 32-row block."""
     shape = (96, 64)
     layout = make_zz_layout(shape)
@@ -258,7 +269,7 @@ def test_infer_tileview_respects_zz_block_height(offset, limit, rows):
             b = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
             T.copy(A, a)
             T.copy(A, b)
-            for i, j in T.Tiles([96 - offset, 64], parallel=True, max_tile_elements=limit):
+            for i, j in T.Tiles([96 - offset, 64], parallel=True):
                 b[i, j] = a[i + offset, j] + a[i + offset, j]
             T.copy(b, B)
 
@@ -266,6 +277,88 @@ def test_infer_tileview_respects_zz_block_height(offset, limit, rows):
     with tvm.target.Target(target):
         mod = apply_sunmmio_passes(IRModule({"main": main}), target)
     assert_scope_plan(mod, expected_tile_size=[rows, 32], expected_execution_domain_axes=[0, 1])
+
+
+def test_tile_shape_is_local_to_one_loop():
+    shape = (96, 64)
+    placement = T.placement.replicated()
+    layout = make_zz_layout(shape)
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        B: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+    ):
+        with T.Kernel():
+            a = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+            b = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+            T.copy(A, a)
+            for i, j in T.Tiles(shape, tile_shape=(16, 32)):
+                b[i, j] = a[i, j] + a[i, j]
+            for i, j in T.Tiles(shape):
+                a[i, j] = b[i, j] + b[i, j]
+            for i, j in T.Tiles(shape, tile_shape=[32, 32]):
+                b[i, j] = a[i, j] + a[i, j]
+            T.copy(b, B)
+
+    target = tvm.target.Target(SUNMMIO_TARGET_DESC)
+    with tvm.target.Target(target):
+        mod = apply_sunmmio_passes(IRModule({"main": main}), target)
+    assert collect_scope_plans(mod["main"]) == [([16, 32], [0, 1]), ([8, 32], [0, 1]), ([32, 32], [0, 1])]
+    assert "tile.requested_shape" not in mod.script()
+
+
+@pytest.mark.parametrize(
+    ("tile_shape", "offset", "manual", "error"),
+    [
+        ((4, 32), 0, False, "4096-bit vector registers"),
+        ((16, 16), 0, False, "Cannot realize T.Tiles tile_shape"),
+        ((24, 32), 0, False, "Cannot realize T.Tiles tile_shape"),
+        ((8, 32), 6, False, "Cannot realize T.Tiles tile_shape"),
+        ((16, 32), 0, True, "Cannot realize T.Tiles tile_shape"),
+    ],
+)
+def test_explicit_shape_cannot_silently_change(tile_shape, offset, manual, error):
+    shape = (96, 64)
+    placement = T.placement.replicated()
+    layout = make_zz_layout(shape)
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        B: T.MeshTensor(shape, placement, T.float32, layout=layout),
+    ):
+        with T.Kernel():
+            a = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+            b = T.alloc_shared(shape, T.float32, scope="shared.rsram")
+            if manual:
+                T.annotate_tileview({a: ([8, 32], [-2, -1])})
+            T.copy(A, a)
+            for i, j in T.Tiles([96 - offset, 64], tile_shape=tile_shape):
+                b[i, j] = T.cast(a[i + offset, j], T.float32)
+            T.copy(b, B)
+
+    target = tvm.target.Target(SUNMMIO_TARGET_DESC)
+    with tvm.target.Target(target), pytest.raises(tvm.error.InternalError, match=error):
+        apply_sunmmio_passes(IRModule({"main": main}), target)
+
+
+@pytest.mark.parametrize(("n", "width"), [(1024, 512), (1536, 768)])
+def test_loop_tile_shape_1d(n, width):
+    @T.prim_func
+    def main(A: T.Tensor((n,), T.bfloat16), B: T.Tensor((n,), T.bfloat16)):
+        with T.Kernel():
+            a = T.alloc_shared((n,), T.bfloat16, scope="shared.rsram")
+            b = T.alloc_shared((n,), T.bfloat16, scope="shared.rsram")
+            T.copy(A, a)
+            for i in T.Tiles([n], tile_shape=(width,)):
+                b[i] = a[i] + a[i]
+            T.copy(b, B)
+
+    target = tvm.target.Target(SUNMMIO_TARGET_DESC)
+    with tvm.target.Target(target):
+        mod = apply_sunmmio_passes(IRModule({"main": main}), target)
+    assert_scope_plan(mod, expected_tile_size=[width], expected_execution_domain_axes=[0])
 
 
 def test_infer_tileview_layout_bounded_rank1_uses_covered_extent_and_predicate():
@@ -309,7 +402,7 @@ def test_infer_tileview_layout_bounded_rank1_uses_covered_extent_and_predicate()
 
 
 def test_infer_tileview_layout_bounded_rowmajor_uses_full_2d_region():
-    """A larger explicit limit allows a full dense row-major execution tile."""
+    """A loop may request the full dense row-major execution tile."""
     M, N = 8, 128
 
     @T.prim_func
@@ -329,7 +422,7 @@ def test_infer_tileview_layout_bounded_rowmajor_uses_full_2d_region():
             )
 
             T.copy(A, A_shared)
-            for i, j in T.Tiles([M, N], parallel=True, max_tile_elements=M * N):
+            for i, j in T.Tiles([M, N], parallel=True, tile_shape=(M, N)):
                 B_shared[i, j] = A_shared[i, j] + A_shared[i, j]
             T.copy(B_shared, B)
 
@@ -1119,7 +1212,8 @@ def test_infer_scope_local_subaligned_then_direct_rank1_tiles():
     assert sorted(collect_scope_plans(mod["main"])) == [([H], [0]), ([W], [0])]
 
 
-def test_infer_tileview_swapped_domain_binding():
+@pytest.mark.parametrize(("tile_shape", "rows"), [(None, 8), ((32, 16), 16)])
+def test_infer_tileview_swapped_domain_binding(tile_shape, rows):
     """Execution axes should be inferred from access bindings, not loop order."""
     M, N = 256, 128
 
@@ -1137,7 +1231,7 @@ def test_infer_tileview_swapped_domain_binding():
             T.copy(A[0:M, 0:N], A_shared)
             T.copy(B[0:M, 0:N], B_shared)
 
-            for j, i in T.Tiles([N, M], parallel=True):
+            for j, i in T.Tiles([N, M], parallel=True, tile_shape=tile_shape):
                 C_shared[i, j] = A_shared[i, j] * B_shared[i, j]
 
             T.copy(C_shared, C[0:M, 0:N])
@@ -1146,7 +1240,7 @@ def test_infer_tileview_swapped_domain_binding():
     target = tvm.target.Target(SUNMMIO_TARGET_DESC)
     with tvm.target.Target(target):
         mod = apply_sunmmio_passes(mod, target)
-    assert_scope_plan(mod, expected_tile_size=[8, 32], expected_execution_domain_axes=[1, 0])
+    assert_scope_plan(mod, expected_tile_size=[rows, 32], expected_execution_domain_axes=[1, 0])
 
 
 # ---------------------------------------------------------
@@ -1305,7 +1399,8 @@ def test_manual_layout_bounded_rowmajor_rejects_shape_beyond_covered_shape():
         apply_sunmmio_passes(mod, target)
 
 
-def test_infer_tileview_3d_swapped_domain_binding():
+@pytest.mark.parametrize("tile_shape", [None, (1, 128, 2)])
+def test_infer_tileview_3d_swapped_domain_binding(tile_shape):
     """Trailing 2D execution axes should be inferred independently of loop order."""
     K, M, N = 4, 256, 128
 
@@ -1323,7 +1418,7 @@ def test_infer_tileview_3d_swapped_domain_binding():
             T.copy(A[0:M, 0:N], A_shared[0, :, :])
             T.copy(B[0:M, 0:N], B_shared[0, :, :])
 
-            for k, j, i in T.Tiles([K, N, M], parallel=True):
+            for k, j, i in T.Tiles([K, N, M], parallel=True, tile_shape=tile_shape):
                 C_shared[k, i, j] = A_shared[k, i, j] * B_shared[k, i, j]
 
             T.copy(C_shared[0, :, :], C[0:M, 0:N])

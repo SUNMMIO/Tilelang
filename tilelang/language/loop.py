@@ -98,7 +98,7 @@ def Tiles(
     unroll: _TileHint = None,
     unroll_and_jam: _TileHint = None,
     *,
-    max_tile_elements: int | None = None,
+    tile_shape: tuple[int, ...] | list[int] | None = None,
 ):
     """Construct a tiled loop over an explicit logical domain.
 
@@ -118,9 +118,12 @@ def Tiles(
     unroll_and_jam:
         Optional unroll-and-jam factor, with the same scalar and tuple forms.
 
-    max_tile_elements:
-        Optional positive ceiling on the logical execution tile for this loop.
-        Bounds inferred TileViews subject to the buffer layouts and domain.
+    tile_shape:
+        Exact tile extents in logical domain order, local to this loop.
+        For example, (16, 32) spans two A4E vector registers for BF16.
+        Full-tile operands must each span whole registers. Projected loads
+        (such as a broadcast bias) keep their own access width. An incompatible
+        shape is a compile error. Omit it to infer the execution tile.
     """
     extents = tuple(domain.shape if isinstance(domain, tir.Buffer) else domain)
     annotations: dict[str, Any] = {
@@ -128,10 +131,12 @@ def Tiles(
         "tile.domain": extents,
         "tile.loop_stage": IntImm("int32", 0),  # Before tile loop legalization.
     }
-    if max_tile_elements is not None:
-        if type(max_tile_elements) is not int or not 0 < max_tile_elements < 2**63:
-            raise ValueError("T.Tiles max_tile_elements must be a positive static int64")
-        annotations["tile.max_elements"] = IntImm("int64", max_tile_elements)
+    if tile_shape is not None:
+        if not isinstance(tile_shape, (tuple, list)) or len(tile_shape) != len(extents):
+            raise ValueError("T.Tiles tile_shape requires one extent per logical axis")
+        if any(type(size) is not int or not 0 < size < 2**31 for size in tile_shape):
+            raise ValueError("T.Tiles tile_shape requires positive static int32 extents")
+        annotations["tile.requested_shape"] = tuple(IntImm("int32", size) for size in tile_shape)
     for name, hint in (("unroll", unroll), ("unroll_and_jam", unroll_and_jam)):
         if hint is not None:
             annotations[f"tile.loop_{name}"] = _tile_factors(name, hint, len(extents))

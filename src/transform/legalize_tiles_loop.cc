@@ -434,7 +434,7 @@ private:
         auto *n = rewritten.CopyOnWrite();
         n->annotations.erase(attr::tile_level_loop);
         n->annotations.erase(attr::kTileDomain);
-        n->annotations.erase(attr::kTileMaxElements);
+        n->annotations.erase(attr::kTileRequestedShape);
         n->annotations.erase(attr::kTileLoopStage);
         n->annotations.erase(attr::kTileLoopUnroll);
         n->annotations.erase(attr::kTileLoopUnrollAndJam);
@@ -552,7 +552,9 @@ private:
       if (TilesParallelWriteChecker::IsParallelTileLoop(loop)) {
         TilesParallelWriteChecker::Check(ffi::GetRef<For>(loop));
       }
-      if (domain.size() == 1) {
+      // The pack rewrite chooses its own lane count and bypasses planning.
+      auto requested_shape = loop->annotations.Get(attr::kTileRequestedShape);
+      if (domain.size() == 1 && !requested_shape) {
         if (auto packed = TryPackLanes(loop, layout_map_,
                                        tile_processor_config_, allocated_))
           return packed.value();
@@ -566,6 +568,11 @@ private:
                                                 tileviews_, layout_map_,
                                                 tile_processor_config_);
       if (!plan.has_value()) {
+        ICHECK(!requested_shape)
+            << "Cannot realize T.Tiles tile_shape " << requested_shape.value()
+            << " for domain " << domain
+            << ". Check buffer layouts, access offsets and "
+               "T.annotate_tileview.";
         bool drops_unroll = std::any_of(
             scope_loops.begin(), scope_loops.end(), [](const ForNode *axis) {
               return axis->annotations.count(attr::kTileLoopUnroll) != 0 ||
@@ -629,7 +636,7 @@ private:
     n->body = new_body;
 
     // Attach normalized loop annotations
-    n->annotations.erase(attr::kTileMaxElements);
+    n->annotations.erase(attr::kTileRequestedShape);
     n->annotations.Set(attr::tile_tile_size, tv->TileShape());
     n->annotations.Set(attr::kTileLoopStage,
                        Integer(static_cast<int>(TileLoopStage::kLegalized)));

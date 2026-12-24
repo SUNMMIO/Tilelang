@@ -71,15 +71,12 @@ enum class AlignmentMode {
 /*!
  * \brief Selects the semantic extent limit used by a TileView consumer.
  *
- * Execution TileViews may span the layout-defined contiguous envelope and be
- * split into register-sized partitions later by NPU-IR. Reduction uses a
- * separate policy because its lowering and cost model impose additional
- * capability checks. Scalar carrier TileViews use the same element budget.
+ * All candidates must fit the layout. Consumers can additionally restrict
+ * candidates to the default BF16 element budget.
  */
 enum class TileExtentPolicy {
   kRegisterBounded,
-  kTilesExecutionLayoutBounded,
-  kReductionLayoutBounded,
+  kLayoutBounded,
 };
 
 struct TilePatternOptions {
@@ -99,17 +96,16 @@ int64_t GetStaticIntValue(const PrimExpr &expr, int64_t fallback = -1);
 /*!
  * \brief Return the scalar element bit-width used by the buffer.
  *
- * TileView planning models register capacity in elements, so the planners first
- * normalize Sunmmio register width against the buffer element type.
+ * Physical transfer sizes and register alignment depend on the actual dtype.
  */
 int GetElementBits(const Buffer &buffer);
 
 /*!
  * \brief Return the modeled Sunmmio tile capacity in BF16 elements.
  *
- * Execution tiles share this element budget across scalar dtypes.
+ * This is a logical planning budget. Physical register usage depends on dtype.
  */
-int GetCapacityElems(const SunmmioTileProcessorConfig &config);
+int GetDefaultTileElements(const SunmmioTileProcessorConfig &config);
 
 /*!
  * \brief Check whether a tile chunk occupies an alignment-sized number of
@@ -226,8 +222,7 @@ std::vector<TrailingTilePattern> EnumerateInferredTrailingTilePatterns(
 TrailingTilePattern ValidateManualTrailingTileView(
     const Buffer &buffer, const TileView &manual_tv, int exec_rank,
     const Map<Buffer, Layout> &layout_map,
-    const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer,
-    TilePatternOptions options, const char *usage);
+    const SunmmioTileProcessorConfig &config, const char *usage);
 
 } // namespace tl
 } // namespace tvm
