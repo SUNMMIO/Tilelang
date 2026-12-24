@@ -130,8 +130,8 @@ def slot_kernel(period, partial, world_size: int = 1):
 
 @pytest.mark.parametrize(
     "period,partial,needs_wait",
-    [(0, False, False), (4, False, False), (2, False, True), (1, False, True), (0, True, True)],
-    ids=["linear", "rotation", "wrap", "same-slot", "partial-overlap"],
+    [(0, False, False), (4, False, False), (2, False, False), (3, False, False), (1, False, True), (0, True, True)],
+    ids=["linear", "rotation", "ping-pong", "triple-buffer", "same-slot", "partial-overlap"],
 )
 def test_cross_iteration_copy_protects_previous_sends(tmp_path, period, partial, needs_wait):
     _, source = generate(slot_kernel, tmp_path, period=period, partial=partial)

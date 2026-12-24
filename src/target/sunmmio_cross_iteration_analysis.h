@@ -2,6 +2,8 @@
 #ifndef TVM_TL_TARGET_SUNMMIO_CROSS_ITERATION_ANALYSIS_H_
 #define TVM_TL_TARGET_SUNMMIO_CROSS_ITERATION_ANALYSIS_H_
 
+#include <optional>
+
 #include <tvm/node/structural_equal.h>
 #include <tvm/tir/stmt.h>
 
@@ -15,6 +17,9 @@ namespace tl {
 struct IterationDomain {
   const tir::ForNode &loop;
   ffi::Map<tir::Var, Range> invariants;
+  // Caller-proven upper bound on i - j for every relevant pair j < i.
+  // Without one, consider all earlier iterations.
+  std::optional<int64_t> max_distance = std::nullopt;
 };
 
 namespace cross_iteration {
@@ -24,7 +29,7 @@ namespace cross_iteration {
 // the value introduces a fresh opaque variable, which cannot match here.
 inline bool Separated(PrimExpr start, FiniteWidthInteger::Wide width,
                       const IterationDomain &domain,
-                      FiniteWidthInteger::Wide count) {
+                      FiniteWidthInteger::Wide max_distance) {
   using namespace tir;
   auto invariant = [&](const PrimExpr &value) {
     return value.as<IntImmNode>() ||
@@ -57,9 +62,9 @@ inline bool Separated(PrimExpr start, FiniteWidthInteger::Wide width,
       start = index;
     } else if (auto *mod = start.as<FloorModNode>(); mod && !rotated) {
       // Equal residues require a nonzero iteration distance divisible by
-      // the period. Every distance is in [1, count - 1].
+      // the period. Every relevant distance is in [1, max_distance].
       auto period = FiniteWidthInteger::Literal(mod->b);
-      if (!period || count > *period)
+      if (!period || max_distance >= *period)
         return false;
       rotated = true;
       start = mod->a;
@@ -72,10 +77,9 @@ inline bool Separated(PrimExpr start, FiniteWidthInteger::Wide width,
 
 } // namespace cross_iteration
 
-// Sufficient proof for every earlier iteration j < i of the same serial
-// loop. Both regions must already describe physical accesses in a common
-// compact view. False includes unknown. No assumption about completion or
-// the distance to the most recent access is needed.
+// Sufficient proof for all pairs j < i in the supplied domain. Both regions
+// must describe physical accesses in a common compact view. False includes
+// unknown. Keep the full IV range for overflow checks even for adjacent pairs.
 inline bool CanProveDisjointAcrossIterations(const tir::BufferRegion &earlier,
                                              const tir::BufferRegion &later,
                                              const IterationDomain &domain) {
@@ -95,6 +99,13 @@ inline bool CanProveDisjointAcrossIterations(const tir::BufferRegion &earlier,
   auto count = FiniteWidthInteger::Literal(loop.extent);
   if (!lo || !count || *count < 2 || *count >= INT64_MAX)
     return false;
+  auto distance = *count - 1;
+  if (domain.max_distance) {
+    if (*domain.max_distance < 1)
+      return false;
+    distance =
+        std::min<FiniteWidthInteger::Wide>(distance, *domain.max_distance);
+  }
   arith::Analyzer analyzer;
   FiniteWidthInteger facts(&analyzer);
   auto type = facts.Analyze(loop.loop_var).range;
@@ -118,7 +129,7 @@ inline bool CanProveDisjointAcrossIterations(const tir::BufferRegion &earlier,
       continue;
     auto start = facts.Analyze(a->min);
     if (start.valid && cross_iteration::Separated(start.expr, std::max(*x, *y),
-                                                  domain, *count))
+                                                  domain, distance))
       return true;
   }
   return false;

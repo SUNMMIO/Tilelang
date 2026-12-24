@@ -765,14 +765,15 @@ def test_index_storage_writes_preserve_queued_and_inflight_sources(submitted, in
     assert "tl.dist_wait_send" in events[events.index("tl.dist_submit_") + 1 : overwrite]
 
 
-@pytest.mark.parametrize("mode", ["unique", "skipped-submit", "current", "outer", "queued"])
+@pytest.mark.parametrize("mode", ["unique", "skipped-submit", "continue-before", "continue-after", "current", "outer", "queued"])
 def test_cross_iteration_source_provenance(mode):
     src = tvm.tir.decl_buffer((1024,), "int32", name="src", scope="shared.rsram")
     dst = tvm.tir.decl_buffer((256,), "int32", name="dst", scope="shared.rsram")
     i = tvm.tir.Var("i", "int32")
     # Skipping the middle submit leaves iteration 0 live when iteration 2
-    # reuses its slot. Other modes use distinct slots within each invocation.
-    start = (i % 2 if mode == "skipped-submit" else i) * 256
+    # reuses its slot. A continue after submit has already drained iteration 0.
+    reuse = mode in ("skipped-submit", "continue-before", "continue-after")
+    start = (i % 2 if reuse else i) * 256
 
     def region(buffer, access, offset):
         return tvm.tir.Call("handle", tvm.ir.Op.get("tl.tileop.region"), [buffer[offset], access, 256])
@@ -785,8 +786,12 @@ def test_cross_iteration_source_provenance(mode):
     send = put(start)
     if mode != "queued":
         send = tvm.tir.SeqStmt([send, _dist_leaf("dist_submit_")])
-    conditional = tvm.tir.IfThenElse(i != 1, send, None)
-    body = [conditional, write] if mode in ("current", "queued") else [write, conditional]
+    if mode in ("continue-before", "continue-after"):
+        jump = tvm.tir.IfThenElse(i == 1, _loop_jump("continue"), None)
+        body = [write, jump, send] if mode == "continue-before" else [write, send, jump]
+    else:
+        conditional = tvm.tir.IfThenElse(i != 1, send, None)
+        body = [conditional, write] if mode in ("current", "queued") else [write, conditional]
     loop = tvm.tir.For(i, 0, 4, tvm.tir.ForKind.SERIAL, tvm.tir.SeqStmt(body))
     if mode == "outer":
         # An independent send is already in flight when this loop starts.
@@ -798,7 +803,11 @@ def test_cross_iteration_source_provenance(mode):
     func = _inject_queue_body(loop, [src.data, dst.data])
     events = _source_write_events(func)
     copy = events.index("tl.dma_copy")
-    assert (copy > 0 and events[copy - 1] == "tl.dist_wait_send") == (mode != "unique")
+    needs_wait = mode not in ("unique", "continue-after")
+    assert (copy > 0 and events[copy - 1] == "tl.dist_wait_send") == needs_wait
+    for index, event in enumerate(events):
+        if event == "tl.dist_submit_":
+            assert index > 0 and events[index - 1] == "tl.dist_wait_send"
 
 
 def test_loop_carried_source_preserves_invariant_disjoint_dimensions():

@@ -84,9 +84,13 @@ struct SourceState {
   // Non-null only when every reaching send at this site comes from a
   // strictly earlier iteration of this particular loop invocation.
   const ForNode *earlier{nullptr};
+  // Saturate after one backedge. Merging a fresh send with an older one
+  // must never make the older send appear fresh again.
+  enum class Age { Current, Previous, Unknown };
+  Age age{Age::Current};
 
   bool operator==(const SourceState &rhs) const {
-    return current == rhs.current && earlier == rhs.earlier;
+    return current == rhs.current && earlier == rhs.earlier && age == rhs.age;
   }
 };
 
@@ -97,6 +101,7 @@ Sources JoinSources(Sources lhs, const Sources &rhs) {
     auto [it, fresh] = lhs.emplace(call, state);
     if (!fresh) {
       it->second.current &= state.current;
+      it->second.age = std::max(it->second.age, state.age);
       if (it->second.earlier != state.earlier)
         it->second.earlier = nullptr;
     }
@@ -220,11 +225,15 @@ public:
         }
         // The original index is only meaningful under separate bindings
         // for the earlier send and the current write.
-        if (state.earlier &&
-            CanProveDisjointAcrossIterations(
-                BufferRegion(src->buffer, exact->second),
-                BufferRegion(w->buffer, write), {*state.earlier, invariants_}))
-          continue;
+        if (state.earlier) {
+          IterationDomain domain{*state.earlier, invariants_};
+          if (state.age == SourceState::Age::Previous)
+            domain.max_distance = 1;
+          if (CanProveDisjointAcrossIterations(
+                  BufferRegion(src->buffer, exact->second),
+                  BufferRegion(w->buffer, write), domain))
+            continue;
+        }
         return true;
       }
     }
@@ -592,13 +601,23 @@ private:
       // A backedge separates all sends made inside this loop from the
       // next iteration, even if some paths skipped submit. A site already
       // present on entry may also represent a previous invocation.
+      // A delayed submit must preserve the age of the address at enqueue.
+      for (auto &[site, src] : backedge.queued_sources)
+        src.age = SourceState::Age::Unknown;
       if (loop) {
-        for (auto &[site, src] : backedge.inflight_sources)
-          if (!incoming.inflight_sources.count(site) &&
-              !incoming.queued_sources.count(site))
-            src.earlier = loop;
+        for (auto &[site, src] : backedge.inflight_sources) {
+          if (incoming.inflight_sources.count(site) ||
+              incoming.queued_sources.count(site))
+            continue;
+          src.earlier = loop;
+          src.age = src.age == SourceState::Age::Current
+                        ? SourceState::Age::Previous
+                        : SourceState::Age::Unknown;
+        }
       }
-      State next = Join(incoming, widen(std::move(backedge)));
+      // Keep all loop-entry possibilities. Otherwise a newly required wait
+      // can clear an older send and cause oscillation on the next visit.
+      State next = Join(entry, widen(std::move(backedge)));
       if (SameLoopState(next, entry)) {
         // Include zero iterations and exhaustion after a normal/continue path.
         SetState(Join(next, widen(loop_exits_.back().breaks)));
@@ -737,8 +756,9 @@ private:
         strict_batch_open_ = false;
         return;
       }
-      // Every retained submit receives a channel-idle wait during rewriting,
-      // so prior in-flight sources are complete before this batch starts.
+      // A retained submit must guarantee completion of all prior local
+      // sends before the new batch starts. The injected channel-idle wait
+      // provides this guarantee. Queue capacity alone would not suffice.
       inflight_sources_.clear();
       if (nonempty) {
         inflight_sources_ = queued_sources_;

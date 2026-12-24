@@ -44,6 +44,30 @@ TEST_F(CrossIterationTest, RotationAcrossAllEarlierIterations) {
   EXPECT_FALSE(Prove(floormod(i + Var("inner"), 4)));
 }
 
+TEST_F(CrossIterationTest, DistanceMustBeStrictlyLessThanPeriod) {
+  auto prove = [&](int period, int distance, int width = 32) {
+    auto region = Slice(floormod(i, period) * 32, width);
+    return CanProveDisjointAcrossIterations(region, region,
+                                            {*loop.get(), {}, distance});
+  };
+  EXPECT_TRUE(prove(2, 1));
+  EXPECT_TRUE(prove(3, 2));
+  EXPECT_FALSE(prove(2, 2));
+  EXPECT_FALSE(prove(1, 1));
+  EXPECT_FALSE(prove(2, 1, 33));
+  EXPECT_FALSE(prove(2, 0));
+  EXPECT_FALSE(prove(2, -1));
+  EXPECT_TRUE(prove(4, 8)); // Loop bounds still limit the distance to three.
+}
+
+TEST_F(CrossIterationTest, DistanceDoesNotNarrowTheIterationDomain) {
+  // Consecutive iterations 3 and 4 wrap from 255 to 0, both slot 0 mod 3.
+  auto start = floormod(Cast(DataType::UInt(8), i + 252), 3);
+  auto region = Slice(start);
+  EXPECT_FALSE(
+      CanProveDisjointAcrossIterations(region, region, {*loop.get(), {}, 1}));
+}
+
 TEST_F(CrossIterationTest, PhysicalViewsAndMultipleDimensions) {
   Buffer matrix = decl_buffer({8, 32}, DataType::Int(32), "matrix");
   auto row = Range::FromMinExtent(i, 1);
