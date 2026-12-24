@@ -340,6 +340,72 @@ def aligned_row_alignment_mismatch_kernel(direction="load", dtype=T.bfloat16):
     return main
 
 
+@tilelang.jit(target="sunmmio")
+def aligned_row_loop_kernel(communication, reuse_row, world_size: int = 2):
+    shape = (world_size, 4, 2)
+    layout = make_aligned_row_major(shape, T.int32, align_bytes=1024)
+
+    @T.prim_func
+    def main(
+        src: T.MeshTensor(shape, T.placement.row_shard(1), dtype=T.int32, layout=layout, device_mesh_config=(4, 4)),
+        dst: T.MeshTensor(shape, T.placement.row_shard(1), dtype=T.int32, layout=layout, device_mesh_config=(4, 4)),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            buf = T.alloc_shared((world_size, 1, 2), T.int32)
+            T.annotate_layout({buf: make_aligned_row_major(buf, T.int32, align_bytes=1024)})
+            if communication == "signal_inside":
+                ready = T.dist.signal(kind=T.dist.SignalKind.SRAM_FLAGREG_INC, expect="manual")
+            for peer in T.serial(world_size):
+                if communication == "signal_inside":
+                    T.dist.put_signal(ready, (rank + 1) % world_size, submit=True)
+                T.copy(src[peer, 0:1, :], buf[0 if reuse_row else peer, 0:1, :])
+            T.copy(buf[0, 0:1, :], dst[0, 0:1, :])
+            if communication == "signal_inside":
+                T.dist.wait_signal(ready, expected_delta=world_size)
+            if communication == "barrier_after":
+                T.dist.barrier()
+
+    return main
+
+
+@tilelang.jit(target="sunmmio")
+def sharded_output_copy_kernel():
+    @T.prim_func
+    def main(dst: T.MeshTensor((32, 128), T.placement.col_shard(1), T.bfloat16)):
+        with T.Kernel() as core:
+            tile = T.alloc_shared((32, 32), T.bfloat16)
+            _, local_width = dst.get_local_extent(core)
+            for col in T.serial(local_width // 32):
+                T.fill(tile, T.bfloat16(1))
+                T.copy(tile, dst[:, col * 32 : (col + 1) * 32])
+
+    return main
+
+
+def test_single_tile_sharded_output_copy_validates(tmp_path):
+    # SUVM must see the single trip to rule out a write to the tile while
+    # the previous iteration's ODMA read is still in flight.
+    source = tilelang.lower(sharded_output_copy_kernel.get_tir(), target="sunmmio").kernel_source
+    assert "suvm.tile.store" in source and "suvm.copy_async" in source
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
+@pytest.mark.parametrize("communication", ["none", "barrier_after", "signal_inside"])
+@pytest.mark.parametrize("reuse_row", [False, True])
+def test_serial_row_dma_sync_is_independent_of_dist(tmp_path, communication, reuse_row):
+    kernel = aligned_row_loop_kernel.get_tir(communication, reuse_row)
+    source = tilelang.lower(kernel, target="sunmmio").kernel_source
+    # MissingSyncAnalysis runs during LLVM lowering, after device validation.
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+    loop = re.search(r"scf\.for\b(.*?)\n\s*}", source, re.DOTALL)
+    assert loop, source
+    body = loop.group(1)
+    assert body.index("suvm.copy_async") < body.index("suvm.sync odma0")
+    assert ("suvm.dist.batch_signal" in body) == (communication == "signal_inside")
+    assert ("suvm.dist.batch_signal" in source) == (communication != "none")
+
+
 @pytest.mark.parametrize("direction", ["load", "store"])
 @pytest.mark.parametrize("rsram_rank", [1, 2])
 def test_aligned_row_vector_copy_uses_1024_byte_carrier(direction, rsram_rank, tmp_path):
@@ -374,10 +440,10 @@ def test_aligned_row_vector_copy_uses_1024_byte_carrier(direction, rsram_rank, t
             direction,
             20,
             500,
-            7,
+            10,
             5,
             T.bfloat16,
-            "!suvm.tile_view<512xbf16>",
+            "!suvm.tile_view<5x512xbf16>",
             id=f"row-subset-bf16-{direction}",
         )
         for direction in ("load", "store")
@@ -456,6 +522,17 @@ def test_aligned_row_effective_rank3_uses_direct_dma(direction, tmp_path):
     )
     assert src.count("suvm.copy_async") == 1
     assert "suvm.transform_layout_async" not in src
+
+
+@pytest.mark.parametrize("direction", ["load", "store"])
+def test_unaligned_row_subset_uses_aligned_dma_chunks(direction, tmp_path):
+    source = validate_sunmmio_codegen_with_npuir_opt(
+        aligned_row_matrix_copy_kernel(direction=direction, rows=20, cols=500, row_start=7, copy_rows=5),
+        tmp_path,
+        expected_tokens=("suvm.copy_async", "!suvm.tile_view<512xbf16>"),
+        opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
+    )
+    assert "suvm.transform_layout_async" not in source
 
 
 @pytest.mark.parametrize(
