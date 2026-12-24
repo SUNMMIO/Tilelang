@@ -622,9 +622,11 @@ def test_reconstruction_preserves_original_values_and_exact_send_order(tmp_path,
         append(64)
     submit()
     assert batches == expected
-    for i, event in enumerate(events):
-        if event[0] == "submit":
-            assert events[i - 1][0] == "flush"
+    # No source is overwritten here. Even a possibly empty batch needs
+    # only the exit drain, after the last submit.
+    assert source.count("suvm.dist.flush") == 1
+    assert source.rindex("suvm.dist.batch_submit") < source.index("suvm.dist.flush")
+    assert events[-1][0] == "flush"
     assert "memref." not in source
 
 

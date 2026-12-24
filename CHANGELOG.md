@@ -25,6 +25,9 @@ beta software, minor releases may still contain explicitly documented compatibil
   sharing the `CommGroup` before its first communication launch. The DRAM signal
   pool has a fixed capacity once allocated. See the
   [migration example](testing/python/sunmmio/inter_rank/README.md#sunsim-对称内存).
+- SunMMIO kernels can overlap local work with SuComm initialization. In Direct
+  mode, the compiler skips redundant send waits before submission and preserves
+  waits that protect source buffers from early reuse.
 
 ## [0.1.0] - 2026-09-04
 

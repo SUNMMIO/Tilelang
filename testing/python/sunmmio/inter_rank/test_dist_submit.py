@@ -278,8 +278,7 @@ def _source_write_events(mod):
 def test_unchanged_source_index_keeps_disjoint_access_legal(submitted):
     result = lower_to_device_tir(mutable_source_index_kernel_factory.get_tir(submitted=submitted, mutate=False, world_size=2))
     events = _source_write_events(result.device_mod)
-    # At most the existing pre-submit wait may precede the disjoint store.
-    assert events[: events.index("source_write")].count("tl.dist_wait_send") == int(submitted)
+    assert "tl.dist_wait_send" not in events[: events.index("source_write")]
 
 
 @tilelang.jit(target="sunmmio")
@@ -363,12 +362,11 @@ def test_explicit_submit_batches_two_puts():
     injected_script = result.pass_snapshot("tl.LowerDistSync").mod.script()
     assert injected_names.count("tl.dist_submit_") == 1
     assert "tl.dist_batch_begin_" not in injected_names
-    assert injected_names.count("tl.dist_wait_send") == 2
+    assert injected_names.count("tl.dist_wait_send") == 1
     first_put = injected_script.index("T.dist_put_(")
-    pre_submit_wait = injected_script.index("T.dist_wait_send()")
     submit = injected_script.index("T.dist_submit_()")
     exit_wait = injected_script.rindex("T.dist_wait_send()")
-    assert first_put < pre_submit_wait < submit < exit_wait
+    assert first_put < submit < exit_wait
     device_script = result.device_mod.script()
     assert device_script.rindex("T.dist_wait_send()") < device_script.index("return 0")
     assert "            T.dist_wait_send()\n        return 0" in device_script
@@ -765,14 +763,16 @@ def test_index_storage_writes_preserve_queued_and_inflight_sources(submitted, in
     assert "tl.dist_wait_send" in events[events.index("tl.dist_submit_") + 1 : overwrite]
 
 
-@pytest.mark.parametrize("mode", ["unique", "skipped-submit", "continue-before", "continue-after", "current", "outer", "queued"])
+@pytest.mark.parametrize(
+    "mode", ["unique", "skipped-submit", "empty-batch", "continue-before", "continue-after", "current", "outer", "queued"]
+)
 def test_cross_iteration_source_provenance(mode):
     src = tvm.tir.decl_buffer((1024,), "int32", name="src", scope="shared.rsram")
     dst = tvm.tir.decl_buffer((256,), "int32", name="dst", scope="shared.rsram")
     i = tvm.tir.Var("i", "int32")
     # Skipping the middle submit leaves iteration 0 live when iteration 2
     # reuses its slot. A continue after submit has already drained iteration 0.
-    reuse = mode in ("skipped-submit", "continue-before", "continue-after")
+    reuse = mode in ("skipped-submit", "empty-batch", "continue-before", "continue-after")
     start = (i % 2 if reuse else i) * 256
 
     def region(buffer, access, offset):
@@ -784,9 +784,12 @@ def test_cross_iteration_source_provenance(mode):
     unit = tvm.tir.Call("handle", tvm.ir.Op.get("tl.odma_unit"), [tvm.tir.StringImm("odma0")])
     write = _dist_leaf("dma_copy", region(dst, 1, 0), region(src, 2, start), 0, unit)
     send = put(start)
-    if mode != "queued":
+    if mode not in ("queued", "empty-batch"):
         send = tvm.tir.SeqStmt([send, _dist_leaf("dist_submit_")])
-    if mode in ("continue-before", "continue-after"):
+    if mode == "empty-batch":
+        # The submit runs every iteration, but iteration 1 enqueues nothing.
+        body = [write, tvm.tir.IfThenElse(i != 1, send, None), _dist_leaf("dist_submit_")]
+    elif mode in ("continue-before", "continue-after"):
         jump = tvm.tir.IfThenElse(i == 1, _loop_jump("continue"), None)
         body = [write, jump, send] if mode == "continue-before" else [write, send, jump]
     else:
@@ -805,9 +808,70 @@ def test_cross_iteration_source_provenance(mode):
     copy = events.index("tl.dma_copy")
     needs_wait = mode not in ("unique", "continue-after")
     assert (copy > 0 and events[copy - 1] == "tl.dist_wait_send") == needs_wait
-    for index, event in enumerate(events):
-        if event == "tl.dist_submit_":
-            assert index > 0 and events[index - 1] == "tl.dist_wait_send"
+    assert not any(a == "tl.dist_wait_send" and b == "tl.dist_submit_" for a, b in zip(events, events[1:]))
+
+
+@pytest.mark.parametrize("mode", ["empty", "conditional", "zero-trip", "both-branches", "unconditional"])
+def test_only_nonempty_submit_releases_previous_source(mode):
+    src = tvm.tir.decl_buffer((32,), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((32,), "int32", name="dst", scope="shared.rsram")
+    active = tvm.tir.Var("active", "int32")
+    send = _dist_leaf("dist_put_", _encoded_region(src, 1), _encoded_region(dst, 2), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+    body = [send, _dist_leaf("dist_submit_")]
+    if mode in ("conditional", "both-branches"):
+        otherwise = _queued_signal_put() if mode == "both-branches" else None
+        body.append(tvm.tir.IfThenElse(active != 0, _queued_signal_put(), otherwise))
+    elif mode == "zero-trip":
+        body.append(tvm.tir.For(tvm.tir.Var("i", "int32"), 0, active, tvm.tir.ForKind.SERIAL, _queued_signal_put()))
+    elif mode == "unconditional":
+        body.append(_queued_signal_put())
+    body.extend([_dist_leaf("dist_submit_"), tvm.tir.BufferStore(src, tvm.tir.const(0, "int32"), [0])])
+    events = _source_write_events(_inject_queue_body(tvm.tir.SeqStmt(body), [src.data, dst.data, active]))
+    assert events.count("tl.dist_submit_") == (1 if mode == "empty" else 2)
+    last_submit = len(events) - 1 - events[::-1].index("tl.dist_submit_")
+    write = events.index("source_write")
+    assert events.count("tl.dist_wait_send") == 1
+    wait = events.index("tl.dist_wait_send")
+    assert last_submit < wait
+    assert (wait < write) == (mode in ("empty", "conditional", "zero-trip"))
+
+
+@pytest.mark.parametrize("first", [0, 256], ids=["old-source", "new-source"])
+def test_optional_payload_waits_once_at_first_conflicting_write(first):
+    src = tvm.tir.decl_buffer((768,), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((256,), "int32", name="dst", scope="shared.rsram")
+    active = tvm.tir.Var("active", "int32")
+
+    def put(offset):
+        region = tvm.tir.Call("handle", tvm.ir.Op.get("tl.tileop.region"), [src[offset], 1, 256])
+        return _dist_leaf("dist_put_", region, _encoded_region(dst, 2), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+
+    def write(offset):
+        return tvm.tir.BufferStore(src, tvm.tir.const(0, "int32"), [offset])
+
+    body = tvm.tir.SeqStmt(
+        [
+            put(0),
+            _dist_leaf("dist_submit_"),
+            tvm.tir.IfThenElse(active != 0, put(256), None),
+            _dist_leaf("dist_submit_"),
+            write(512),  # Disjoint from both candidates.
+            write(first),
+            write(256 - first),  # One drain released whichever batch was live.
+        ]
+    )
+    events = _source_write_events(_inject_queue_body(body, [src.data, dst.data, active]))
+    assert events == [
+        "tl.dist_put_",
+        "tl.dist_submit_",
+        "tl.dist_put_",
+        "tl.dist_submit_",
+        "source_write",
+        "tl.dist_wait_send",
+        "source_write",
+        "source_write",
+        "tir.ret",
+    ]
 
 
 def test_loop_carried_source_preserves_invariant_disjoint_dimensions():
@@ -832,9 +896,9 @@ def test_loop_carried_source_preserves_invariant_disjoint_dimensions():
         ),
     )
     func = _inject_queue_body(loop, [src.data, dst.data])
-    # Only the existing pre-submit wait and final drain are needed: row 8 is
+    # Only the final drain is needed: row 8 is
     # in a different physical tile from every previous send, even as the column changes each round.
-    assert collect_op_names(func).count("tl.dist_wait_send") == 2
+    assert collect_op_names(func).count("tl.dist_wait_send") == 1
 
 
 def test_loop_local_let_address_is_not_reused_as_previous_iteration_value():
@@ -916,8 +980,8 @@ def test_returned_branch_does_not_add_wait_to_completed_branch():
         [stop],
     )
     assert _has_wait_before_return(func, 1)
-    # One pre-submit wait, one early-exit wait, one explicit else-branch wait.
-    assert collect_op_names(func).count("tl.dist_wait_send") == 3
+    # One early-exit wait and one explicit else-branch wait.
+    assert collect_op_names(func).count("tl.dist_wait_send") == 2
     assert not _has_wait_before_return(func, 2)
 
 
@@ -978,11 +1042,13 @@ def test_statically_empty_loop_submit_is_removed(loop_kind):
 
 
 @pytest.mark.parametrize("loop_kind", ["for", "while"])
-def test_empty_loop_submit_retains_wait_for_an_inflight_send(loop_kind):
+def test_empty_loop_submit_is_removed_without_losing_exit_drain(loop_kind):
     loop = _queue_loop(loop_kind, _dist_leaf("dist_submit_"))
     body = tvm.tir.SeqStmt([_queued_signal_put(), _dist_leaf("dist_submit_"), loop])
     names = collect_op_names(_inject_queue_body(body))
-    assert names.count("tl.dist_submit_") == 2
+    assert names.count("tl.dist_submit_") == 1
+    assert names.count("tl.dist_wait_send") == 1
+    assert names.index("tl.dist_submit_") < names.index("tl.dist_wait_send")
 
 
 @pytest.mark.parametrize("jump", ["break", "continue"])
@@ -1030,7 +1096,7 @@ def test_loop_jump_preserves_pending_queue(loop_kind, jump, submit_after_loop):
     func = _inject_queue_body(tvm.tir.SeqStmt([body, _dist_leaf("dist_submit_")]), [stop])
     names = collect_op_names(func)
     assert names.count("tl.dist_submit_") == 2
-    assert names.count("tl.dist_wait_send") == 3
+    assert names.count("tl.dist_wait_send") == 1
 
 
 @pytest.mark.parametrize("loop_kind", ["for", "while"])
@@ -1065,7 +1131,7 @@ def test_loop_jump_skipping_wait_keeps_exit_drain(loop_kind, jump):
     assert exit_waits == [True]
     # A reachable explicit wait after the loop already supplies the drain.
     explicit = _inject_queue_body(tvm.tir.SeqStmt([body, _dist_leaf("dist_wait_send")]), [stop])
-    assert collect_op_names(explicit).count("tl.dist_wait_send") == 3
+    assert collect_op_names(explicit).count("tl.dist_wait_send") == 2
 
 
 @pytest.mark.parametrize("loop_kind", ["for", "while"])
@@ -1115,7 +1181,7 @@ def test_nested_loop_jump_targets_innermost_loop(jump):
     outer = _queue_loop("for", tvm.tir.SeqStmt([inner, _dist_leaf("dist_submit_")]))
     func = _inject_queue_body(outer)
     assert collect_op_names(func).count("tl.dist_submit_") == 1
-    assert collect_op_names(func).count("tl.dist_wait_send") == 2
+    assert collect_op_names(func).count("tl.dist_wait_send") == 1
 
 
 @pytest.mark.parametrize("jump", ["break", "continue"])

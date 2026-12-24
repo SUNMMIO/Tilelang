@@ -441,8 +441,12 @@ private:
   Map<Buffer, Layout> layouts_;
   SunmmioTileProcessorConfig config_;
   PhysicalWrites writes_;
+  // Empty batches do not drain the previous send. Track whether every
+  // reaching path enqueued a descriptor, including signal-only batches.
+  enum class Queue { kEmpty, kNonempty, kMaybeEmpty };
+
   struct State {
-    bool queue_pending;
+    Queue queue;
     bool strict_batch_open;
     bool channel_in_flight;
     bool falls_through;
@@ -451,17 +455,17 @@ private:
   };
 
   struct LoopExits {
-    State breaks{false, false, false, false};
-    State continues{false, false, false, false};
+    State breaks{Queue::kEmpty, false, false, false};
+    State continues{Queue::kEmpty, false, false, false};
   };
 
   State GetState() const {
-    return State{queue_pending_, strict_batch_open_, channel_in_flight_,
+    return State{queue_,         strict_batch_open_, channel_in_flight_,
                  falls_through_, queued_sources_,    inflight_sources_};
   }
 
   void SetState(const State &state) {
-    queue_pending_ = state.queue_pending;
+    queue_ = state.queue;
     strict_batch_open_ = state.strict_batch_open;
     channel_in_flight_ = state.channel_in_flight;
     falls_through_ = state.falls_through;
@@ -477,7 +481,7 @@ private:
       return lhs;
     }
     ICHECK_EQ(lhs.strict_batch_open, rhs.strict_batch_open);
-    return State{lhs.queue_pending || rhs.queue_pending,
+    return State{lhs.queue == rhs.queue ? lhs.queue : Queue::kMaybeEmpty,
                  lhs.strict_batch_open,
                  lhs.channel_in_flight || rhs.channel_in_flight,
                  true,
@@ -486,7 +490,7 @@ private:
   }
 
   static bool SameLoopState(const State &lhs, const State &rhs) {
-    return lhs.queue_pending == rhs.queue_pending &&
+    return lhs.queue == rhs.queue &&
            lhs.channel_in_flight == rhs.channel_in_flight &&
            lhs.queued_sources == rhs.queued_sources &&
            lhs.inflight_sources == rhs.inflight_sources;
@@ -496,9 +500,10 @@ private:
     ICHECK(!strict_batch_open_)
         << "T.dist submit=True batch is missing its submit boundary"
         << (before_return ? " before return" : "");
-    ICHECK(!queue_pending_) << "T.dist send queue is not submitted"
-                            << (before_return ? " before return" : "")
-                            << "; call T.dist.submit() or use submit=True";
+    ICHECK(queue_ == Queue::kEmpty)
+        << "T.dist send queue is not submitted"
+        << (before_return ? " before return" : "")
+        << "; call T.dist.submit() or use submit=True";
   }
 
   bool HandleWrites(const BufferRegions &writes, const char *description) {
@@ -725,7 +730,7 @@ private:
       return;
     }
     if (call->op.same_as(dist_batch_begin_())) {
-      ICHECK(!queue_pending_)
+      ICHECK(queue_ == Queue::kEmpty)
           << "T.dist operation with submit=True requires an empty send queue; "
              "call T.dist.submit() before it";
       ICHECK(!strict_batch_open_) << "Nested T.dist submit=True batch";
@@ -735,38 +740,34 @@ private:
     if (call->op.same_as(dist_put_())) {
       ICHECK_EQ(call->args.size(), 6U);
       queued_sources_.try_emplace(call);
-      queue_pending_ = true;
+      queue_ = Queue::kNonempty;
       return;
     }
     if (call->op.same_as(dist_signal_put_())) {
-      queue_pending_ = true;
+      queue_ = Queue::kNonempty;
       return;
     }
     if (call->op.same_as(dist_submit_())) {
-      bool nonempty = queue_pending_;
-      // Loop analysis can revisit this node with a pending batch or an
-      // in-flight send that needs its channel-idle wait.
-      if (nonempty || (!loop_exits_.empty() && channel_in_flight_)) {
-        retained_submits_.insert(op);
-        empty_submits_.erase(op);
-      } else if (!retained_submits_.count(op)) {
-        empty_submits_.insert(op);
-        // Removing an empty submit also removes its channel-idle wait. Keep
-        // earlier in-flight sources protected until a real wait completes them.
-        strict_batch_open_ = false;
+      strict_batch_open_ = false;
+      if (queue_ == Queue::kEmpty) {
+        // A later visit via a loop backedge can still make this site live.
+        if (!retained_submits_.count(op))
+          empty_submits_.insert(op);
         return;
       }
-      // A retained submit must guarantee completion of all prior local
-      // sends before the new batch starts. The injected channel-idle wait
-      // provides this guarantee. Queue capacity alone would not suffice.
-      inflight_sources_.clear();
-      if (nonempty) {
-        inflight_sources_ = queued_sources_;
-      }
+      retained_submits_.insert(op);
+      empty_submits_.erase(op);
+      // At most one batch is in flight. A nonempty submit replaces it;
+      // an empty submit leaves it unchanged. Keep both possible source
+      // sets until a conflicting write or a drain resolves the ambiguity.
+      if (queue_ == Queue::kNonempty)
+        inflight_sources_ = std::move(queued_sources_);
+      else
+        inflight_sources_ =
+            JoinSources(std::move(inflight_sources_), queued_sources_);
       queued_sources_.clear();
-      queue_pending_ = false;
-      strict_batch_open_ = false;
-      channel_in_flight_ |= nonempty;
+      queue_ = Queue::kEmpty;
+      channel_in_flight_ = true;
       return;
     }
     if (call->op.same_as(dist_wait_send())) {
@@ -780,7 +781,7 @@ private:
     StmtVisitor::VisitStmt_(op);
   }
 
-  bool queue_pending_{false};
+  Queue queue_{Queue::kEmpty};
   bool strict_batch_open_{false};
   bool channel_in_flight_{false};
   bool falls_through_{true};
@@ -1830,9 +1831,7 @@ private:
       if (empty_submits_.count(evaluate_node)) {
         return Evaluate(0);
       }
-      Stmt wait_idle = Evaluate(Call(DataType::Handle(), dist_wait_send(), {}));
-      return SeqStmt::Flatten(
-          Array<Stmt>{wait_idle, tvm::ffi::GetRef<Stmt>(evaluate_node)});
+      return tvm::ffi::GetRef<Stmt>(evaluate_node);
     }
     if (call->op.same_as(dist_put_())) {
       ICHECK_EQ(call->args.size(), 6U)

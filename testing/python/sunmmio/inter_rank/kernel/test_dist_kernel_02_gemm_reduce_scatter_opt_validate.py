@@ -371,25 +371,16 @@ def test_full_workload_codegen_validates(tmp_path, factory, world_size):
     assert "suvm.tc.mma" in source
     assert "suvm.dist.signal_wait" in source or "suvm.dist.signal_fetch" in source
     assert source.rindex("suvm.dist.flush") < source.rindex("return")
-    if factory is gemm_reduce_scatter_direct_dual_slot_kernel_factory:
-        # Four ranks reuse slot 0 in round 2. Keep the receiver's consumed
-        # signal, all pre-submit waits (including ACKs), and the final drain.
-        submits = len(collect_calls(result.device_mod, "tl.dist_submit_"))
-        assert len(collect_calls(result.device_mod, "tl.dist_wait_send")) == submits + 1
-        before_put = source.split("suvm.dist.batch_put", 1)[0]
-        assert "suvm.dist.flush" not in before_put
-        if world_size == 4:
-            assert before_put.index("suvm.dist.signal_wait") < before_put.index("suvm.tc.mma")
-        parts = source.split("suvm.dist.batch_submit")
-        assert len(parts) == submits + 1
-        assert all(part.rstrip().endswith("suvm.dist.flush") for part in parts[:-1])
-        assert parts[-1].count("suvm.dist.flush") == 1
-    if factory is gemm_reduce_scatter_direct_kernel_factory:
-        # Only channel-idle before submit and local completion at exit remain.
-        assert len(collect_calls(result.device_mod, "tl.dist_wait_send")) == 2
-        before, after = source.split("suvm.dist.batch_submit")
-        assert before.count("suvm.dist.flush") == after.count("suvm.dist.flush") == 1
-        assert before.rindex("suvm.tc.mma") < before.index("suvm.dist.batch_put") < before.index("suvm.dist.flush")
+    if factory in (gemm_reduce_scatter_direct_kernel_factory, gemm_reduce_scatter_direct_dual_slot_kernel_factory):
+        # Direct SuComm drains the previous chain inside each nonempty submit.
+        # Only the final drain remains in both schedules.
+        assert len(collect_calls(result.device_mod, "tl.dist_wait_send")) == 1
+        assert source.count("suvm.dist.flush") == 1
+        assert source.index("suvm.tc.mma") < source.index("suvm.dist.batch_put") < source.index("suvm.dist.batch_submit")
+        assert source.rindex("suvm.dist.batch_submit") < source.index("suvm.dist.flush")
+        if factory is gemm_reduce_scatter_direct_dual_slot_kernel_factory and world_size == 4:
+            # Slot 0 is reused in round 2 and still needs the receiver's consumed signal.
+            assert source.index("suvm.dist.signal_wait") < source.index("suvm.tc.mma")
 
 
 if __name__ == "__main__":

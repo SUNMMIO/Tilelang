@@ -114,7 +114,11 @@ ROW 域 `all_to_allv` 要求同列每条有向边的计数配对。发送核按�
 [收发掩码与外层分支测试](test_dist_collective_alltoallv.py) · [两轮槽位复用数值测试](../jit/test_row_alltoallv.py)
 
 发送侧用 `T.dist.submit()` 提交队列，或在空队列上用 `T.dist.put(..., submit=True)` 提交单次发送。
-编译器在已提交发送的源缓冲区可能被覆盖或释放前插入发送完成等待。接收侧在读取目标缓冲区前使用 `T.dist.wait_signal()`。
+从 `T.dist.put()` 入队到提交前，必须保留发送源数据。若写入可能覆盖尚未提交的发送源，编译器会拒绝该操作。
+在 SuComm Direct 模式下，同一计算核最多有一个发送批次在途。提交非空批次时，SuComm 会等待上一批完成。空提交不改变在途状态。
+若编译器无法确定本次提交是否为空，会合并新旧两批的候选发送源。在写入可能覆盖候选源或源缓冲区即将释放时，编译器插入发送完成等待。
+一次等待会清空全部在途候选源，尚未提交的队列不受影响。核退出前仍会等待未完成的发送。
+接收侧在读取目标缓冲区前使用 `T.dist.wait_signal()`。
 GEMM 的 `write_final_out` 决定可能覆盖的缓冲区。恒真时写 final_out，恒假时写累加器，动态选择时保护两个候选目标。cumsum 和 pack 的原地或显式输出也受同一规则约束。
 [提交与发送源保护测试](test_dist_submit.py) · [GEMM 输出和提交顺序](../codegen/test_dist_batch_opt_validate.py) · [静态信号成员别名](test_dist_manual_expect.py)
 

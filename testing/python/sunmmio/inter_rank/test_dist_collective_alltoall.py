@@ -235,7 +235,7 @@ def test_alltoall_rank_world_size_two_reaches_device_tir():
     assert "tl.tileop.dist_alltoall" not in collective_names
     assert device_names.count("tl.dist_put_") == 1
     assert device_names.count("tl.dist_wait_signal_") == 1
-    assert device_names.count("tl.dist_wait_send") == 2
+    assert device_names.count("tl.dist_wait_send") == 1
     assert device_names.count("tl.dist_submit_") == 1
 
 
@@ -252,7 +252,7 @@ def test_alltoall_row_reaches_device_tir(world_size):
     assert "layout_map" in layout_script
     assert device_names.count("tl.dist_put_") == 16 * (world_size - 1)
     assert device_names.count("tl.dist_wait_signal_") == 1
-    assert device_names.count("tl.dist_wait_send") == 2
+    assert device_names.count("tl.dist_wait_send") == 1
     assert device_names.count("tl.dist_submit_") == 1
 
 

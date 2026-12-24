@@ -138,5 +138,5 @@ def test_cross_iteration_copy_protects_previous_sends(tmp_path, period, partial,
     before_copy, after_copy = source.split("suvm.copy_async")
     assert ("suvm.dist.flush" in before_copy) == needs_wait
     before_submit, after_submit = after_copy.split("suvm.dist.batch_submit")
-    assert before_submit.count("suvm.dist.flush") == 1
+    assert "suvm.dist.flush" not in before_submit
     assert after_submit.count("suvm.dist.flush") == 1

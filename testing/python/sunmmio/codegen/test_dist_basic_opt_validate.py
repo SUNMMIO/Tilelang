@@ -275,12 +275,12 @@ def test_payload_scopes_and_destination_identity(tmp_path, src_global, dst_globa
     for before, after in [
         ("batch_begin", "batch_put"),
         ("batch_put", "batch_signal"),
-        ("batch_signal", "flush"),
-        ("flush", "batch_submit"),
+        ("batch_signal", "batch_submit"),
         ("batch_submit", "signal_wait"),
     ]:
         assert source.index("suvm.dist." + before) < source.index("suvm.dist." + after)
-    assert source.rindex("suvm.dist.flush") > source.index("suvm.dist.signal_wait")
+    assert source.count("suvm.dist.flush") == 1
+    assert source.index("suvm.dist.flush") > source.index("suvm.dist.signal_wait")
     assert "suvm.dist.put " not in source
     assert "suvm.dist.my_pe" not in source and "suvm.dist.n_pes" not in source
     assert "signal_set" not in source
