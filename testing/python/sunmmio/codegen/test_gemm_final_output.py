@@ -179,7 +179,7 @@ def test_gemm_final_output_preserves_activation_staging_source(tmp_path):
 
 
 @target("Sunmmio")
-def gemm_reuses_final_output_as_activation(use_view, write_final_out=True):
+def gemm_reuses_final_output(reuse, write_final_out=True):
     shape = (32, 32)
     placement = T.placement.replicated()
     layout = make_zz_layout(shape)
@@ -196,12 +196,34 @@ def gemm_reuses_final_output_as_activation(use_view, write_final_out=True):
             weight = T.alloc_shared(shape, T.bfloat16)
             acc = T.alloc_shared(shape, T.float32)
             result = T.alloc_shared(shape, T.float32)
-            T.copy(A, reused)
+            if reuse == "overwrite-source":
+                source = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+                T.annotate_layout({source: layout})
+                T.copy(A, source)
+                T.copy(source, reused)
+            elif reuse == "copy-view":
+                dst = T.decl_buffer(shape, T.bfloat16, data=reused.data, scope="shared")
+                T.copy(A, dst)
+            else:
+                T.copy(A, reused)
             T.copy(A, activation)
             T.copy(B, weight)
             T.gemm(reused, weight, acc, clear_accum=True)
             T.gemm(activation, weight, acc, clear_accum=False, final_out=reused, write_final_out=write_final_out)
-            if use_view:
+            if reuse == "overwrite-source":
+                T.copy(B, source)
+                T.gemm(activation, reused, result, clear_accum=True)
+            elif reuse == "later-write":
+                T.gemm(activation, reused, result, clear_accum=True)
+                T.copy(B, reused)
+            elif reuse == "tile-read":
+                for i, j in T.Tiles(shape):
+                    result[i, j] = T.Cast(T.float32, reused[i, j]) + T.float32(32)
+            elif reuse == "tile-write":
+                for i, j in T.Tiles(shape):
+                    reused[i, j] = T.bfloat16(2)
+                T.gemm(reused, weight, result, clear_accum=True)
+            elif reuse == "buffer-view":
                 view = T.decl_buffer(shape, T.bfloat16, data=reused.data, scope="shared")
                 T.gemm(view, weight, result, clear_accum=True)
             else:
@@ -212,10 +234,10 @@ def gemm_reuses_final_output_as_activation(use_view, write_final_out=True):
 
 
 @pytest.mark.parametrize("mode", ["greedy", "ilp"])
-@pytest.mark.parametrize("use_view", [False, True], ids=["same-buffer", "buffer-view"])
-def test_gemm_infers_rsram_for_reused_final_output(tmp_path, mode, use_view):
+@pytest.mark.parametrize("reuse", ["same-buffer", "buffer-view"])
+def test_gemm_infers_rsram_for_reused_final_output(tmp_path, mode, reuse):
     with tl.transform.PassContext(config={tl.PassConfigKey.TL_SUNMMIO_PIPELINE_MODE: mode}):
-        src = _lower_to_llvm(gemm_reuses_final_output_as_activation(use_view), tmp_path)
+        src = _lower_to_llvm(gemm_reuses_final_output(reuse), tmp_path)
     storage = _view_storage(src)
     copies = list(COPY.finditer(src))
     mmas = list(MMA.finditer(src))
@@ -238,13 +260,75 @@ def test_gemm_infers_rsram_for_reused_final_output(tmp_path, mode, use_view):
 
 
 def test_disabled_final_output_preserves_activation_scope(tmp_path):
-    src = _lower_to_llvm(gemm_reuses_final_output_as_activation(False, write_final_out=False), tmp_path)
+    src = _lower_to_llvm(gemm_reuses_final_output("same-buffer", write_final_out=False), tmp_path)
     storage = _view_storage(src)
     mmas = list(MMA.finditer(src))
     assert len(mmas) == 6
     # The first and last GEMMs read the same activation allocation.
     assert storage[mmas[0].group(2)] == storage[mmas[4].group(2)]
     assert storage[mmas[0].group(2)] != storage[mmas[2].group(2)]
+
+
+# A is all ones, B is all twos. A disabled writeback leaves the initial A
+# intact, including when the last GEMM consumes it as the right operand.
+DISABLED_REUSE_RESULTS = {
+    "overwrite-source": 32,
+    "later-write": 32,
+    "buffer-view": 64,
+    "copy-view": 64,
+    "tile-read": 33,
+    "tile-write": 128,
+}
+
+
+@pytest.mark.parametrize("reuse", DISABLED_REUSE_RESULTS)
+def test_disabled_final_output_preserves_live_storage(tmp_path, reuse):
+    src = _lower_to_llvm(gemm_reuses_final_output(reuse, write_final_out=False), tmp_path)
+    storage = _view_storage(src)
+    mmas = list(MMA.finditer(src))
+    assert len(mmas) == (4 if reuse == "tile-read" else 6)
+    assert all(m.group(1) == m.group(4) for m in mmas)
+
+    def staging_source(mma, operand):
+        dest = storage[mma.group(operand)]
+        copies = [c for c in COPY.finditer(src, 0, mma.start()) if storage[c.group(2)] == dest]
+        return storage[copies[-1].group(1)]
+
+    # The original copy source may have changed. Both roles must consume
+    # the same live allocation, with no intervening DMA overwriting it.
+    live = staging_source(mmas[0], 2)
+    if reuse == "tile-read":
+        loads = re.findall(r"suvm\.tile\.load (%\w+) ", src[mmas[-1].end() :])
+        assert any(storage[view] == live for view in loads)
+    else:
+        operand = 3 if reuse in ("overwrite-source", "later-write") else 2
+        assert staging_source(mmas[4], operand) == live
+        assert not any(storage[c.group(2)] == live for c in COPY.finditer(src, mmas[0].end(), mmas[4].start()))
+
+
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("reuse, expected", DISABLED_REUSE_RESULTS.items())
+def test_disabled_final_output_values(tmp_path, reuse, expected):
+    import numpy as np
+    import sunsim
+    from ml_dtypes import bfloat16
+
+    kernel = gemm_reuses_final_output(reuse, write_final_out=False)
+    program = tl.compile(kernel, target="sunmmio", execution_backend="sunmmio_sunsim")
+    shape = (32, 32)
+    layout = sunsim.layout.blockwise()
+    result = program(
+        sunsim.Input(np.ones(shape, dtype=bfloat16), layout=layout),
+        sunsim.Input(np.full(shape, 2, dtype=bfloat16), layout=layout),
+        sunsim.Output(shape, np.float32, layout=layout),
+        working_dir=tmp_path,
+        timeout=120,
+    )
+    assert result.exit_code == 0
+    output = program.adapter.abi.device_param_names.index("Output")
+    for core in range(16):
+        values = np.fromfile(tmp_path / "outputs" / f"arg{output}" / f"core{core}.dat", np.float32).reshape(shape)
+        np.testing.assert_array_equal(values, expected)
 
 
 @target("Sunmmio")

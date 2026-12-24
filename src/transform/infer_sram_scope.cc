@@ -90,6 +90,19 @@ public:
     InferSramScopePass substituter(&analyzer, target.value());
     auto *fptr = f.CopyOnWrite();
 
+    // An operand or view can precede the GEMM naming it as final_out.
+    // Index the allocation without claiming a bank for a dead writeback.
+    PostOrderVisit(fptr->body, [&](const ObjectRef &node) {
+      const auto *call = node.as<CallNode>();
+      if (call && GemmPyHasFinalOut(call)) {
+        Buffer out =
+            NormalizeToBufferRegion(call->args[kGemmPyArgFinalOut])->buffer;
+        if (out.scope() == "shared" || out.scope() == "shared.dyn") {
+          substituter.final_outputs_.Set(out->data, out);
+        }
+      }
+    });
+
     // Phase 1 collects buffer usage info and initial scope decisions from the
     // original IR and removes statically disabled GEMM writebacks.
     substituter.phase_ = Phase::kCollectInfo;
@@ -295,7 +308,7 @@ private:
     for (const auto &it : buffer_remap_) {
       // Views of a final output share the original allocation.
       if (original_alloc_buffers_.count(it.first) ||
-          final_output_vars_.count(it.first->data)) {
+          final_outputs_.count(it.first->data)) {
         continue;
       }
       remapped_buffers_by_var[it.second->data.get()] = it.second;
@@ -334,11 +347,19 @@ private:
     Buffer buffer = region->buffer;
     gemm_operand_vars_.insert(buffer->data);
     if ((buffer.scope() == "shared") || (buffer.scope() == "shared.dyn")) {
-      if (buffer_remap_.count(buffer) &&
-          buffer_remap_[buffer].scope() != expected_scope)
-        conflicting_operands_.insert(buffer->data);
       if (!buffer_remap_.count(buffer)) {
         buffer_remap_.Set(buffer, RemapBufferScope(buffer, expected_scope));
+      }
+      bool conflict = buffer_remap_[buffer].scope() != expected_scope;
+      if (conflict) {
+        conflicting_operands_.insert(buffer->data);
+      }
+      // Changing operand banks must stage from the live value. The recorded
+      // copy source can have been overwritten or belong to a later copy.
+      // A different view can also hide the writer from GEMM legalization.
+      if (auto out = final_outputs_.Get(buffer->data);
+          out && (conflict || !buffer.same_as(out.value()))) {
+        PinFinalOutputToRsram(buffer);
       }
       return;
     }
@@ -539,6 +560,9 @@ private:
     if (InInfoCollectionPhase()) {
       auto buffer = load->buffer;
       if ((buffer.scope() == "shared") || (buffer.scope() == "shared.dyn")) {
+        if (final_outputs_.count(buffer->data)) {
+          PinFinalOutputToRsram(buffer);
+        }
         if (buffer_remap_.count(buffer)) {
           if (buffer_remap_[buffer].scope() != kSunmmioScopeRSRAM) {
             LOG(FATAL) << "Invalid scope " << buffer_remap_[buffer].scope()
@@ -594,6 +618,9 @@ private:
       // Phase 2 (ResolveGemmConflicts).
       auto buffer = store->buffer;
       if ((buffer.scope() == "shared") || (buffer.scope() == "shared.dyn")) {
+        if (final_outputs_.count(buffer->data)) {
+          PinFinalOutputToRsram(buffer);
+        }
         if (buffer_remap_.count(buffer)) {
           // Already bound: RSRAM is consistent; ASRAM/WSRAM means a GEMM
           // operand use was collected first, i.e. the consuming GEMM
@@ -662,6 +689,10 @@ private:
       if (auto *copy = tile_op.as<CopyNode>()) {
         if (copy->dst.defined() && copy->src.defined() &&
             copy->dst.scope() != "global") {
+          if (auto out = final_outputs_.Get(copy->dst->data);
+              out && !copy->dst.same_as(out.value())) {
+            PinFinalOutputToRsram(copy->dst);
+          }
           buffer_source_map_[copy->dst] =
               BufferSourceInfo{copy->src, copy->src_range, copy->dst_range};
         }
@@ -708,7 +739,9 @@ private:
 
   void PinFinalOutputToRsram(const Buffer &buffer) {
     const Var &data = buffer->data;
-    final_output_vars_.insert(data);
+    if (!buffer_remap_.count(buffer)) {
+      buffer_remap_.Set(buffer, RemapBufferScope(buffer, kSunmmioScopeRSRAM));
+    }
     const Var &mapped = var_remap_.at(data);
     const auto *ptr_type =
         TVM_TYPE_AS(mapped->type_annotation, PointerTypeNode);
@@ -746,8 +779,9 @@ private:
 
   void PinCopySourcesToRsram() {
     for (const Buffer &buffer : copy_source_buffers_) {
-      // Reuse the pointer already installed for the final output.
-      if (final_output_vars_.count(buffer->data)) {
+      // A copy may read a view even when the writeback was folded.
+      if (auto out = final_outputs_.Get(buffer->data)) {
+        PinFinalOutputToRsram(out.value());
         if (!buffer_remap_.count(buffer)) {
           Buffer replacement = buffer;
           replacement.CopyOnWrite()->data = var_remap_.at(buffer->data);
@@ -792,7 +826,7 @@ private:
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       copy_source_buffers_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> gemm_operand_vars_;
-  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> final_output_vars_;
+  Map<Var, Buffer> final_outputs_;
 
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       gather_destinations_;
