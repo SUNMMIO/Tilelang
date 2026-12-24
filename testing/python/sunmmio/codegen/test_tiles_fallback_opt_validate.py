@@ -6,7 +6,12 @@ import tilelang.language as T
 import tilelang.testing
 from tilelang.layout import make_aligned_row_major, make_zz_layout
 
-from testing.python.sunmmio.common.codegen_validation import validate_sunmmio_codegen_with_npuir_opt
+from testing.python.sunmmio.common.codegen_validation import (
+    codegen_sunmmio_suvm_mlir,
+    lower_sunmmio_kernel_to_device_tir,
+    validate_sunmmio_codegen_with_npuir_opt,
+    validate_suvm_mlir_with_npuir_opt,
+)
 from testing.python.sunmmio.common.compile_pipeline import target
 
 
@@ -462,19 +467,21 @@ def test_b08_dynamic_column_keeps_scalar_fallback(options, tmp_path):
 
 @pytest.mark.parametrize(("dtype", "stride"), [(T.bfloat16, 8), (T.float32, 4)])
 @pytest.mark.parametrize("accumulate", [False, True], ids=["assign", "accumulate"])
-def test_independent_tile_rows_wait_once_before_dma(dtype, stride, accumulate, tmp_path):
-    src = validate_sunmmio_codegen_with_npuir_opt(
-        independent_tile_rows_kernel(dtype, stride, accumulate),
-        tmp_path,
+def test_independent_tile_rows_keep_scalar_sync_without_reuse(dtype, stride, accumulate, tmp_path):
+    device_mod = lower_sunmmio_kernel_to_device_tir(independent_tile_rows_kernel(dtype, stride, accumulate))
+    assert "tile.scalar_reuse" not in device_mod.script()
+    src = codegen_sunmmio_suvm_mlir(
+        device_mod,
         expected_tokens=("suvm.tile.pick", "suvm.tile.set", "suvm.copy_async"),
-        opt_args=STRICT_MLIR_OPT_ARGS,
     )
-    # The last loop updates one distinct physical tile per iteration.
+    validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=STRICT_MLIR_OPT_ARGS)
+    # Scalar RSRAM stores read and rewrite a tile. Keep the backedge wait
+    # even for strided rows, without adding a second wait before DMA.
     body, after = src.rsplit("scf.for ", 1)[1].split("}", 1)
-    assert "suvm.tile.store" in body
     assert "iter_args(" not in body
-    assert "suvm.sync" not in body
-    assert after.split("suvm.copy_async", 1)[0].count("suvm.sync vector,rsram") == 1
+    assert body.count("suvm.sync") == 1
+    assert body.index("suvm.tile.store") < body.index("suvm.sync vector,rsram")
+    assert "suvm.sync" not in after.split("suvm.copy_async", 1)[0]
 
 
 if __name__ == "__main__":
