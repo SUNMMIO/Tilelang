@@ -7,6 +7,7 @@
 
 #include "../../op/builtin.h"
 #include "../../op/region.h"
+#include "../../op/utils.h"
 #include "../../target/sunmmio_utils.h"
 #include "../common/mx_view.h"
 #include "../common/sunmmio_pipeline_utils.h"
@@ -307,6 +308,13 @@ private:
   }
 
   void VisitExpr_(const CallNode *op) final {
+    // The ILP injector adds a slot dimension to versioned storage, but
+    // transpose requires both operands to remain rank two.
+    if (ilp_ && op->op.same_as(sunmmio_transpose())) {
+      for (int i : {0, 1}) {
+        fixed_.insert(NormalizeToBufferRegion(op->args[i])->buffer->data.get());
+      }
+    }
     bool parent_opaque = opaque_;
     if (op->op.same_as(builtin::address_of()) ||
         op->op.same_as(builtin::tvm_access_ptr()) ||
