@@ -214,8 +214,26 @@ private:
     const bool collective_copy =
         IsCopyTileOp(call) &&
         call->annotations.count(dist_transform::kDistCompilerRegionAttr);
-    ValidateRegionCanFormTileView(src, op_name, "src", dist, collective_copy);
-    ValidateRegionCanFormTileView(dst, op_name, "dst", dist, collective_copy);
+    bool elementwise_rsram = false;
+    if (IsCopyTileOp(call) && src->region.size() != dst->region.size() &&
+        !scope_stack_.empty()) {
+      auto copy = Downcast<Copy>(ParseOperator(ffi::GetRef<Call>(call)));
+      const ScopeFrame &frame = scope_stack_.back();
+      auto layout = [&](const Buffer &buffer) {
+        const auto &map = buffer.scope() == "global" ? frame.global_layout_map
+                                                     : frame.layout_map;
+        return map.count(buffer) ? map[buffer] : Layout();
+      };
+      auto plan = copy->PlanSunmmioSingletonCopy(layout(src->buffer),
+                                                 layout(dst->buffer),
+                                                 target_.value(), &analyzer_);
+      elementwise_rsram =
+          plan == CopyNode::SunmmioSingletonCopyPlan::kElementwise;
+    }
+    ValidateRegionCanFormTileView(src, op_name, "src", dist, collective_copy,
+                                  elementwise_rsram);
+    ValidateRegionCanFormTileView(dst, op_name, "dst", dist, collective_copy,
+                                  elementwise_rsram);
   }
 
   void ValidateAllgatherOp(const CallNode *call) {
@@ -427,7 +445,8 @@ private:
                                      const char *op_name,
                                      const char *operand_name,
                                      bool dist = false,
-                                     bool collective_copy = false) {
+                                     bool collective_copy = false,
+                                     bool elementwise_rsram = false) {
     ICHECK(region.defined())
         << op_name << " " << operand_name << " region is undefined";
     ICHECK(region->buffer.defined())
@@ -455,7 +474,8 @@ private:
       non_unit_dims.push_back(static_cast<int>(dim));
     }
 
-    if (non_unit_dims.empty()) {
+    if (non_unit_dims.empty() ||
+        (elementwise_rsram && region->buffer.scope() == kSunmmioScopeRSRAM)) {
       return;
     }
 

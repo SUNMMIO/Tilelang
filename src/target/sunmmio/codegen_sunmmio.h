@@ -552,6 +552,7 @@ private:
   std::vector<SunMMIOValue>
   CollectLocalVarLiveOutValues(const tir::Stmt &stmt) const;
   bool TryLowerTilesScope(const tir::ForNode *op);
+  bool TryLowerScalarTileReuse(const tir::ForNode *op);
   void EmitFor(const tir::ForNode *op);
   void EmitIf(const tir::IfThenElseNode *op);
   void EmitWhile(const tir::WhileNode *op);
@@ -599,6 +600,7 @@ private:
   std::unordered_map<const tir::VarNode *, SunMMIOValue> local_var_table_;
   std::unordered_map<const tir::BufferNode *, BufferBinding> buffer_registry_;
   std::unordered_map<const tir::VarNode *, tir::Buffer> buffer_data_to_buffer_;
+  std::unordered_set<const tir::VarNode *> flat_scalar_buffers_;
   std::unordered_map<const tir::VarNode *, int> reduce_register_temp_roles_;
   std::vector<ScopedAttr> attr_stack_;
 
