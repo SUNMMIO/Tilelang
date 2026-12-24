@@ -184,83 +184,20 @@ if(USE_SUNMMIO)
       CACHE PATH "Binary directory for the embedded NPU-IR build"
     )
 
-    if(NPUIR_USE_LLVM_INSTALL_DIR)
-      # Import MLIR in this scope so TileLang can use its headers and targets.
-      set(LLVM_DIR "${NPUIR_USE_LLVM_INSTALL_DIR}/lib/cmake/llvm")
-      set(MLIR_DIR "${NPUIR_USE_LLVM_INSTALL_DIR}/lib/cmake/mlir")
-      find_package(MLIR REQUIRED CONFIG PATHS "${MLIR_DIR}" NO_DEFAULT_PATH)
+    if(NOT NPUIR_USE_LLVM_INSTALL_DIR AND NPUIR_USE_LLVM_SOURCE_DIR)
+      # Existing source builds (including the manylinux wheel) provide a
+      # checkout. NPU-IR now consumes an installed SDK in all configurations.
+      include(cmake/build_sunmmio_llvm.cmake)
     endif()
-
     if(NOT NPUIR_USE_LLVM_INSTALL_DIR)
-    # In-place fix for NPU-IR's LLVM/MLIR build issues
-    # 1. Provide LLVM/MLIR tablegen binaries
-    set(LLVM_TABLEGEN_EXE llvm-tblgen CACHE FILEPATH "Path to llvm-tblgen")
-    set(MLIR_TABLEGEN_EXE mlir-tblgen CACHE FILEPATH "Path to mlir-tblgen")
-
-    # 2. Determine LLVM Project Directory
-    if(NPUIR_USE_LLVM_SOURCE_DIR)
-      set(LLVM_PROJECT_DIR "${NPUIR_USE_LLVM_SOURCE_DIR}")
-      message(STATUS "NPU-IR using external LLVM source: ${LLVM_PROJECT_DIR}")
-    else()
-      set(LLVM_PROJECT_DIR "${TILELANG_NPUIR_BINARY_DIR}/llvm-project")
-      if(EXISTS "${LLVM_PROJECT_DIR}/llvm/CMakeLists.txt")
-        set(
-          NPUIR_USE_LLVM_SOURCE_DIR
-          "${LLVM_PROJECT_DIR}"
-          CACHE PATH "Path to a cached llvm-project checkout for the embedded NPU-IR build"
-          FORCE
-        )
-        message(STATUS "Using cached NPU-IR LLVM sources from ${NPUIR_USE_LLVM_SOURCE_DIR}")
-      else()
-        message(STATUS "No cached NPU-IR LLVM sources found at ${LLVM_PROJECT_DIR}; NPU-IR will manage the checkout")
-      endif()
+      message(FATAL_ERROR
+        "USE_SUNMMIO=ON requires -DNPUIR_USE_LLVM_INSTALL_DIR=<LLVM/MLIR SDK prefix>. "
+        "See docs/get_started/Installation.md for the matching revision.")
     endif()
-
-    set(LLVM_PROJECT_BUILD_DIR "${TILELANG_NPUIR_BINARY_DIR}/llvm-project-build")
-
-    # 3. Preemptively set include directories and module paths
-    set(MLIR_INCLUDE_DIRS
-      "${LLVM_PROJECT_DIR}/mlir/include"
-      "${LLVM_PROJECT_BUILD_DIR}/tools/mlir/include"
-      CACHE PATH "MLIR include directories" FORCE
-    )
-    set(LLVM_INCLUDE_DIRS
-      "${LLVM_PROJECT_DIR}/llvm/include"
-      "${LLVM_PROJECT_BUILD_DIR}/include"
-      CACHE PATH "LLVM include directories" FORCE
-    )
-
-    list(APPEND CMAKE_MODULE_PATH "${LLVM_PROJECT_DIR}/llvm/cmake/modules")
-    list(APPEND CMAKE_MODULE_PATH "${LLVM_PROJECT_DIR}/mlir/cmake/modules")
-
-    # 4. Mock find_package to bypass NPU-IR's MLIR/LLVM checks
-    # This macro will intercept find_package calls for MLIR and LLVM
-    macro(find_package)
-      set(_find_args "${ARGN}")
-      list(GET _find_args 0 _pkg_name)
-      if(_pkg_name STREQUAL "MLIR" OR _pkg_name STREQUAL "LLVM")
-        set(${_pkg_name}_FOUND ON PARENT_SCOPE)
-        set(${_pkg_name}_FOUND ON) # Also set in current scope for immediate use
-        message(STATUS "Mocking find_package(${_pkg_name}) to bypass NPU-IR check")
-      else()
-        _find_package(${ARGN})
-      endif()
-    endmacro()
-
-    # Pre-set the variables NPU-IR expects from find_package
-    set(MLIR_FOUND ON CACHE INTERNAL "")
-    set(LLVM_FOUND ON CACHE INTERNAL "")
-    set(MLIR_INCLUDE_DIRS
-      "${LLVM_PROJECT_DIR}/mlir/include"
-      "${LLVM_PROJECT_BUILD_DIR}/tools/mlir/include"
-      CACHE PATH "" FORCE
-    )
-    set(LLVM_INCLUDE_DIRS
-      "${LLVM_PROJECT_DIR}/llvm/include"
-      "${LLVM_PROJECT_BUILD_DIR}/include"
-      CACHE PATH "" FORCE
-    )
-    endif()
+    # Import MLIR in this scope so TileLang and NPU-IR use the same SDK.
+    set(LLVM_DIR "${NPUIR_USE_LLVM_INSTALL_DIR}/lib/cmake/llvm")
+    set(MLIR_DIR "${NPUIR_USE_LLVM_INSTALL_DIR}/lib/cmake/mlir")
+    find_package(MLIR REQUIRED CONFIG PATHS "${MLIR_DIR}" NO_DEFAULT_PATH)
 
     add_subdirectory(3rdparty/NPU-IR "${TILELANG_NPUIR_BINARY_DIR}" EXCLUDE_FROM_ALL)
     list(APPEND TILE_LANG_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/NPU-IR/include)
