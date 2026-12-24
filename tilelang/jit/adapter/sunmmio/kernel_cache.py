@@ -27,8 +27,8 @@ class SunmmioKernelCache(KernelCache):
 
     def _generate_key(self, func, out_idx, execution_backend="tvm_ffi", *args, **kwargs) -> str:
         key = super()._generate_key(func, out_idx, execution_backend, *args, **kwargs)
-        # v5 describes the optional trailing pointer to global memory signals.
-        return sha256(f"sunmmio-abi-v5:{key}".encode()).hexdigest()
+        # v6 records the per-core footprints of local multi-rank tensors.
+        return sha256(f"sunmmio-abi-v6:{key}".encode()).hexdigest()
 
     def _save_kernel_source_code_to_disk(self, kernel: JITKernel, cache_path: str, verbose: bool = False):
         return

@@ -21,6 +21,7 @@
 #include "../op/utils.h"
 #include "../target/sunmmio_access_range.h"
 #include "../tileview/tileview_planner_common.h"
+#include "common/sunmmio_call_access.h"
 #include "dist_transform_utils.h"
 
 namespace tvm {
@@ -58,14 +59,19 @@ BufferRegions CallWriteRegions(const CallNode *call) {
       call->op.same_as(sunmmio_transpose())) {
     add(1);
   } else if (call->op.same_as(mma_sunmmio())) {
-    add(2);
+    // LegalizeSunmmioGemm retains the complete output region on both
+    // stripes. Protect that region, including the second stripe, as a unit.
+    VisitSunmmioMmaWrites(call,
+                          [&](size_t index, const PrimExpr &) { add(index); });
+  } else if (call->op.same_as(device_lib())) {
+    VisitSunmmioDeviceLibWrites(call, add);
   } else if (call->op.same_as(broadcast_())) {
     add(kBroadcastArgDst);
-  } else if (call->op.same_as(mx_pack())) {
-    add(2);
-  } else if (call->op.same_as(mx_unpack())) {
-    add(1);
-    add(2);
+  } else {
+    VisitSunmmioTileOperands(call, [&](size_t index, bool write) {
+      if (write)
+        add(index);
+    });
   }
   return writes;
 }

@@ -152,7 +152,7 @@ def put_to_dram(world_size: int = 2):
 
 
 @tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
-def dram_signal_ring(world_size: int = 2):
+def dram_signal_ring(world_size: int = 2, members: int = 33):
     placement = T.placement.mesh_as_line(0)
 
     @T.prim_func
@@ -163,16 +163,16 @@ def dram_signal_ring(world_size: int = 2):
         rank: T.dist.RankId,
     ):
         with T.Kernel():
-            # A homogeneous group of 33 cannot fit in either flag register bank.
-            ready = T.dist.signals(33, expect="manual")
+            # Compare the last assign flag with the first group requiring MEMORY.
+            ready = T.dist.signals(members, expect="manual")
             ack = T.dist.signal(kind=T.dist.SignalKind.DRAM_MEMORY, expect="manual")
             block = T.alloc_shared((256,), T.int32)
             peer = (rank + 1) % world_size
             prev = (rank + world_size - 1) % world_size
             for step in T.serial(2):
                 start = step * 256
-                T.dist.put(src[start : start + 256], inbox[:256], peer, signal=ready[32], submit=True)
-                T.dist.wait_signal(ready[32], expected_delta=1)
+                T.dist.put(src[start : start + 256], inbox[:256], peer, signal=ready[members - 1], submit=True)
+                T.dist.wait_signal(ready[members - 1], expected_delta=1)
                 # Consume the payload immediately after the wait. The sender
                 # must wait for the acknowledgement before reusing the inbox.
                 T.copy(inbox[:256], block)
@@ -266,6 +266,10 @@ class _GlobalTensor:
     def __init__(self, device, addr):
         self.device = device
         self.addr = addr
+        self.shape = (256,)
+        self.dtype = np.dtype("int32")
+        self.local_bytes = 1024
+        self.placement = [SimpleNamespace(), SimpleNamespace()]
 
 
 class _CommGroup:
@@ -325,6 +329,18 @@ def test_allgather_local_copy_compiles_without_rank_assumptions(mock_sunsim, wor
     assert gather_vectors.compile(world_size=world_size).adapter.abi.requires_sucomm
 
 
+@pytest.mark.parametrize("members,kind", [(32, "assign"), (33, "memory")])
+def test_payload_wait_before_first_read_at_flag_boundary(mock_sunsim, members, kind):
+    kernel = dram_signal_ring.compile(world_size=2, members=members)
+    source = kernel.get_kernel_source()
+    submit = source.index("suvm.dist.batch_submit")
+    wait = source.index("suvm.dist.signal_wait", submit)
+    assert f"kind = {kind}, space = global" in source[wait:].splitlines()[0]
+    assert wait < source.index("suvm.copy_async", submit)
+    # The explicit ACK uses one memory word in both cases.
+    assert kernel.adapter.abi.dram_memory_signal_count == (1 if members == 32 else 34)
+
+
 def test_dram_signal_pool_abi(mock_sunsim):
     kernel = dram_signal_ring.compile(world_size=2)
     abi = kernel.adapter.abi
@@ -367,6 +383,9 @@ def test_rank_shape_uses_replicated_source_in_either_order(mock_sunsim, shard_fi
     shard = [group.allocate_tensor(rank) for rank in range(2)]
     full = [group.allocate_tensor(rank) for rank in range(2)]
     rank_args = list(zip(shard, full)) if shard_first else list(zip(full, shard))
+    for tensor in shard + full:
+        tensor.dtype = np.dtype("float32")
+        tensor.local_bytes = 96 * 256 * 4
     for tensor in shard:
         tensor.shape = (33, 256)
     for m in (65, 66):
@@ -408,6 +427,60 @@ def test_remote_dram_rejects_invalid_receiver_before_staging(mock_sunsim, monkey
     assert not group.launches
 
 
+@pytest.mark.parametrize(
+    "slot,attribute,value,error,message",
+    [
+        (0, "dtype", np.dtype("float32"), TypeError, "requires dtype int32"),
+        (1, "dtype", np.dtype("float32"), TypeError, "requires dtype int32"),
+        (1, "local_bytes", 1024, ValueError, "2048 bytes per core"),
+        (1, "shape", (256,), ValueError, r"shape\[0\] must be 512"),
+        (0, "shape", (2, 128), ValueError, "requires a rank-1 tensor"),
+        (0, "placement", [SimpleNamespace(dim=0), SimpleNamespace()], ValueError, "placement dimensions"),
+    ],
+)
+def test_local_tensor_contract_before_staging(mock_sunsim, monkeypatch, slot, attribute, value, error, message):
+    kernel = gather_vectors.compile(world_size=2)
+    metadata = kernel.adapter.abi.to_json_dict()
+    kernel.adapter.abi = SunmmioKernelABI.from_json_dict(metadata)
+    del metadata["local_dram"]
+    with pytest.raises(ValueError, match="missing required field.*local_dram"):
+        SunmmioKernelABI.from_json_dict(metadata)
+
+    group = _CommGroup()
+    args = [(group.allocate_tensor(rank), group.allocate_tensor(rank)) for rank in range(2)]
+    for _, dst in args:
+        dst.shape = (512,)
+        dst.local_bytes = 2048
+    setattr(args[1][slot], attribute, value)
+    monkeypatch.setattr(kernel.adapter, "_stage_sucomm_heaps", lambda *_: pytest.fail("staged before validation"))
+    with pytest.raises(error, match=f"rank 1 .*{message}"):
+        kernel(group=group, rank_args=args)
+    assert not group.launches
+
+
+def test_local_dynamic_capacity_uses_own_padded_layout(mock_sunsim, monkeypatch):
+    from testing.python.sunmmio.codegen.test_dist_basic_opt_validate import dynamic_layout_kernel
+
+    kernel = tilelang.compile(dynamic_layout_kernel.get_tir(world_size=2), target="sunmmio", execution_backend="sunmmio_sunsim")
+    kernel.adapter.abi = SunmmioKernelABI.from_json_dict(kernel.adapter.abi.to_json_dict())
+    group = _CommGroup()
+    args = [(group.allocate_tensor(rank), group.allocate_tensor(rank)) for rank in range(2)]
+    for rank, (src, dst) in enumerate(args):
+        src.shape = dst.shape = ((257, 129)[rank],)
+        src.dtype = dst.dtype = np.dtype("float32")
+        src.local_bytes = (2048, 1024)[rank]
+        dst.local_bytes = 2048
+        src.addr += rank * 2048
+    monkeypatch.setattr(kernel.adapter, "_stage_sucomm_heaps", lambda *_: [(0,), (0,)])
+    kernel(group=group, rank_args=args)
+    assert len(group.launches) == 2
+    group.launches.clear()
+    args[0][0].local_bytes = 257 * 4
+    with pytest.raises(ValueError, match="rank 0 .*'A'.*2048 bytes per core"):
+        kernel(group=group, rank_args=args)
+    assert not group.launches
+
+
 def test_dynamic_remote_dram_uses_largest_sender_layout(mock_sunsim, monkeypatch):
     from testing.python.sunmmio.codegen.test_dist_basic_opt_validate import dynamic_layout_kernel
 
@@ -417,8 +490,8 @@ def test_dynamic_remote_dram_uses_largest_sender_layout(mock_sunsim, monkeypatch
     rank_args = [(group.allocate_tensor(rank), group.allocate_tensor(rank)) for rank in range(2)]
     for (src, dst), size in zip(rank_args, (257, 129), strict=True):
         src.shape = dst.shape = (size,)
-        dst.dtype = np.dtype("float32")
-        dst.local_bytes = 2048
+        src.dtype = dst.dtype = np.dtype("float32")
+        src.local_bytes = dst.local_bytes = 2048
     monkeypatch.setattr(kernel.adapter, "_stage_sucomm_heaps", lambda *_: [(0,), (0,)])
     # Both allocations cover the larger padded footprint, including rank 1.
     kernel(group=group, rank_args=rank_args)
@@ -536,6 +609,46 @@ def test_dram_signal_pool_alignment_growth_and_reset():
     assert len(group._tensors) == allocation_count
 
 
+def test_signal_pool_growth_budget_without_runtime():
+    size = SunmmioSunsimKernelAdapter._sucomm_heap_size
+    offset, alignment, _ = _dram_signal_layout()
+    previous = offset + 2 * alignment
+    minimum = offset + 3 * alignment
+    allocator = SimpleNamespace(high_water=previous, alignment=alignment, capacity=previous + minimum + alignment)
+    assert size(allocator, offset, 3 * alignment, previous) == offset + 4 * alignment
+    allocator.capacity -= 1
+    assert size(allocator, offset, 3 * alignment, previous) == minimum
+    allocator.capacity -= alignment
+    with pytest.raises(MemoryError, match="SuComm heap"):
+        size(allocator, offset, 3 * alignment, previous)
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+def test_signal_pool_growth_preflights_capacity():
+    sunsim = pytest.importorskip("sunsim")
+    group = sunsim.CommGroup(devices=2)
+    stage = SunmmioSunsimKernelAdapter._stage_sucomm_heaps
+    offset, alignment, boundary = _dram_signal_layout()
+    original = stage(group, sunsim, 2 * boundary)
+    declared = group._declared.copy()
+    used = group._dram.high_water
+    minimum = offset + 3 * alignment
+
+    group._dram.capacity = used + minimum - 1
+    with pytest.raises(MemoryError, match="SuComm heap"):
+        stage(group, sunsim, 2 * boundary + 1)
+    assert group._declared == declared and group._dram.high_water == used
+    assert stage(group, sunsim, 2 * boundary) == original
+
+    # Exact fit succeeds on the same group, despite insufficient headroom to double.
+    group._dram.capacity = used + minimum
+    grown = stage(group, sunsim, 2 * boundary + 1)
+    assert grown[0] == grown[1] and grown != original
+    assert group._dram.high_water == group._dram.capacity
+    assert all(heap.local_bytes == minimum for heap in group._tilelang_sucomm_heaps)
+
+
 @pytest.fixture(params=["fresh", "disk-cache"])
 def sunsim_runtime(request, tmp_path, monkeypatch):
     from tilelang.cache import _dispatch_map
@@ -566,6 +679,24 @@ def sunsim_runtime(request, tmp_path, monkeypatch):
             return factory.compile(world_size=world_size, **kwargs)
 
     return sunsim, compile_kernel
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+def test_local_output_validation_on_real_group(sunsim_runtime, monkeypatch):
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(gather_vectors)
+    monkeypatch.setattr(kernel.adapter, "_stage_sucomm_heaps", lambda *_: pytest.fail("staged before validation"))
+    for shape, dtype, placement, error in [
+        ((256,), np.int32, None, ValueError),
+        ((512,), np.int32, sunsim.S16(0), ValueError),
+        ((512,), np.float32, None, TypeError),
+    ]:
+        group = sunsim.CommGroup(devices=2)
+        args = [(group[r].global_tensor((256,), np.int32), group[r].global_tensor(shape, dtype, placement=placement)) for r in range(2)]
+        with pytest.raises(error, match="rank 0 .*'dst'"):
+            kernel(group=group, rank_args=args)
+        assert not group._compute_launches
 
 
 @pytest.mark.sunmmio_sunsim
@@ -676,11 +807,12 @@ def test_local_row_chain_preserves_bypass_rows(sunsim_runtime, tmp_path):
 
 @pytest.mark.sunmmio_sunsim
 @pytest.mark.sunmmio_closed_runtime
-def test_dram_signal_ring_reuses_pool(sunsim_runtime, tmp_path):
+@pytest.mark.parametrize("members", [32, 33])
+def test_dram_signal_ring_reuses_pool(sunsim_runtime, tmp_path, members):
     sunsim, compile_kernel = sunsim_runtime
-    kernel = compile_kernel(dram_signal_ring)
+    kernel = compile_kernel(dram_signal_ring, members=members)
     abi = kernel.adapter.abi
-    assert abi.dram_memory_signal_count == 34
+    assert abi.dram_memory_signal_count == (1 if members == 32 else 34)
     assert abi.public_param_names == ("src", "inbox", "observed", "rank")
     group = sunsim.CommGroup(devices=2)
     args = [

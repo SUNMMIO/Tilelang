@@ -8,6 +8,7 @@ import tilelang
 import tilelang.testing
 import tilelang.language as T
 from tilelang import tvm
+from tilelang.layout import make_zz_layout
 from tilelang.utils import target as target_utils
 
 from testing.python.sunmmio.common.codegen_validation import (
@@ -801,6 +802,72 @@ def test_reconstructed_byte_narrowing_keeps_32_alignment_at_width_boundaries(tmp
         batches, _ = _trace_reconstructed_source(result, source, rank_id=0, pos=pos)
         data = [item for batch in batches for item in batch if item[0] == "data"]
         assert len(data) == 1 and data[0][3] == (pos * 32) & 255
+
+
+@tilelang.jit(target="sunmmio")
+def gemm_send_source(submitted, send_acc, write, world_size: int = 2):
+    shape = (32, 32)
+    layout = make_zz_layout(shape)
+    placement = T.placement.replicated()
+    dtype = T.float32 if send_acc else T.bfloat16
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        B: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        remote: T.MeshTensor(shape, placement, dtype, layout=layout),
+        local: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+        rank: T.dist.RankId,
+        flag: T.int32,
+    ):
+        with T.Kernel():
+            a = T.alloc_shared(shape, T.bfloat16)
+            b = T.alloc_shared(shape, T.bfloat16)
+            acc = T.alloc_shared(shape, T.float32, scope="shared.rsram")
+            out = T.alloc_shared(shape, T.bfloat16, scope="shared.rsram")
+            ready = T.dist.signal()
+            T.copy(A, a)
+            T.copy(B, b)
+            T.copy(A, out)
+            T.clear(acc)
+            if send_acc:
+                T.dist.put(acc, remote, 1 - rank, signal=ready)
+            else:
+                T.dist.put(out, remote, 1 - rank, signal=ready)
+            if submitted:
+                T.dist.submit()
+            T.gemm(a, b, acc, clear_accum=True, final_out=out, write_final_out=flag != 0 if write is None else write)
+            T.copy(out, local)
+            if not submitted:
+                T.dist.submit()
+            T.dist.wait_signal(ready)
+
+    return main
+
+
+@pytest.mark.parametrize("submitted", [False, True])
+@pytest.mark.parametrize("send_acc", [False, True])
+@pytest.mark.parametrize("write", [True, False, None], ids=["final", "accumulator", "dynamic"])
+def test_gemm_send_source_tracks_actual_destination(tmp_path, submitted, send_acc, write):
+    kernel = gemm_send_source.get_tir(submitted, send_acc, write, world_size=2)
+    overlap = write is None or send_acc != write
+    if overlap and not submitted:
+        with pytest.raises(tvm.error.InternalError, match="modified before its queued batch is submitted"):
+            lower_to_device_tir(kernel)
+        return
+
+    mod = lower_to_device_tir(kernel).device_mod
+    source = codegen_sunmmio_suvm_mlir(mod)
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+    put = source.index("suvm.dist.batch_put")
+    submit = source.index("suvm.dist.batch_submit", put)
+    mma = source.index("suvm.tc.mma", put)
+    if submitted:
+        flush = source.index("suvm.dist.flush", submit)
+        assert submit < mma
+        assert (flush < mma) == overlap
+    else:
+        assert mma < submit
 
 
 if __name__ == "__main__":

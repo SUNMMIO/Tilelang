@@ -9,6 +9,7 @@ from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import (
     collect_nodes,
     collect_op_names,
+    single_prim_func,
     strip_casts,
 )
 
@@ -435,6 +436,27 @@ def test_manual_sender_signals_reject_invalid_expect_mode():
             expect_mode="invalid",
             world_size=4,
         )
+
+
+def test_signal_member_alias_preserves_inline_reference():
+    @tilelang.jit(target="sunmmio")
+    def member_kernel(alias, world_size: int = 2):
+        @T.prim_func
+        def main(rank: T.dist.RankId):
+            with T.Kernel():
+                group = T.dist.signals(2, kind=T.dist.SignalKind.SRAM_MEMORY, expect="manual")
+                if alias:
+                    member = group[0]
+                    T.dist.put_signal(member, 1 - rank, submit=True)
+                    T.dist.wait_signal(member, expected_delta=1)
+                else:
+                    T.dist.put_signal(group[0], 1 - rank, submit=True)
+                    T.dist.wait_signal(group[0], expected_delta=1)
+
+        return main
+
+    inline, alias = (lower_to_device_tir(member_kernel.get_tir(use_alias, world_size=2)).device_mod for use_alias in (False, True))
+    tvm.ir.assert_structural_equal(single_prim_func(inline).body, single_prim_func(alias).body, map_free_vars=True)
 
 
 def test_manual_signal_list_supports_static_member():

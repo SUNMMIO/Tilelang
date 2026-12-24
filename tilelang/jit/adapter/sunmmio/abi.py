@@ -33,7 +33,7 @@ def resolve_dimension(expr: tir.PrimExpr, bindings: dict[str, Any]) -> int:
 
 @dataclass(frozen=True)
 class SunmmioDramRequirement:
-    """Per-core footprint of a remote destination in device argument order."""
+    """Per-core DRAM footprint in device argument order."""
 
     index: int
     dtype: str
@@ -52,14 +52,14 @@ class SunmmioDramRequirement:
             and all(isinstance(expr, tir.PrimExpr) for expr in self._operands)
         ):
             return
-        raise ValueError(f"Invalid peer-writable DRAM footprint for device parameter {self.index}.")
+        raise ValueError(f"Invalid DRAM footprint for device parameter {self.index}.")
 
     @cached_property
     def _operands(self) -> tuple[tir.PrimExpr, ...]:
         try:
             return tuple(tvm.ir.load_json(self.footprint))
         except (TypeError, ValueError, tvm.error.TVMError) as exc:
-            raise ValueError(f"Invalid remote DRAM layout for device parameter {self.index}.") from exc
+            raise ValueError(f"Invalid DRAM layout for device parameter {self.index}.") from exc
 
     @staticmethod
     def _byte_count(dtype: str, operands: Sequence[int]) -> int:
@@ -67,7 +67,7 @@ class SunmmioDramRequirement:
         offset, *modes = operands
         extents, strides = modes[::2], modes[1::2]
         if offset < 0 or any(n <= 0 for n in extents) or any(s < 0 for s in strides):
-            raise ValueError("Invalid remote-writable DRAM layout bounds.")
+            raise ValueError("Invalid DRAM layout bounds.")
         elements = offset + 1 + sum((n - 1) * s for n, s in zip(extents, strides, strict=True))
         storage = tvm.DataType(dtype)
         return (elements * storage.bits * storage.lanes + 7) // 8
@@ -132,6 +132,7 @@ class SunmmioKernelABI:
     requires_sucomm: bool = False
     peer_writable_dram: tuple[SunmmioDramRequirement, ...] = ()
     dram_memory_signal_count: int = 0
+    local_dram: tuple[SunmmioDramRequirement, ...] = ()
 
     def __post_init__(self) -> None:
         count = self.dram_memory_signal_count
@@ -171,10 +172,10 @@ class SunmmioKernelABI:
                 f"Sunmmio ABI has {len(self.device_param_dtypes)} device param dtypes but {len(self.device_param_names)} device params."
             )
 
-        for target in self.peer_writable_dram:
+        for target in (*self.peer_writable_dram, *self.local_dram):
             index = target.index
             if type(index) is not int or not 0 <= index < len(self.device_param_dtypes) or self.device_param_dtypes[index] != "handle":
-                raise ValueError(f"Invalid peer-writable DRAM device parameter index: {index!r}.")
+                raise ValueError(f"Invalid DRAM device parameter index: {index!r}.")
 
         types = dict(zip(self.public_param_names, self.public_param_dtypes))
         for name, dtype in zip(self.device_param_names, self.device_param_dtypes):
@@ -247,6 +248,7 @@ class SunmmioKernelABI:
             requires_sucomm=device_signature.requires_sucomm,
             dram_memory_signal_count=device_signature.dram_memory_signal_count,
             peer_writable_dram=device_signature.peer_writable_dram,
+            local_dram=device_signature.local_dram,
             device_param_names=device_signature.param_names,
             runtime_scalars=tuple(runtime_scalars),
             device_param_dtypes=device_signature.param_dtypes,
@@ -265,6 +267,9 @@ class SunmmioKernelABI:
         if data.get("requires_sucomm", False):
             # The count also determines whether the ELF takes a trailing pool pointer.
             required.update(("peer_writable_dram", "dram_memory_signal_count"))
+        if data.get("rank_id_index") is not None:
+            # Older caches lack per-core layout information for local tensors.
+            required.add("local_dram")
         missing = sorted(required - set(data))
         if missing:
             raise ValueError(f"Sunmmio ABI metadata is missing required field(s): {', '.join(missing)}.")
@@ -287,6 +292,7 @@ class SunmmioKernelABI:
             requires_sucomm=data.get("requires_sucomm", False),
             dram_memory_signal_count=data.get("dram_memory_signal_count", 0),
             peer_writable_dram=tuple(SunmmioDramRequirement(**item) for item in data.get("peer_writable_dram", ())),
+            local_dram=tuple(SunmmioDramRequirement(**item) for item in data.get("local_dram", ())),
             device_param_names=tuple(str(name) for name in data["device_param_names"]),
             runtime_scalars=runtime_scalars,
             device_param_dtypes=tuple(str(dtype) for dtype in data["device_param_dtypes"]),
@@ -302,6 +308,7 @@ class SunmmioKernelABI:
             "requires_sucomm": self.requires_sucomm,
             "dram_memory_signal_count": self.dram_memory_signal_count,
             "peer_writable_dram": [asdict(item) for item in self.peer_writable_dram],
+            "local_dram": [asdict(item) for item in self.local_dram],
             "device_param_names": list(self.device_param_names),
             "device_param_dtypes": list(self.device_param_dtypes),
             "runtime_scalars": [
@@ -397,6 +404,7 @@ class _DeviceSignature:
     requires_sucomm: bool
     dram_memory_signal_count: int
     peer_writable_dram: tuple[SunmmioDramRequirement, ...]
+    local_dram: tuple[SunmmioDramRequirement, ...]
 
 
 @dataclass(frozen=True)
@@ -456,14 +464,33 @@ def _read_device_signature(mod: tvm.IRModule | None) -> _DeviceSignature:
         param_dtypes.append(str(param.dtype))
     counts = device_func.attrs.get("tl.dist.signal_counts", {}) if device_func.attrs else {}
     requires_sucomm = any(int(count) > 0 for count in counts.values())
+    rank_index = int(device_func.attrs["tl.dist.rank_id_param_index"]) if "tl.dist.rank_id_param_index" in device_func.attrs else None
+    peer = _read_peer_writable_dram(device_func) if requires_sucomm else ()
+    local = ()
+    if rank_index is not None:
+        # Use the lowered per-core layout including any physical padding.
+        # A peer destination is checked separately against all senders.
+        param_indices = {param: index for index, param in enumerate(device_func.params)}
+        remote_indices = {target.index for target in peer}
+        local = tuple(
+            sorted(
+                (
+                    SunmmioDramRequirement.from_buffer(param_indices[buffer.data], buffer, layout)
+                    for buffer, layout in device_func.attrs.get("global_layout_map", {}).items()
+                    if buffer.data in param_indices and param_indices[buffer.data] not in remote_indices
+                ),
+                key=lambda target: target.index,
+            )
+        )
     return _DeviceSignature(
         requires_sucomm=requires_sucomm,
         dram_memory_signal_count=int(counts.get("dram_memory", 0)),
-        peer_writable_dram=_read_peer_writable_dram(device_func) if requires_sucomm else (),
+        peer_writable_dram=peer,
+        local_dram=local,
         kernel_name=kernel_name,
         param_names=tuple(param_names),
         param_dtypes=tuple(param_dtypes),
-        rank_id_index=int(device_func.attrs["tl.dist.rank_id_param_index"]) if "tl.dist.rank_id_param_index" in device_func.attrs else None,
+        rank_id_index=rank_index,
     )
 
 

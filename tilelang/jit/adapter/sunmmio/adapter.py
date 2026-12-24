@@ -326,6 +326,10 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
             if tensors is None:
                 raise RuntimeError("Sunmmio tensor validation requires Sunsim CommGroup tensor allocation records.")
             tensor_ids = {id(tensor) for tensor in tensors}
+            covered = {self.abi.device_param_names[t.index] for t in (*self.abi.local_dram, *self.abi.peer_writable_dram)}
+            for name, param in zip(self.abi.public_param_names, self.params, strict=True):
+                if not param.is_scalar() and name not in covered:
+                    raise ValueError(f"Missing per-core DRAM layout for Sunmmio tensor argument {name!r}.")
 
         func = _require_primary_prim_func(self.ir_module)
         tensor_meta = func.attrs.get("tensor_meta", {}) if func.attrs else {}
@@ -367,16 +371,45 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
             # scalars. Every potential receiver must cover the largest span.
             required = max(target.required_bytes(bindings) for bindings in rank_bindings)
             for rank, args in enumerate(device_args):
-                tensor = args[index]
-                label = f"Sunmmio rank {rank} remote-writable DRAM argument {name!r}"
-                dtype = getattr(tensor, "dtype", None)
-                if str(dtype) != target.dtype:
-                    raise TypeError(f"{label} requires dtype {target.dtype}, got {dtype}.")
-                capacity = getattr(tensor, "local_bytes", None)
-                if capacity is None or capacity < required:
-                    raise ValueError(f"{label} requires at least {required} bytes per core, got {capacity}.")
+                self._check_dram_tensor(args[index], target.dtype, required, f"Sunmmio rank {rank} remote-writable DRAM argument {name!r}")
 
+        for rank, (args, bindings) in enumerate(zip(device_args, rank_bindings, strict=True)):
+            for target in self.abi.local_dram:
+                name = self.abi.device_param_names[target.index]
+                self._check_dram_tensor(
+                    args[target.index], target.dtype, target.required_bytes(bindings), f"Sunmmio rank {rank} DRAM argument {name!r}"
+                )
+            for name, meta in tensor_meta.items():
+                if name in bindings:
+                    self._check_rank_tensor(bindings[name], meta, f"Sunmmio rank {rank} argument {name!r}")
         return device_args
+
+    @classmethod
+    def _check_rank_tensor(cls, tensor: Any, meta: Any, label: str) -> None:
+        if "rank_shape" in meta:
+            expected = meta["rank_shape"]
+            actual = cls._sunsim_marker_shape(tensor)
+            if len(actual) != len(expected):
+                raise ValueError(f"{label} requires a rank-{len(expected)} tensor, got shape {actual}.")
+            # Dynamic dimensions were already resolved in _bind_rank_shapes.
+            for dim, expr in enumerate(expected):
+                if isinstance(expr, tir.IntImm) and actual[dim] != int(expr):
+                    raise ValueError(f"{label} shape[{dim}] must be {int(expr)}, got {actual[dim]}.")
+        if "placement" in meta:
+            _, row_dim, _, col_dim = meta["placement"]
+            expected_dims = (int(row_dim), int(col_dim))
+            actual_dims = tuple(getattr(axis, "dim", -1) for axis in getattr(tensor, "placement", ()))
+            if actual_dims != expected_dims:
+                raise ValueError(f"{label} requires placement dimensions {expected_dims}, got {actual_dims}.")
+
+    @staticmethod
+    def _check_dram_tensor(tensor: Any, dtype: str, required: int, label: str) -> None:
+        actual = getattr(tensor, "dtype", None)
+        if str(actual) != dtype:
+            raise TypeError(f"{label} requires dtype {dtype}, got {actual}.")
+        capacity = getattr(tensor, "local_bytes", None)
+        if capacity is None or capacity < required:
+            raise ValueError(f"{label} requires at least {required} bytes per core, got {capacity}.")
 
     def _bind_rank_shapes(self, rank: int, tensor_meta: Any, args: Sequence[Any], runtime_args: Sequence[Any]) -> dict[str, Any]:
         # CommGroup bypasses the host packed API. Validate the same dynamic
@@ -402,7 +435,22 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
         return bindings
 
     @staticmethod
-    def _stage_sucomm_heaps(group, sunsim, signal_count: int = 0) -> list[tuple[int, ...]]:
+    def _sucomm_heap_size(allocator: Any, offset: int, pool_bytes: int, previous_bytes: int) -> int:
+        """Size one symmetric slot before Sunsim advances any rank's declaration counter."""
+        minimum = offset + pool_bytes
+        if allocator is None:
+            return minimum
+        available = allocator.capacity - allocator.high_water
+        available -= available % allocator.alignment
+        if minimum > available:
+            raise MemoryError(f"SuComm heap requires {minimum} bytes per core, only {available} available.")
+        # CommGroup retains previous allocations. Grow geometrically if there
+        # is enough room, otherwise use the exact aligned requirement.
+        doubled = offset + 2 * max(0, previous_bytes - offset)
+        return max(minimum, doubled) if doubled <= available else minimum
+
+    @classmethod
+    def _stage_sucomm_heaps(cls, group, sunsim, signal_count: int = 0) -> list[tuple[int, ...]]:
         """Stage one symmetric control block and optional signal pool per core."""
         from ctypes import c_int64
 
@@ -414,14 +462,12 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
         signal_bytes = signal_count * np.dtype(np.uint64).itemsize
         pool_bytes = (signal_bytes + alignment - 1) // alignment * alignment
         core_count = sunsim.commgroup.MESH_CORES
-        # CommGroup owns its allocations for the group's lifetime. Grow the
-        # signal area geometrically so increasing counts do not allocate per launch.
         previous = getattr(group, "_tilelang_sucomm_heaps", None)
         heaps = previous
-        if heaps is None or heaps[0].shape[1] < offset + pool_bytes:
-            if heaps is not None:
-                pool_bytes = max(pool_bytes, 2 * (heaps[0].shape[1] - offset))
-            shape = (core_count, offset + pool_bytes)
+        previous_bytes = previous[0].shape[1] if previous is not None else 0
+        if previous_bytes < offset + pool_bytes:
+            size = cls._sucomm_heap_size(getattr(group, "_dram", None), offset, pool_bytes, previous_bytes)
+            shape = (core_count, size)
             heaps = [group[rank].global_tensor(shape, np.uint8, placement=sunsim.S16(0)) for rank in range(len(group))]
         addresses = [heap.addr for heap in heaps]
         if len(set(addresses)) != 1:

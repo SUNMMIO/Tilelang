@@ -53,6 +53,7 @@
 #include "../target/sunmmio_utils.h"
 #include "common/attr.h"
 #include "common/mx_view.h"
+#include "common/sunmmio_call_access.h"
 #include "common/sunmmio_lowered_alias.h"
 #include "common/sunmmio_physical_region.h"
 #include "dist_transform_utils.h"
@@ -1402,17 +1403,17 @@ private:
       return true;
     }
     if (call->op.same_as(device_lib())) {
-      bool topk = call->args[0].as<StringImmNode>()->value == "topk";
-      for (size_t i = 1; i < (topk ? 4U : 3U); ++i) {
-        CollectRegionArgumentLoads(call, {i}, argument_loads);
-        auto region = NormalizeToBufferRegion(call->args[i]);
-        if (i == 1)
-          accesses->push_back(MakeRegionAccess(
-              region, false, AccessProducerKind::kAsync, kTileMemoryUnits));
-        if (i > 1 || topk)
-          accesses->push_back(MakeRegionAccess(
-              region, true, AccessProducerKind::kAsync, kTileMemoryUnits));
-      }
+      CollectRegionArgumentLoads(call, {1}, argument_loads);
+      accesses->push_back(
+          MakeRegionAccess(NormalizeToBufferRegion(call->args[1]), false,
+                           AccessProducerKind::kAsync, kTileMemoryUnits));
+      VisitSunmmioDeviceLibWrites(call, [&](size_t i) {
+        if (i != 1)
+          CollectRegionArgumentLoads(call, {i}, argument_loads);
+        accesses->push_back(
+            MakeRegionAccess(NormalizeToBufferRegion(call->args[i]), true,
+                             AccessProducerKind::kAsync, kTileMemoryUnits));
+      });
       return true;
     }
     if (call->op.same_as(mma_sunmmio())) {
@@ -1430,17 +1431,11 @@ private:
                              AccessProducerKind::kAsync, kSunmmioSyncTc,
                              index == 2 ? acc_offset : PrimExpr()));
       }
-      if (!has_final_out || !is_one(call->args[kMmaSunmmioArgWriteFinalOut])) {
+      VisitSunmmioMmaWrites(call, [&](size_t i, const PrimExpr &offset) {
         accesses->push_back(MakeRegionAccess(
-            NormalizeToBufferRegion(call->args[2]), true,
-            AccessProducerKind::kAsync, kSunmmioSyncTc, acc_offset));
-      }
-      if (has_final_out && !is_zero(call->args[kMmaSunmmioArgWriteFinalOut])) {
-        accesses->push_back(MakeRegionAccess(
-            NormalizeToBufferRegion(call->args[kMmaSunmmioArgFinalOut]), true,
-            AccessProducerKind::kAsync, kSunmmioSyncTc,
-            call->args[kMmaSunmmioArgFinalOutOffset]));
-      }
+            NormalizeToBufferRegion(call->args[i]), true,
+            AccessProducerKind::kAsync, kSunmmioSyncTc, offset));
+      });
       return true;
     }
     if (call->op.same_as(broadcast_())) {
@@ -1480,70 +1475,23 @@ private:
   static bool GetTileCompoundAccesses(const CallNode *call,
                                       std::vector<UnitAccess> *accesses,
                                       std::vector<UnitAccess> *argument_loads) {
-    if (call->op.same_as(sunmmio_cumsum())) {
-      ICHECK_EQ(call->args.size(), 2U);
-      CollectRegionArgumentLoads(call, {0, 1}, argument_loads);
-      for (size_t i = 0; i < 2; ++i) {
-        BufferRegion region = NormalizeToBufferRegion(call->args[i]);
-        // SUVM cannot prove disjointness of dynamic slots such as i % 2 and
-        // (i + 1) % 2. Track their common allocation for completion waits.
-        if (region->region.size() == 2 && !as_const_int(region->region[0]->min))
-          region = BufferRegion::FullRegion(region->buffer);
-        bool write = i == 1;
-        accesses->push_back(
-            MakeRegionAccess(region, write,
-                             write ? AccessProducerKind::kTileStore
-                                   : AccessProducerKind::kTileLoad,
-                             kTileMemoryUnits));
+    return VisitSunmmioTileOperands(call, [&](size_t i, bool write) {
+      BufferRegion region = NormalizeToBufferRegion(call->args[i]);
+      CollectRangeLoads(region->region, argument_loads);
+      if (call->op.same_as(sunmmio_slide_window()) && i != 0) {
+        for (size_t j = i + 1; j < i + 4; ++j)
+          CollectTileLoads(call->args[j], argument_loads);
       }
-      return true;
-    }
-    if (call->op.same_as(sunmmio_slide_window())) {
-      ICHECK_EQ((call->args.size() - 1) % 4, 0U);
-      for (size_t i = 0; i < call->args.size(); i = i == 0 ? 1 : i + 4) {
-        CollectRegionArgumentLoads(call, {i}, argument_loads);
-        accesses->push_back(
-            MakeRegionAccess(NormalizeToBufferRegion(call->args[i]), i == 0,
-                             i == 0 ? AccessProducerKind::kTileStore
-                                    : AccessProducerKind::kTileLoad,
-                             kTileMemoryUnits));
-      }
-      return true;
-    }
-    if (call->op.same_as(sunmmio_slide_region()) ||
-        call->op.same_as(sunmmio_pack_even()) ||
-        call->op.same_as(sunmmio_pack_odd())) {
-      if (call->args.size() == 3)
-        CollectRegionArgumentLoads(call, {0, 1, 2}, argument_loads);
-      else
-        CollectRegionArgumentLoads(call, {0, 1}, argument_loads);
-      for (size_t i = 0; i < call->args.size(); ++i)
-        accesses->push_back(
-            MakeRegionAccess(NormalizeToBufferRegion(call->args[i]), i == 0,
-                             i == 0 ? AccessProducerKind::kTileStore
-                                    : AccessProducerKind::kTileLoad,
-                             kTileMemoryUnits));
-      return true;
-    }
-    bool is_pack = call->op.same_as(mx_pack());
-    bool is_unpack = call->op.same_as(mx_unpack());
-    if (!is_pack && !is_unpack) {
-      return false;
-    }
-
-    ICHECK_EQ(call->args.size(), 3U);
-    CollectRegionArgumentLoads(call, {0, 1, 2}, argument_loads);
-    // MX lowering expands to tile loads followed by tile stores. Preserve those
-    // access kinds so a later tokenless async operation drains vector/RSRAM.
-    for (size_t i = 0; i < call->args.size(); ++i) {
-      bool write = is_pack ? i == 2 : i != 0;
-      accesses->push_back(
-          MakeRegionAccess(NormalizeToBufferRegion(call->args[i]), write,
-                           write ? AccessProducerKind::kTileStore
-                                 : AccessProducerKind::kTileLoad,
-                           kTileMemoryUnits));
-    }
-    return true;
+      // SUVM cannot prove disjointness of dynamic cumsum slots.
+      if (call->op.same_as(sunmmio_cumsum()) && region->region.size() == 2 &&
+          !as_const_int(region->region[0]->min))
+        region = BufferRegion::FullRegion(region->buffer);
+      accesses->push_back(MakeRegionAccess(region, write,
+                                           write
+                                               ? AccessProducerKind::kTileStore
+                                               : AccessProducerKind::kTileLoad,
+                                           kTileMemoryUnits));
+    });
   }
 
   static void CollectWaitAnyLoads(const CallNode *call,

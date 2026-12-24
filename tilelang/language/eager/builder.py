@@ -589,7 +589,9 @@ class Builder(BaseBuilder):
         from tilelang.language.dist import Signal
 
         if isinstance(value, Signal):
-            IRBuilder.name(name, value.handle)
+            # A SignalList member is a reference expression, not a declaration.
+            if isinstance(value.handle, tir.Var):
+                IRBuilder.name(name, value.handle)
             return value
         if isinstance(value, tir.meta_var):
             return value.value

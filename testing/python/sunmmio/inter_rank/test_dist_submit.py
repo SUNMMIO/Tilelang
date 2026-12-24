@@ -5,6 +5,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 from tilelang import tvm
+from tilelang.layout import make_row_major
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import (
     collect_nodes,
@@ -485,6 +486,67 @@ def test_early_return_is_rejected_at_production_entry(control_flow):
 def test_manual_sender_wait_is_rejected():
     with pytest.raises(RuntimeError, match="inserted automatically"):
         T.dist.wait()
+
+
+@tilelang.jit(target="sunmmio")
+def compound_send_source(op, submitted, world_size: int = 2):
+    device_lib = op in ("topk", "exp_refined")
+    shape = (1, 512) if device_lib else (256,) if op == "cumsum" else (8, 128)
+    dtype = T.bfloat16 if op.startswith("pack") else T.float32
+    placement = T.placement.replicated()
+
+    @T.prim_func
+    def main(
+        remote: T.MeshTensor(shape, placement, dtype, layout=make_row_major(shape)),
+        local: T.MeshTensor(shape, placement, dtype, layout=make_row_major(shape)),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            src = T.alloc_shared(shape, dtype, scope="shared.rsram")
+            T.annotate_layout({src: make_row_major(shape)})
+            ready = T.dist.signal()
+            T.fill(src, T.cast(rank + 1, dtype))
+            T.dist.put(src, remote, 1 - rank, signal=ready)
+            if submitted:
+                T.dist.submit()
+            if op == "cumsum":
+                T.cumsum(src)
+            elif op == "topk":
+                values = T.alloc_shared(shape, dtype, scope="shared.rsram")
+                indices = T.alloc_shared(shape, T.int32, scope="shared.rsram")
+                T.topk(src, values, indices, 8)
+            elif op == "exp_refined":
+                T.exp_refined(src, src)
+            else:
+                x = T.alloc_shared((8, 256), dtype, scope="shared.rsram")
+                T.annotate_layout({x: make_row_major((8, 256))})
+                T.fill(x, T.bfloat16(2))
+                if op == "pack_even":
+                    T.pack_even(x, src)
+                else:
+                    T.pack_odd(x, src)
+            T.copy(src, local)
+            if not submitted:
+                T.dist.submit()
+            T.dist.wait_signal(ready)
+
+    return main
+
+
+@pytest.mark.parametrize("op", ["cumsum", "pack_even", "pack_odd", "topk", "exp_refined"])
+@pytest.mark.parametrize("submitted", [False, True])
+def test_compound_send_source_lifetime(op, submitted):
+    kernel = compound_send_source.get_tir(op, submitted, world_size=2)
+    if not submitted:
+        with pytest.raises(tvm.error.InternalError, match="modified before its queued batch is submitted"):
+            lower_to_device_tir(kernel)
+        return
+    result = lower_to_device_tir(kernel, capture_passes="tl.LowerDistSync")
+    for mod in (result.pass_snapshot("tl.LowerDistSync").mod, result.device_mod):
+        script = mod.script()
+        submit = script.index("T.dist_submit_()")
+        write = "device_lib" if op in ("topk", "exp_refined") else f"T.sunmmio_{op}("
+        assert script.index("T.dist_wait_send()", submit) < script.index(write, submit)
 
 
 def test_source_write_before_submit_is_rejected():

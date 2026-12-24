@@ -36,6 +36,8 @@ kernel factory 留在所属功能文件中，测试文件之间不相互导入�
 
 多 rank kernel 的 `T.dist.RankId` 取值范围为 `[0, world_size)`。编译器利用该范围消除可证明冗余的访存检查，普通整数参数不使用该范围。
 通过 `CommGroup` 启动时由适配器注入 RankId。直接启动时，调用方须传入范围内的整数，Sunsim 和 SuDeck 适配器会在启动前校验。
+在分配通信资源和登记计算任务前，适配器会逐 Rank 检查张量归属、dtype、Rank 形状、芯片内分片方式和每核容量。
+本地输入和输出按各自的物理布局计算容量，包括 padding，地址可以不同。远端可写的 DRAM 参数还须同址，并覆盖所有发送方所需的最大范围。
 [RankId 范围测试](test_dist_foundation.py) · [多芯片启动测试](../jit/test_multi_chip.py)
 
 多 rank kernel 在 DSL 检查 copy 区域、分配形状和 signal 数量时，以及在绑定 SunMMIO target 后的首次 TIR 化简前，使用同一套定宽规则。可证明保值的整数转换沿用原表达式。
@@ -47,8 +49,20 @@ kernel factory 留在所属功能文件中，测试文件之间不相互导入�
 在 Sunsim 的 `CommGroup` 中，显式声明的 `DRAM_MEMORY` 和规划器自动选择的 DRAM 内存信号共用一个隐藏的设备参数。
 例如，向 DRAM 发送时，单个同类型的 `T.dist.signals(33)` 信号组超过了两种 FLAGREG 各自的容量。在每个接收成员只有一个物理发送方时，规划器可以将整组放入 DRAM。
 JIT 缓存保存信号总数。Host 在每核 SuComm 控制块之后预留对齐的信号区，每个槽位占 8 字节。每次启动前清零，跨启动只复用空间。
+扩容前按分配器的对齐要求检查剩余容量，空间不足以翻倍时按实际需要申请。若连最小申请也无法满足，在登记第一个 Rank 之前报错。
 调用者无需提供额外参数。信号总数为零时，设备签名不包含信号区指针。
 [信号资源测试](../codegen/test_dist_basic_opt_validate.py) · [自动回退、扩容和重复启动测试](../jit/test_multi_chip.py)
+
+**接收可见性验证。** 当前 [SUVM 信号类型](../../../../3rdparty/NPU-IR/include/npuir/Dialect/SUVM/IR/Types.td#L69) 和
+[signal_wait、signal_fetch](../../../../3rdparty/NPU-IR/include/npuir/Dialect/SUVM/IR/Ops.td#L552) 中，
+只有 increment / assign 的 wait 明确保证发送方此前在同一空间写入的数据可见。
+MEMORY 传递信号值，fetch 及 wait 后的本地读取顺序也有约束。两者都不足以单独证明接收端已看到对应的远端数据。
+当前仍允许显式使用 MEMORY 和自动回退。若使用 MEMORY 通知数据已到达，需在目标后端验证可见性。仅通知场景没有此项 payload 依赖。
+
+[多芯片测试](../jit/test_multi_chip.py)中，`test_payload_wait_before_first_read_at_flag_boundary` 检查 32/33 成员组的信号选择及等待和读取的顺序。
+`test_dram_signal_ring_reuses_pool` 用两轮传输、两次启动和独立 ACK 检查收到的每个元素。
+`test_dram_signal_boundary_completion` 用显式 MEMORY 和 `wait_any` 检查跨 ODMA 块的两个成员、访问次数和重新启动后的状态。
+后两项需要运行时环境。单次设备运行通过也不能代替后端的可见性约定。
 
 普通 `put` 的本地 copy、跨 row 搬运和远端发送共用拓扑规划确认的源。嵌套 signed 64 位循环的次数证明使用可验证的外层逻辑 IV 范围。
 消费式 `T.dist.wait_any` 的调用链须位于 kernel 或 `@T.macro` 中。需要按条件等待时，在显式 `if T.dist.has_pending(c)` 分支中取得成员，再将索引传给普通 Python helper。
@@ -60,7 +74,8 @@ ROW 域 `all_to_allv` 要求同列每条有向边的计数配对。发送核按�
 
 发送侧用 `T.dist.submit()` 提交队列，或在空队列上用 `T.dist.put(..., submit=True)` 提交单次发送。
 编译器在已提交发送的源缓冲区可能被覆盖或释放前插入发送完成等待。接收侧在读取目标缓冲区前使用 `T.dist.wait_signal()`。
-[提交与发送源保护测试](test_dist_submit.py)
+GEMM 的 `write_final_out` 决定可能覆盖的缓冲区。恒真时写 final_out，恒假时写累加器，动态选择时保护两个候选目标。cumsum 和 pack 的原地或显式输出也受同一规则约束。
+[提交与发送源保护测试](test_dist_submit.py) · [GEMM 输出和提交顺序](../codegen/test_dist_batch_opt_validate.py) · [静态信号成员别名](test_dist_manual_expect.py)
 
 ## 日常验证
 
