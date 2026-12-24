@@ -294,12 +294,17 @@ class FoldGemmZeroInitialization : public StmtMutator {
     const auto *fill = GetCall(fill_stmt);
     const auto *loop = loop_stmt.as<ForNode>();
     if (!fill || !fill->op.same_as(Fill::Get()) || fill->args.size() != 2 ||
-        !is_zero(fill->args[1]) || !loop || loop->kind != ForKind::kSerial ||
-        !loop->HasTrivialStep() || !analyzer.CanProve(loop->extent > 0))
+        !loop || loop->kind != ForKind::kSerial || !loop->HasTrivialStep() ||
+        !analyzer.CanProve(loop->extent > 0))
       return Stmt();
-    if (const auto *value = fill->args[1].as<FloatImmNode>();
-        value && std::signbit(value->value))
+    // tir::is_zero recognizes integer immediates only. Preserve negative zero.
+    const PrimExpr &initial = fill->args[1];
+    if (const auto *value = initial.as<FloatImmNode>()) {
+      if (value->value != 0.0 || std::signbit(value->value))
+        return Stmt();
+    } else if (!is_zero(initial)) {
       return Stmt();
+    }
 
     BufferRegion initialized = NormalizeToBufferRegion(fill->args[0]);
     const Buffer &acc = initialized->buffer;
@@ -324,7 +329,9 @@ class FoldGemmZeroInitialization : public StmtMutator {
       return Stmt();
 
     auto uses_accumulator = [&](const VarNode *var) { return var == data; };
-    if (UsesVar(loop->min, uses_accumulator) ||
+    // The clear predicate re-evaluates the lower bound after the copies.
+    // A buffer load here need not return the value seen at loop entry.
+    if (SideEffect(loop->min) > CallEffectKind::kPure ||
         UsesVar(loop->extent, uses_accumulator))
       return Stmt();
     auto uses_induction = [&](const VarNode *var) {
@@ -335,8 +342,8 @@ class FoldGemmZeroInitialization : public StmtMutator {
       const Range &new_range = destination->region[axis];
       if (UsesVar(new_range->min, uses_induction) ||
           UsesVar(new_range->extent, uses_induction) ||
-          UsesVar(new_range->min, uses_accumulator) ||
-          UsesVar(new_range->extent, uses_accumulator) ||
+          SideEffect(new_range->min) > CallEffectKind::kPure ||
+          SideEffect(new_range->extent) > CallEffectKind::kPure ||
           !analyzer.CanProveEqual(old_range->min, new_range->min) ||
           !analyzer.CanProveEqual(old_range->extent, new_range->extent))
         return Stmt();

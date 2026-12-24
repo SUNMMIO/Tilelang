@@ -76,8 +76,8 @@ def find_call_args(mod, op_name):
     return results
 
 
-@pytest.mark.parametrize("initial_value", [0, 1])
-def test_gemm_folds_only_private_zero_fill(initial_value):
+@pytest.mark.parametrize(("initial_value", "fold"), [(0, True), (1, False), (0.0, True), (-0.0, False), (0.5, False)])
+def test_gemm_folds_only_private_zero_fill(initial_value, fold):
     @T.prim_func
     def main():
         with T.Kernel():
@@ -91,12 +91,34 @@ def test_gemm_folds_only_private_zero_fill(initial_value):
     mod = apply_pipeline_up_to_legalize_gemm(tvm.IRModule({"main": main}))
     ((args, _),) = find_call_args(mod, "tl.tileop.gemm_py")
     loop = _find_k_loop_for(mod)
-    if initial_value == 0:
+    if fold:
         assert not find_call_args(mod, "tl.tileop.fill")
         tvm.ir.assert_structural_equal(args[9], loop.loop_var == loop.min)
     else:
         assert count_call_op(mod, "tl.tileop.fill") == 1
         assert not bool(args[9])
+
+
+def test_gemm_keeps_fill_when_loop_min_reads_mutable_storage():
+    @T.prim_func
+    def main():
+        with T.Kernel():
+            activation = T.alloc_shared((16, 32), "bfloat16", scope="shared.asram")
+            weight = T.alloc_shared((32, 32), "bfloat16", scope="shared.wsram")
+            acc = T.alloc_shared((16, 32), "float32", scope="shared.rsram")
+            start = T.alloc_shared((256,), "int32", scope="shared.rsram")
+            nxt = T.alloc_shared((256,), "int32", scope="shared.rsram")
+            T.fill(start, 0)
+            T.fill(nxt, 1)
+            T.clear(acc)
+            for _k in T.serial(start[0], start[0] + 3):
+                T.copy(nxt, start)
+                T.gemm(activation, weight, acc)
+
+    mod = apply_pipeline_up_to_legalize_gemm(tvm.IRModule({"main": main}))
+    ((args, _),) = find_call_args(mod, "tl.tileop.gemm_py")
+    assert count_call_op(mod, "tl.tileop.fill") == 3
+    tvm.ir.assert_structural_equal(args[9], tvm.tir.const(False, "bool"))
 
 
 def bf16_gemm_with_allgather(M=128, N=128, K=128, block_M=32, block_N=32, block_K=32, dtype="bfloat16", accum_dtype="float32"):
