@@ -1362,8 +1362,36 @@ def test_symbolic_shard_loop_only_folds_exactly_one_iteration(width):
         assert isinstance(loop.extent, tvm.tir.IntImm) and int(loop.extent) == 1
     else:
         tvm.ir.assert_structural_equal(loop.extent, extent)
-    assert _sync_masks(loop.body) == ([1] if width == 256 else [])
+    # For width 127 the loop may be empty. SUVM still sees a dynamic
+    # backedge, so only cores that run the copy should wait for it.
+    assert _sync_masks(loop.body) == ([] if width == 128 else [1])
     assert _sync_masks(mod) == [1]
+
+
+@pytest.mark.parametrize("index_dtype,with_continue", [("int32", False), ("int64", False), ("int32", True)])
+@pytest.mark.parametrize("unit,mask", [("odma0", 1), ("odma1", 2)])
+def test_optional_dma_waits_inside_loop(index_dtype, with_continue, unit, mask):
+    block = tvm.te.thread_axis("blockIdx.x")
+    extent = tvm.tir.Cast(index_dtype, block.var % 2)
+
+    def body(src, dst):
+        copy = _dma(src, dst, unit=unit)
+        loop = tvm.tir.For(
+            tvm.tir.Var("i", index_dtype),
+            tvm.tir.const(0, index_dtype),
+            extent,
+            tvm.tir.ForKind.SERIAL,
+            tvm.tir.SeqStmt([copy, _jump("continue")]) if with_continue else copy,
+        )
+        return tvm.tir.AttrStmt(block, "thread_extent", 16, tvm.tir.SeqStmt([loop, _dist_put(dst, src)]))
+
+    mod = _apply(_make_module(body, with_thread_extent=False))
+    (loop,) = _nodes(mod, tvm.tir.For)
+    tvm.ir.assert_structural_equal(loop.extent, extent)
+    assert _sync_masks(loop.body) == [mask]
+    assert _sync_masks(mod) == [mask]
+    if with_continue:
+        assert loop.script().index("T.sunmmio_sync") < loop.script().index("T.continue_loop")
 
 
 def test_single_iteration_keeps_effectful_extent():
@@ -1376,6 +1404,7 @@ def test_single_iteration_keeps_effectful_extent():
 
     (loop,) = _nodes(_apply(_make_module(body)), tvm.tir.For)
     tvm.ir.assert_structural_equal(loop.extent, extent)
+    assert _sync_masks(loop.body) == [1]
 
 
 def test_return_wait_is_reachable_and_dead_suffix_does_not_change_state():

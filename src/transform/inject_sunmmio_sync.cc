@@ -1220,6 +1220,18 @@ private:
     return analyzer_ && analyzer_->CanProve(loop->extent <= 1);
   }
 
+  // SUVM checks the backedge of a dynamic scf.for, even when TIR can prove
+  // the trip count is in [0, 1]. Only omit the wait when the emitted bounds
+  // make the single iteration visible to the downstream analysis.
+  static bool HasStaticSingleIteration(const PrimExpr &min,
+                                       const PrimExpr &extent,
+                                       const PrimExpr &step) {
+    const auto *span = extent.as<IntImmNode>();
+    const auto *stride = step.as<IntImmNode>();
+    return min.as<IntImmNode>() && span && stride && span->value > 0 &&
+           span->value <= stride->value;
+  }
+
   bool CanCoverLoop(const ForNode *loop) const {
     PrimExpr step_expr = LoopStep(loop);
     const auto *step = step_expr.as<IntImmNode>();
@@ -1725,15 +1737,10 @@ private:
                                const Accesses &consumers,
                                const LoopInfo &info) const {
     SunmmioSyncUnits units = kSunmmioSyncNone;
-    if (info.var.defined()) {
-      arith::Analyzer analyzer;
-      FiniteWidthInteger facts(&analyzer);
-      auto step = facts.Analyze(info.step),
-           extent = facts.Analyze(info.domain->extent);
-      if (step.valid && extent.valid && step.range.lo > 0 &&
-          extent.range.hi <= step.range.lo) {
-        return units;
-      }
+    if (info.var.defined() &&
+        HasStaticSingleIteration(info.domain->min, info.domain->extent,
+                                 info.step)) {
+      return units;
     }
     if (state.reachable) {
       for (const UnitAccess &producer : state.pending) {
@@ -2765,10 +2772,20 @@ private:
     pending_ = entry_state;
     Stmt body = VisitStmt(op->body);
 
+    // Materialize a proven single trip before deciding where to wait. Keep
+    // optional and effectful extents intact, including the zero-trip path.
+    const bool executes = analyzer_ && analyzer_->CanProve(op->extent > 0);
+    PrimExpr extent = op->extent;
+    if (executes && op->kind == ForKind::kSerial && !is_one(extent) &&
+        HasAtMostOneIteration(op) &&
+        SideEffect(extent) <= CallEffectKind::kPure) {
+      extent = make_const(extent.dtype(), 1);
+    }
+    const bool single_iteration =
+        HasStaticSingleIteration(op->min, extent, LoopStep(op));
     SunmmioSyncUnits backedge_units = kSunmmioSyncNone;
     SunmmioSyncUnits body_exit_units = UnitsInState(summary.exit_state);
-    const bool at_most_once = HasAtMostOneIteration(op);
-    if (!at_most_once) {
+    if (!single_iteration) {
       backedge_units |= summary.forced_units & body_exit_units;
       for (const UnitAccess &access : summary.exit_state) {
         if (!CanAccumulateAcrossLoop(access, summary.accesses, op)) {
@@ -2778,7 +2795,7 @@ private:
     }
     SunmmioSyncUnits delayed = kSunmmioSyncNone;
     if (entry_launches && uniform_loop_scope_ && IsStaticSerialLoop(op) &&
-        !at_most_once) {
+        !single_iteration) {
       if (const auto *seq = body.as<SeqStmtNode>()) {
         auto common_wait = prefix & backedge_units & PendingUnits() &
                            entry_launches & LocalLaunchesAtEnd(seq->seq);
@@ -2792,20 +2809,12 @@ private:
     if (CanCoverLoop(op)) {
       executed_state = CoverStateOverLoop(executed_state, op);
     }
-    bool executes = analyzer_ && analyzer_->CanProve(op->extent > 0);
     pending_ = executes ? std::move(executed_state)
                         : MergeStates(entry_state, executed_state);
 
     auto annotations = op->annotations;
     if (delayed) {
       annotations.Set(kSunmmioLoopDeferredSync, Integer(delayed));
-    }
-    // Preserve the proof that let us omit the backedge wait. SUVM may
-    // otherwise treat a symbolic shard extent as a multi-iteration loop.
-    PrimExpr extent = op->extent;
-    if (at_most_once && executes && op->kind == ForKind::kSerial &&
-        !is_one(extent) && SideEffect(extent) <= CallEffectKind::kPure) {
-      extent = make_const(extent.dtype(), 1);
     }
     Stmt loop = For(op->loop_var, op->min, extent, op->kind, body,
                     op->thread_binding, annotations, op->step, op->span);
