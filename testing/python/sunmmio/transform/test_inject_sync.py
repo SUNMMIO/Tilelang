@@ -127,11 +127,11 @@ def _mx_compound(op_name, src, dst):
     return tvm.tir.Evaluate(tvm.tir.Call("handle", tvm.ir.Op.get(op_name), regions))
 
 
-def _make_module(statements, *, with_thread_extent=True, is_global=True):
-    src_data = _pointer_var("src")
-    dst_data = _pointer_var("dst")
-    src = tvm.tir.decl_buffer((32, 32), "bfloat16", name="src", data=src_data, scope="shared.rsram")
-    dst = tvm.tir.decl_buffer((32, 32), "bfloat16", name="dst", data=dst_data, scope="shared.rsram")
+def _make_module(statements, *, with_thread_extent=True, is_global=True, dtype="bfloat16"):
+    src_data = _pointer_var("src", dtype=dtype)
+    dst_data = _pointer_var("dst", dtype=dtype)
+    src = tvm.tir.decl_buffer((32, 32), dtype, name="src", data=src_data, scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((32, 32), dtype, name="dst", data=dst_data, scope="shared.rsram")
     body_stmts = statements(src, dst)
     if not isinstance(body_stmts, list):
         body_stmts = [body_stmts]
@@ -849,7 +849,9 @@ def test_disjoint_for_iterations_share_one_exit_wait():
             _dma(dst, src, unit="odma1"),
         ]
 
-    result = _apply(_make_module(body))
+    # A vector store covers its explicit region. A scalar RSRAM store lowers
+    # to a read-modify-write and must conservatively cover the whole storage.
+    result = _apply(_make_module(body, dtype="bfloat16x32"))
     assert not _calls_in_loop(result, "i", "tl.sunmmio_sync")
     assert _call_lines(result, "T.sunmmio_sync") == ["T.sunmmio_sync(96)"]
 

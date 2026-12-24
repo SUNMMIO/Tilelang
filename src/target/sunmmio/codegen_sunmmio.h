@@ -503,6 +503,7 @@ private:
   std::unordered_map<const tir::VarNode *, SunMMIOValue> local_var_table_;
   std::unordered_map<const tir::BufferNode *, BufferBinding> buffer_registry_;
   std::unordered_map<const tir::VarNode *, tir::Buffer> buffer_data_to_buffer_;
+  std::unordered_set<const tir::VarNode *> flat_scalar_buffers_;
   std::unordered_map<const tir::VarNode *, int> reduce_register_temp_roles_;
   std::vector<ScopedAttr> attr_stack_;
 

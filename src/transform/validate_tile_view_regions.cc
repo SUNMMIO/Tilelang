@@ -202,8 +202,28 @@ private:
     BufferRegion src = NormalizeToBufferRegion(call->args[arg_base]);
     BufferRegion dst = NormalizeToBufferRegion(call->args[arg_base + 1]);
 
-    ValidateRegionCanFormTileView(src, op_name, "src");
-    ValidateRegionCanFormTileView(dst, op_name, "dst");
+    bool elementwise_rsram = false;
+    if (IsCopyTileOp(call) && src->region.size() != dst->region.size() &&
+        !scope_stack_.empty()) {
+      auto copy = Downcast<Copy>(ParseOperator(ffi::GetRef<Call>(call)));
+      const ScopeFrame &frame = scope_stack_.back();
+      auto layout = [&](const Buffer &buffer) {
+        const auto &map = buffer.scope() == "global" ? frame.global_layout_map
+                                                     : frame.layout_map;
+        return map.count(buffer) ? map[buffer] : Layout();
+      };
+      auto plan = copy->PlanSunmmioSingletonCopy(layout(src->buffer),
+                                                 layout(dst->buffer),
+                                                 target_.value(), &analyzer_);
+      elementwise_rsram =
+          plan == CopyNode::SunmmioSingletonCopyPlan::kElementwise;
+    }
+    ValidateRegionCanFormTileView(src, op_name, "src",
+                                  !elementwise_rsram || src->buffer.scope() !=
+                                                            kSunmmioScopeRSRAM);
+    ValidateRegionCanFormTileView(dst, op_name, "dst",
+                                  !elementwise_rsram || dst->buffer.scope() !=
+                                                            kSunmmioScopeRSRAM);
   }
 
   void ValidateAllgatherOp(const CallNode *call) {
@@ -413,7 +433,8 @@ private:
 
   void ValidateRegionCanFormTileView(const BufferRegion &region,
                                      const char *op_name,
-                                     const char *operand_name) {
+                                     const char *operand_name,
+                                     bool validate_tile_dims = true) {
     ICHECK(region.defined())
         << op_name << " " << operand_name << " region is undefined";
     ICHECK(region->buffer.defined())
@@ -441,7 +462,7 @@ private:
       non_unit_dims.push_back(static_cast<int>(dim));
     }
 
-    if (non_unit_dims.empty()) {
+    if (!validate_tile_dims || non_unit_dims.empty()) {
       return;
     }
 

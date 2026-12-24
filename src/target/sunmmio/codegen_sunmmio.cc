@@ -6,11 +6,13 @@
 #include "../../layout/layout.h"
 #include "../../op/builtin.h"
 #include "../../op/comm.h"
+#include "../../op/copy.h"
 #include "../../op/region.h"
 #include "../../op/utils.h"
 #include "../../tileview/tileview_planner_common.h"
 #include "../../transform/common/attr.h"
 #include "../sunmmio_utils.h"
+#include "arith/ir_visitor_with_analyzer.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ir/type.h>
@@ -28,6 +30,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -701,6 +704,321 @@ std::optional<ScalarTileAccessPlan> PlanScalarTileAccess(
   return plan;
 }
 
+std::optional<int64_t> StaticElementCount(const Array<PrimExpr> &shape) {
+  int64_t numel = 1;
+  for (const PrimExpr &dim : shape) {
+    const auto *extent = dim.as<IntImmNode>();
+    if (!extent || extent->value <= 0 ||
+        numel > std::numeric_limits<int32_t>::max() / extent->value) {
+      return std::nullopt;
+    }
+    numel *= extent->value;
+  }
+  return numel;
+}
+
+// Only full ODMA0 copies and bounded scalar reads can share the flat device
+// description. Track by data Var so a second Buffer view or a raw pointer use
+// also vetoes the rewrite.
+class FlatScalarAccessCollector : public arith::IRVisitorWithAnalyzer {
+public:
+  struct Uses {
+    Buffer buffer;
+    std::vector<const VarNode *> peers;
+    const AllocateNode *allocation = nullptr;
+    bool scalar_read = false;
+    bool unsupported = false;
+  };
+  std::unordered_map<const VarNode *, Uses> uses;
+
+  FlatScalarAccessCollector(const tl::LayoutMap &local_layouts,
+                            const tl::LayoutMap &global_layouts, Target target)
+      : local_layouts_(local_layouts), global_layouts_(global_layouts),
+        target_(std::move(target)) {}
+
+private:
+  using Visitor = arith::IRVisitorWithAnalyzer;
+
+  Uses &Record(const Buffer &buffer) {
+    auto &entry = uses[buffer->data.get()];
+    entry.unsupported |=
+        entry.buffer.defined() && !entry.buffer.same_as(buffer);
+    entry.buffer = buffer;
+    entry.unsupported |=
+        buffer->buffer_type != kDefault || !buffer->axis_separators.empty();
+    return entry;
+  }
+
+  void VisitOpaqueExpr(const PrimExpr &expr) {
+    const bool was_disabled = scalar_disabled_;
+    scalar_disabled_ = true;
+    VisitExpr(expr);
+    scalar_disabled_ = was_disabled;
+  }
+
+  void VisitStmt_(const DeclBufferNode *op) final {
+    Record(op->buffer);
+    Visitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const AllocateNode *op) final {
+    auto &entry = uses[op->buffer_var.get()];
+    entry.unsupported |= entry.allocation != nullptr;
+    entry.allocation = op;
+    Visitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const AttrStmtNode *op) final {
+    if (auto expr = op->node.as<PrimExpr>()) {
+      VisitOpaqueExpr(expr.value());
+    }
+    Visitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const BlockNode *op) final {
+    for (const Buffer &buffer : op->alloc_buffers) {
+      Record(buffer).unsupported = true;
+    }
+    for (const auto &region : op->reads) {
+      Record(region->buffer).unsupported = true;
+    }
+    for (const auto &region : op->writes) {
+      Record(region->buffer).unsupported = true;
+    }
+    for (const auto &match : op->match_buffers) {
+      Record(match->buffer).unsupported = true;
+      Record(match->source->buffer).unsupported = true;
+    }
+    Visitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const ForNode *op) final {
+    const bool was_disabled = scalar_disabled_;
+    scalar_disabled_ |= op->annotations.count(tl::attr::kTileDomain) ||
+                        op->annotations.count(tl::attr::tile_level_loop);
+    Visitor::VisitStmt_(op);
+    scalar_disabled_ = was_disabled;
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    Record(op->buffer).unsupported = true;
+    Visitor::VisitStmt_(op);
+    if (op->predicate.defined()) {
+      VisitOpaqueExpr(op->predicate.value());
+    }
+  }
+
+  void VisitExpr_(const VarNode *op) final {
+    if (op->dtype.is_handle()) {
+      uses[op].unsupported = true;
+    }
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    auto &entry = Record(op->buffer);
+    bool supported = !scalar_disabled_ && !op->predicate.defined() &&
+                     IsSunmmioRsramScope(op->buffer.scope()) &&
+                     op->buffer->shape.size() == 3 && op->indices.size() == 3 &&
+                     op->dtype == DataType::BFloat(16);
+    for (size_t i = 0; supported && i < op->indices.size(); ++i) {
+      const PrimExpr &idx = op->indices[i];
+      supported = idx.dtype().is_scalar() &&
+                  analyzer_.CanProve(idx >= 0 && idx < op->buffer->shape[i]);
+    }
+    entry.scalar_read |= supported;
+    entry.unsupported |= !supported;
+    Visitor::VisitExpr_(op);
+    if (op->predicate.defined()) {
+      VisitOpaqueExpr(op->predicate.value());
+    }
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    auto is_plain_region = [](const PrimExpr &expr) {
+      const auto *region = expr.as<CallNode>();
+      return region && region->op.same_as(tl::RegionOp::Get()) &&
+             region->annotations.empty();
+    };
+    if (op->op.same_as(tl::dma_copy()) && op->args.size() == 4 &&
+        is_zero(op->args[2]) && op->annotations.empty() &&
+        tl::ParseSunmmioOdmaUnitExpr(op->args[3]) ==
+            tl::SunmmioOdmaUnit::kOdma0 &&
+        is_plain_region(op->args[0]) && is_plain_region(op->args[1])) {
+      auto copy = tl::Copy({op->args[0], op->args[1]}, {});
+      auto layout = [&](const Buffer &buffer) {
+        const auto &map =
+            buffer.scope() == "global" ? global_layouts_ : local_layouts_;
+        return map.count(buffer) ? map[buffer] : tl::Layout();
+      };
+      if (copy->src->dtype == DataType::BFloat(16) &&
+          copy->CanUseCompactSunmmioDma(layout(copy->src), layout(copy->dst),
+                                        target_, &analyzer_)) {
+        Record(copy->src).peers.push_back(copy->dst->data.get());
+        Record(copy->dst).peers.push_back(copy->src->data.get());
+        return;
+      }
+    }
+    const bool was_disabled = scalar_disabled_;
+    scalar_disabled_ |= op->dtype.is_handle();
+    // SUVM evaluates both operands of tir.if_then_else before selecting.
+    // Prove each read using facts that already hold on entry to the call.
+    StmtExprVisitor::VisitExpr_(op);
+    scalar_disabled_ = was_disabled;
+  }
+
+  const tl::LayoutMap &local_layouts_;
+  const tl::LayoutMap &global_layouts_;
+  Target target_;
+  bool scalar_disabled_ = false;
+};
+
+class FlatScalarAccessRewriter : public StmtExprMutator {
+public:
+  Map<Buffer, Buffer> buffers;
+
+private:
+  Stmt VisitStmt_(const DeclBufferNode *op) final {
+    if (auto flat = buffers.Get(op->buffer)) {
+      return DeclBuffer(flat.value(), VisitStmt(op->body), op->span);
+    }
+    return StmtExprMutator::VisitStmt_(op);
+  }
+
+  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
+    if (auto flat = buffers.Get(op->buffer)) {
+      PrimExpr index = 0;
+      for (size_t i = 0; i < op->indices.size(); ++i) {
+        index = index * cast(DataType::Int(32), op->buffer->shape[i]) +
+                cast(DataType::Int(32), VisitExpr(op->indices[i]));
+      }
+      return BufferLoad(flat.value(), {index}, std::nullopt, op->span);
+    }
+    return StmtExprMutator::VisitExpr_(op);
+  }
+
+  PrimExpr VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(tl::dma_copy()) && op->args.size() == 4) {
+      auto src = buffers.Get(tl::NormalizeToBufferRegion(op->args[0])->buffer);
+      auto dst = buffers.Get(tl::NormalizeToBufferRegion(op->args[1])->buffer);
+      if (src || dst) {
+        ICHECK(src && dst) << "Both endpoints of a flattened DMA must agree";
+        auto region = [](const Buffer &buffer, int access) {
+          return tl::MakeRegionExpr(
+              buffer, {Range::FromMinExtent(0, buffer->shape[0])}, access);
+        };
+        return Call(op->dtype, op->op,
+                    {region(src.value(), 1), region(dst.value(), 2),
+                     op->args[2], op->args[3]},
+                    op->annotations, op->span);
+      }
+    }
+    return StmtExprMutator::VisitExpr_(op);
+  }
+};
+
+PrimFunc FlattenCompactScalarAccess(
+    PrimFunc f, tl::LayoutMap &local_layouts, tl::LayoutMap &global_layouts,
+    Target target, std::unordered_set<const VarNode *> &flat_scalar_buffers) {
+  const auto config = tl::GetSunmmioTileProcessorConfig(target);
+  const int64_t block = tl::GetSunmmioRsramAlignmentElems(
+      config.rsram_align_bytes, DataType::BFloat(16));
+  Map<Buffer, Integer> candidates;
+  for (const auto &[buffer, layout] : local_layouts) {
+    if (buffer.scope() != tl::kSunmmioScopeRSRAM || buffer->shape.size() != 3 ||
+        buffer->dtype != DataType::BFloat(16)) {
+      continue;
+    }
+    auto numel = StaticElementCount(buffer->shape);
+    auto plane = StaticElementCount({buffer->shape[1], buffer->shape[2]});
+    // Leave the usual planner alone when a plane has an aligned footprint.
+    // SUVM alloc aligns the base for its vector users. Requiring a whole
+    // number of those blocks also keeps the final read within the allocation.
+    if (numel && plane && *plane % block != 0 && *numel % block == 0 &&
+        tl::IsSameLayout(layout, tl::sunmmio::MakeRowMajor(buffer->shape))) {
+      candidates.Set(buffer, Integer(*numel));
+    }
+  }
+  if (candidates.empty()) {
+    return f;
+  }
+
+  FlatScalarAccessCollector collector(local_layouts, global_layouts, target);
+  for (const auto &[param, buffer] : f->buffer_map) {
+    // Keep function buffer maps intact. Device arguments represented by
+    // DeclBuffers can be remapped without changing the public ABI.
+    collector.uses[buffer->data.get()].unsupported = true;
+  }
+  collector(f->body);
+  std::unordered_set<const VarNode *> params;
+  for (const Var &param : f->params) {
+    params.insert(param.get());
+  }
+  FlatScalarAccessRewriter rewriter;
+  auto flatten = [&](const Buffer &buffer, int64_t count) {
+    Buffer flat = buffer;
+    auto *data = flat.CopyOnWrite();
+    data->shape = {IntImm(DataType::Int(32), count)};
+    data->strides = {};
+    rewriter.buffers.Set(buffer, flat);
+  };
+  for (const auto &[buffer, count] : candidates) {
+    const auto *data = buffer->data.get();
+    auto use = collector.uses.find(data);
+    if (use == collector.uses.end()) {
+      continue;
+    }
+    const auto &entry = use->second;
+    const int64_t numel = count.IntValue();
+    if (!entry.buffer.same_as(buffer) || !entry.scalar_read ||
+        entry.unsupported || !entry.allocation ||
+        !entry.allocation->annotations.empty() || entry.peers.empty() ||
+        StaticElementCount(entry.allocation->extents) != numel ||
+        entry.allocation->dtype != buffer->dtype) {
+      continue;
+    }
+    bool compatible = true;
+    bool has_singleton_copy = false;
+    for (const auto *peer : entry.peers) {
+      const auto &other = collector.uses.at(peer);
+      if (other.unsupported || !params.count(peer) || other.allocation ||
+          std::any_of(other.peers.begin(), other.peers.end(),
+                      [&](const VarNode *user) { return user != data; })) {
+        compatible = false;
+        break;
+      }
+      has_singleton_copy |= other.buffer->shape.size() != buffer->shape.size();
+    }
+    if (!compatible || !has_singleton_copy) {
+      continue;
+    }
+    flatten(buffer, numel);
+    flat_scalar_buffers.insert(data);
+    for (const auto *peer : entry.peers) {
+      flatten(collector.uses.at(peer).buffer, numel);
+    }
+  }
+  if (rewriter.buffers.empty()) {
+    return f;
+  }
+
+  auto rewrite_layouts = [&](tl::LayoutMap &map) {
+    tl::LayoutMap updated;
+    for (const auto &[buffer, layout] : map) {
+      if (auto flat = rewriter.buffers.Get(buffer)) {
+        updated.Set(flat.value(),
+                    tl::sunmmio::MakeRowMajor(flat.value()->shape));
+      } else {
+        updated.Set(buffer, layout);
+      }
+    }
+    map = std::move(updated);
+  };
+  rewrite_layouts(local_layouts);
+  rewrite_layouts(global_layouts);
+  f.CopyOnWrite()->body = rewriter(f->body);
+  return f;
+}
+
 bool SameTypeShape(const SunMMIOType &lhs, const SunMMIOType &rhs) {
   if (lhs.shape.size() != rhs.shape.size()) {
     return false;
@@ -822,6 +1140,7 @@ void CodeGenTileLangSunMMIO::Clear() {
   local_var_table_.clear();
   buffer_registry_.clear();
   buffer_data_to_buffer_.clear();
+  flat_scalar_buffers_.clear();
   reduce_register_temp_roles_.clear();
   attr_stack_.clear();
   scoped_vars_.clear();
@@ -1114,25 +1433,27 @@ void CodeGenTileLangSunMMIO::CheckCoverageOrFail() const {
 }
 
 void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
-                                         const tir::PrimFunc &f) {
+                                         const tir::PrimFunc &input) {
   if (!initialized_) {
     Init();
   }
   ICHECK(builder_) << "CodeGenTileLangSunMMIO builder is not initialized";
-  CopyRegionAlignmentVerifier()(f->body);
-  CollectExpectedCoverage(f);
-  CollectDeclBuffers(f->body);
-
   SunMMIOBuilder::TirLayoutMap layout_map;
   SunMMIOBuilder::TirLayoutMap global_layout_map;
   if (auto opt =
-          f->GetAttr<SunMMIOBuilder::TirLayoutMap>(tl::attr::kLayoutMap)) {
+          input->GetAttr<SunMMIOBuilder::TirLayoutMap>(tl::attr::kLayoutMap)) {
     layout_map = opt.value();
   }
-  if (auto opt = f->GetAttr<SunMMIOBuilder::TirLayoutMap>(
+  if (auto opt = input->GetAttr<SunMMIOBuilder::TirLayoutMap>(
           tl::attr::kGlobalLayoutMap)) {
     global_layout_map = opt.value();
   }
+  flat_scalar_buffers_.clear();
+  PrimFunc f = FlattenCompactScalarAccess(input, layout_map, global_layout_map,
+                                          target_, flat_scalar_buffers_);
+  CopyRegionAlignmentVerifier()(f->body);
+  CollectExpectedCoverage(f);
+  CollectDeclBuffers(f->body);
   for (const auto &[handle, info] : tl::CollectMXViews(f->body)) {
     layout_map.Set(info.parent,
                    Downcast<tl::Layout>(
@@ -2133,8 +2454,18 @@ CodeGenTileLangSunMMIO::EmitScalarTilePick(const tir::BufferLoadNode *op) {
   const tl::SunmmioTileProcessorConfig tile_processor_config =
       tl::GetSunmmioTileProcessorConfig(target_);
   std::string plan_failure;
-  std::optional<ScalarTileAccessPlan> plan = PlanScalarTileAccess(
-      buffer, indices, dtype, layout, tile_processor_config, &plan_failure);
+  std::optional<ScalarTileAccessPlan> plan;
+  if (flat_scalar_buffers_.count(buffer->data.get())) {
+    int64_t block = tl::GetSunmmioRsramAlignmentElems(
+        tile_processor_config.rsram_align_bytes, dtype);
+    plan = ScalarTileAccessPlan{{block},
+                                {0},
+                                {floordiv(indices[0], block)},
+                                {floormod(indices[0], block)}};
+  } else {
+    plan = PlanScalarTileAccess(buffer, indices, dtype, layout,
+                                tile_processor_config, &plan_failure);
+  }
   if (!plan.has_value()) {
     UnsupportedExpr(op, "Sunmmio scalar BufferLoad cannot infer a legal "
                         "tile.pick view: " +
@@ -3492,9 +3823,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     attrs[SunMMIOCallAttrKey::kDirection] =
         std::string(direction == 0 ? "row" : "col");
   } else if (callee == "tl.mma_sunmmio") {
-    ICHECK_EQ(op->args.size(), 7) << "tl.mma_sunmmio expects A/B/C regions, "
-                                     "three flag operands, and "
-                                     "acc_offset_byte";
+    bool has_final_out = tl::MmaSunmmioHasFinalOut(op);
     auto parse_bool_arg = [&](const PrimExpr &arg,
                               const char *arg_name) -> bool {
       const auto *imm = arg.as<IntImmNode>();
@@ -3502,14 +3831,16 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
       ICHECK(imm->dtype.is_bool()) << arg_name << " must have bool dtype";
       return imm->value != 0;
     };
-
-    const auto *acc_offset_imm = op->args[6].as<IntImmNode>();
-    ICHECK(acc_offset_imm)
-        << "tl.mma_sunmmio acc_offset_byte must be a constant IntImm";
-    int64_t acc_offset_byte = static_cast<int64_t>(acc_offset_imm->value);
-    ICHECK_GE(acc_offset_byte, 0)
-        << "tl.mma_sunmmio acc_offset_byte must be non-negative";
-    MarkVisitedNodeType(acc_offset_imm->GetTypeKey());
+    auto parse_byte_offset = [&](const PrimExpr &arg, const char *name) {
+      const auto *imm = arg.as<IntImmNode>();
+      ICHECK(imm) << "tl.mma_sunmmio " << name << " must be a constant IntImm";
+      int64_t offset = static_cast<int64_t>(imm->value);
+      ICHECK_GE(offset, 0) << "tl.mma_sunmmio " << name
+                           << " must be non-negative";
+      MarkVisitedNodeType(imm->GetTypeKey());
+      return offset;
+    };
+    int64_t acc_offset_byte = parse_byte_offset(op->args[6], "acc_offset_byte");
 
     operands.reserve(4);
     operands.push_back(EmitRegionCall(op->args[0], /*byte_offset=*/0,
@@ -3533,6 +3864,56 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
         parse_bool_arg(op->args[3], "tl.mma_sunmmio transA");
     attrs[SunMMIOCallAttrKey::kTransB] =
         parse_bool_arg(op->args[4], "tl.mma_sunmmio transB");
+
+    if (has_final_out) {
+      const PrimExpr &out_region = op->args[tl::kMmaSunmmioArgFinalOut];
+      const PrimExpr &write_final_out =
+          op->args[tl::kMmaSunmmioArgWriteFinalOut];
+      ICHECK(write_final_out.dtype().is_bool() &&
+             write_final_out.dtype().is_scalar())
+          << "tl.mma_sunmmio write_final_out must have scalar bool dtype";
+      int64_t final_out_offset_byte = parse_byte_offset(
+          op->args[tl::kMmaSunmmioArgFinalOutOffset], "final_out_offset_byte");
+      MarkVisitedExprTree(write_final_out);
+      PrimExpr condition = analyzer.Simplify(write_final_out);
+      const auto *write_imm = condition.as<IntImmNode>();
+      if (write_imm && write_imm->value == 0) {
+        MarkVisitedExprTree(out_region);
+      } else {
+        DataType ret_dtype = CanonicalizeSuvmDType(op->dtype);
+        SunMMIOType ret_ty = MapType(ret_dtype);
+        auto emit_dispatch = [&](const std::vector<SunMMIOValue> &args) {
+          return builder_->Call(op->dtype.is_void() ? "" : NewValueName(),
+                                callee, args, attrs, CallBucketName(bucket),
+                                ret_dtype, ret_ty);
+        };
+        auto emit_final_dispatch = [&]() {
+          std::vector<SunMMIOValue> final_operands = operands;
+          final_operands[2] = EmitRegionCall(out_region, final_out_offset_byte,
+                                             /*use_layout_covered_shape=*/false,
+                                             /*preserve_region_rank=*/true);
+          const auto *accumulate_imm = accumulate.as<IntImmNode>();
+          if (!accumulate_imm || accumulate_imm->value != 0) {
+            final_operands.push_back(operands[2]);
+          }
+          return emit_dispatch(final_operands);
+        };
+        if (write_imm) {
+          return emit_final_dispatch();
+        }
+
+        // Keep one MMA visible to the TIR scheduler. The two SUVM branches
+        // can use different store tile types and merge their pending TC work.
+        SunMMIOValue cond =
+            EnsureType(EvalExpr(condition), bool_ty, DataType::Bool());
+        builder_->BeginIf(cond, {});
+        SunMMIOValue result = emit_final_dispatch();
+        builder_->BeginElse();
+        emit_dispatch(operands);
+        builder_->EndIf();
+        return result;
+      }
+    }
 
   } else {
     for (int i = 0, e = static_cast<int>(op->args.size()); i < e; ++i) {

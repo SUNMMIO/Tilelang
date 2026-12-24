@@ -20,6 +20,7 @@
 #include "../layout/utils.h"
 #include "../op/builtin.h"
 #include "../op/copy.h"
+#include "../op/gemm_py.h"
 #include "../op/parallel.h"
 #include "../op/region.h"
 #include "../op/utils.h"
@@ -292,7 +293,9 @@ private:
 
     std::unordered_map<const VarNode *, Buffer> remapped_buffers_by_var;
     for (const auto &it : buffer_remap_) {
-      if (original_alloc_buffers_.count(it.first)) {
+      // Views of a final output share the original allocation.
+      if (original_alloc_buffers_.count(it.first) ||
+          final_output_vars_.count(it.first->data)) {
         continue;
       }
       remapped_buffers_by_var[it.second->data.get()] = it.second;
@@ -409,8 +412,31 @@ private:
                         kSunmmioScopeASRAM);
     CollectOperandScope(NormalizeToBufferRegion(call->args[1]),
                         kSunmmioScopeWSRAM);
-    CollectOperandScope(NormalizeToBufferRegion(call->args[2]),
-                        kSunmmioScopeRSRAM);
+    BufferRegion c_region = NormalizeToBufferRegion(call->args[2]);
+    CollectOperandScope(c_region, kSunmmioScopeRSRAM);
+    if (GemmPyHasFinalOut(call)) {
+      BufferRegion out_region =
+          NormalizeToBufferRegion(call->args[kGemmPyArgFinalOut]);
+      // The frontend defers comparisons involving mesh symbols. Check the
+      // resolved logical regions before SRAM layouts can pad their extents.
+      auto extent = [&](const Range &range) {
+        return analyzer_->Simplify(range->extent);
+      };
+      auto c_shape = c_region->region.Map(extent);
+      auto out_shape = out_region->region.Map(extent);
+      ICHECK(std::equal(c_shape.begin(), c_shape.end(), out_shape.begin(),
+                        out_shape.end(),
+                        [&](const PrimExpr &lhs, const PrimExpr &rhs) {
+                          return analyzer_->CanProveEqual(lhs, rhs);
+                        }))
+          << "T.gemm final_out shape must match C: C=" << c_shape
+          << ", final_out=" << out_shape;
+      CollectOperandScope(out_region, kSunmmioScopeRSRAM);
+      const Buffer &buffer = out_region->buffer;
+      if (buffer.scope() == "shared" || buffer.scope() == "shared.dyn") {
+        PinFinalOutputToRsram(buffer);
+      }
+    }
   }
 
   Stmt ResolveGemmConflicts(const CallNode *call) {
@@ -432,18 +458,18 @@ private:
       return Evaluate(tvm::ffi::GetRef<Call>(call));
     }
 
-    ICHECK_EQ(call->args.size(), 19U) << "GEMM should have 19 parameters.";
-    Array<PrimExpr> new_gemm_args;
-    new_gemm_args.push_back(new_args.count("A") ? new_args.at("A")
-                                                : call->args[0]);
-    new_gemm_args.push_back(new_args.count("B") ? new_args.at("B")
-                                                : call->args[1]);
-    new_gemm_args.push_back(new_args.count("C") ? new_args.at("C")
-                                                : call->args[2]);
-    for (size_t i = 3; i < call->args.size(); ++i) {
-      new_gemm_args.push_back(call->args[i]);
+    Array<PrimExpr> new_gemm_args = call->args;
+    if (new_args.count("A")) {
+      new_gemm_args.Set(0, new_args.at("A"));
     }
-    seq.push_back(Evaluate(Call(DataType::Handle(), call->op, new_gemm_args)));
+    if (new_args.count("B")) {
+      new_gemm_args.Set(1, new_args.at("B"));
+    }
+    if (new_args.count("C")) {
+      new_gemm_args.Set(2, new_args.at("C"));
+    }
+    seq.push_back(Evaluate(
+        Call(call->dtype, call->op, new_gemm_args, call->annotations)));
     return SeqStmt::Flatten(seq);
   }
 
@@ -677,6 +703,34 @@ private:
                   buffer->offset_factor, buffer->buffer_type);
   }
 
+  void PinFinalOutputToRsram(const Buffer &buffer) {
+    const Var &data = buffer->data;
+    final_output_vars_.insert(data);
+    const Var &mapped = var_remap_.at(data);
+    const auto *ptr_type =
+        TVM_TYPE_AS(mapped->type_annotation, PointerTypeNode);
+    if (ptr_type->storage_scope == kSunmmioScopeRSRAM) {
+      return;
+    }
+    Var rsram(data->name_hint,
+              PointerType(ptr_type->element_type, kSunmmioScopeRSRAM));
+    // Earlier GEMM operands may already have a bank-specific remap.
+    // Give every view of this allocation the same RSRAM pointer.
+    var_remap_.Set(data, rsram);
+
+    Array<Buffer> aliases;
+    for (const auto &[original, replacement] : buffer_remap_) {
+      if (original->data.same_as(data)) {
+        aliases.push_back(original);
+      }
+    }
+    for (const Buffer &alias : aliases) {
+      Buffer replacement = buffer_remap_.at(alias);
+      replacement.CopyOnWrite()->data = rsram;
+      buffer_remap_.Set(alias, replacement);
+    }
+  }
+
   bool FeedsGemmOperand(const Buffer &buffer) const {
     for (const auto &[dst, info] : buffer_source_map_) {
       if (info.src_buffer->data.same_as(buffer->data) &&
@@ -689,6 +743,15 @@ private:
 
   void PinCopySourcesToRsram() {
     for (const Buffer &buffer : copy_source_buffers_) {
+      // Reuse the pointer already installed for the final output.
+      if (final_output_vars_.count(buffer->data)) {
+        if (!buffer_remap_.count(buffer)) {
+          Buffer replacement = buffer;
+          replacement.CopyOnWrite()->data = var_remap_.at(buffer->data);
+          buffer_remap_.Set(buffer, replacement);
+        }
+        continue;
+      }
       if (buffer.scope() == kSunmmioScopeRSRAM)
         continue;
       bool inferred_scope =
@@ -726,6 +789,7 @@ private:
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       copy_source_buffers_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> gemm_operand_vars_;
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> final_output_vars_;
 
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       gather_destinations_;
