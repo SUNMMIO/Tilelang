@@ -140,3 +140,38 @@ def test_cross_iteration_copy_protects_previous_sends(tmp_path, period, partial,
     before_submit, after_submit = after_copy.split("suvm.dist.batch_submit")
     assert "suvm.dist.flush" not in before_submit
     assert after_submit.count("suvm.dist.flush") == 1
+
+
+@tilelang.jit(target="sunmmio")
+def peer_batch_kernel(ack, world_size: int = 4):
+    @T.prim_func
+    def main(A: T.MeshTensor((256,), T.placement.replicated(), T.int32), rank: T.dist.RankId, active: T.int32):
+        with T.Kernel():
+            src = T.alloc_shared((256,), T.int32)
+            dst = T.alloc_shared((world_size * 512,), T.int32)
+            ready = T.dist.signal(expect="manual")
+            T.fill(src, 1)
+            T.dist.put(src, dst[rank * 512 : rank * 512 + 256], (rank + 1) % world_size, signal=ready, submit=True)
+            for offset in T.serial(1, world_size):
+                peer = (rank + offset) % world_size
+                if active > 0:
+                    T.dist.put(A, dst[rank * 512 + 256 : rank * 512 + 512], peer, signal=ready)
+                if ack:
+                    T.dist.put_signal(ready, peer)
+            T.dist.submit()
+            T.copy(A, src)
+
+    return main
+
+
+@pytest.mark.parametrize("ack", [False, True])
+def test_peer_loop_mandatory_ack_releases_prior_payload(tmp_path, ack):
+    # An unconditional ACK makes the second batch nonempty even when no
+    # peer receives data. Without it the first source can still be live.
+    _, source = generate(peer_batch_kernel, tmp_path, world_size=4, ack=ack)
+    first, batch, tail = source.split("suvm.dist.batch_submit")
+    assert "scf.for" in batch and "suvm.dist.batch_put" in batch
+    assert "suvm.dist.flush" not in first + batch
+    before, after = tail.split("suvm.copy_async")
+    assert before.count("suvm.dist.flush") == int(not ack)
+    assert after.count("suvm.dist.flush") == int(ack)

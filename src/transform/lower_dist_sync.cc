@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -398,6 +399,24 @@ private:
       varying_;
 };
 
+// Only specialize serial unit-step loops with a representable IV domain.
+std::optional<int64_t> StaticSerialTripCount(const ForNode *loop) {
+  if (!loop || loop->kind != ForKind::kSerial || loop->thread_binding ||
+      (loop->step && !is_one(loop->step.value())))
+    return std::nullopt;
+  const auto *start = loop->min.as<IntImmNode>();
+  const auto *count = loop->extent.as<IntImmNode>();
+  auto dtype = loop->loop_var.dtype();
+  if (!start || !count || count->value < 0 || start->dtype != dtype ||
+      count->dtype != dtype)
+    return std::nullopt;
+  auto limit = FiniteWidthInteger::Literal(tvm::max_value(dtype));
+  auto end = FiniteWidthInteger::Wide(start->value) + count->value;
+  if (!limit || end > *limit || end > INT64_MAX)
+    return std::nullopt;
+  return count->value;
+}
+
 // Track the implicit per-core send queue across structured control flow.
 class DistQueueValidator : public StmtVisitor {
 public:
@@ -452,6 +471,9 @@ private:
     bool falls_through;
     Sources queued_sources;
     Sources inflight_sources;
+    // A for loop can consume its input batch and yield an empty handle.
+    // Preserve its explicit consumer without treating it as a pending send.
+    bool carried_handle{false};
   };
 
   struct LoopExits {
@@ -461,11 +483,13 @@ private:
 
   State GetState() const {
     return State{queue_,         strict_batch_open_, channel_in_flight_,
-                 falls_through_, queued_sources_,    inflight_sources_};
+                 falls_through_, queued_sources_,    inflight_sources_,
+                 carried_handle_};
   }
 
   void SetState(const State &state) {
     queue_ = state.queue;
+    carried_handle_ = state.carried_handle;
     strict_batch_open_ = state.strict_batch_open;
     channel_in_flight_ = state.channel_in_flight;
     falls_through_ = state.falls_through;
@@ -486,11 +510,12 @@ private:
                  lhs.channel_in_flight || rhs.channel_in_flight,
                  true,
                  JoinSources(lhs.queued_sources, rhs.queued_sources),
-                 JoinSources(lhs.inflight_sources, rhs.inflight_sources)};
+                 JoinSources(lhs.inflight_sources, rhs.inflight_sources),
+                 lhs.carried_handle || rhs.carried_handle};
   }
 
   static bool SameLoopState(const State &lhs, const State &rhs) {
-    return lhs.queue == rhs.queue &&
+    return lhs.queue == rhs.queue && lhs.carried_handle == rhs.carried_handle &&
            lhs.channel_in_flight == rhs.channel_in_flight &&
            lhs.queued_sources == rhs.queued_sources &&
            lhs.inflight_sources == rhs.inflight_sources;
@@ -594,6 +619,7 @@ private:
       writes_.CrossBackedge(body.get(), &state.inflight_sources);
       return state;
     };
+    const auto trips = StaticSerialTripCount(loop);
     State incoming = GetState();
     State entry = incoming;
     loop_exits_.emplace_back();
@@ -622,10 +648,15 @@ private:
       }
       // Keep all loop-entry possibilities. Otherwise a newly required wait
       // can clear an older send and cause oscillation on the next visit.
-      State next = Join(entry, widen(std::move(backedge)));
-      if (SameLoopState(next, entry)) {
-        // Include zero iterations and exhaustion after a normal/continue path.
-        SetState(Join(next, widen(loop_exits_.back().breaks)));
+      State exhausted = widen(std::move(backedge));
+      State next = Join(entry, exhausted);
+      if (trips == 1 || SameLoopState(next, entry)) {
+        // The header includes the state before the first iteration. It can
+        // reach the exit directly only if the loop may execute zero times.
+        SetState(
+            Join(trips ? exhausted : next, widen(loop_exits_.back().breaks)));
+        if (loop && incoming.queue != Queue::kEmpty && queue_ == Queue::kEmpty)
+          carried_handle_ = true;
         for (auto &[site, src] : inflight_sources_)
           if (src.earlier == loop)
             src.earlier = nullptr;
@@ -749,14 +780,16 @@ private:
     }
     if (call->op.same_as(dist_submit_())) {
       strict_batch_open_ = false;
-      if (queue_ == Queue::kEmpty) {
-        // A later visit via a loop backedge can still make this site live.
-        if (!retained_submits_.count(op))
-          empty_submits_.insert(op);
-        return;
+      // A later visit via a loop backedge can still make this site live.
+      if (queue_ != Queue::kEmpty || carried_handle_) {
+        retained_submits_.insert(op);
+        empty_submits_.erase(op);
+      } else if (!retained_submits_.count(op)) {
+        empty_submits_.insert(op);
       }
-      retained_submits_.insert(op);
-      empty_submits_.erase(op);
+      carried_handle_ = false;
+      if (queue_ == Queue::kEmpty)
+        return;
       // At most one batch is in flight. A nonempty submit replaces it;
       // an empty submit leaves it unchanged. Keep both possible source
       // sets until a conflicting write or a drain resolves the ambiguity.
@@ -782,6 +815,7 @@ private:
   }
 
   Queue queue_{Queue::kEmpty};
+  bool carried_handle_{false};
   bool strict_batch_open_{false};
   bool channel_in_flight_{false};
   bool falls_through_{true};
@@ -2056,6 +2090,14 @@ private:
 // so each static occurrence of a dist operation needs its own identity.
 // Keep the arguments (in particular signal and buffer identities) shared.
 class DistCallNormalizer final : public StmtExprMutator {
+  Stmt VisitStmt_(const ForNode *op) final {
+    // Drop unreachable appends along with their other effects before
+    // deciding which submit sites are empty.
+    if (is_zero(op->extent) && StaticSerialTripCount(op) == 0)
+      return Evaluate(0);
+    return StmtExprMutator::VisitStmt_(op);
+  }
+
   PrimExpr VisitExpr_(const CallNode *op) final {
     PrimExpr expr = StmtExprMutator::VisitExpr_(op);
     if (op->op.same_as(dist_wait_any_())) {

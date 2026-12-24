@@ -1032,6 +1032,69 @@ def _queue_loop(loop_kind, body):
     )
 
 
+@pytest.mark.parametrize(
+    "mode,wait_before_write",
+    [
+        ("zero", True),
+        ("one", False),
+        ("many", False),
+        ("conditional", True),
+        ("nested", False),
+        ("dynamic", True),
+        ("nonunit", True),
+        ("wrap", True),
+        ("break", True),
+        ("continue", True),
+    ],
+)
+def test_loop_exit_batch_occupancy(mode, wait_before_write):
+    src = tvm.tir.decl_buffer((32,), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((32,), "int32", name="dst", scope="shared.rsram")
+    active = tvm.tir.Var("active", "int32")
+    send = _dist_leaf("dist_put_", _encoded_region(src, 1), _encoded_region(dst, 2), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+    extent = {"zero": 0, "one": 1, "dynamic": active}.get(mode, 3)
+    enqueue = _queued_signal_put()
+    if mode == "conditional":
+        enqueue = tvm.tir.IfThenElse(active != 0, enqueue, None)
+    elif mode in ("break", "continue"):
+        enqueue = tvm.tir.SeqStmt([tvm.tir.IfThenElse(active != 0, _loop_jump(mode), None), enqueue])
+    elif mode == "nested":
+        enqueue = _queue_loop("for", enqueue)
+    start = 2**31 - 2 if mode == "wrap" else 1
+    step = 2 if mode == "nonunit" else None
+    loop = tvm.tir.For(tvm.tir.Var("peer", "int32"), start, extent, tvm.tir.ForKind.SERIAL, enqueue, step=step)
+    write = tvm.tir.BufferStore(src, tvm.tir.const(0, "int32"), [0])
+    body = tvm.tir.SeqStmt([send, _dist_leaf("dist_submit_"), loop, _dist_leaf("dist_submit_"), write])
+    events = _source_write_events(_inject_queue_body(body, [src.data, dst.data, active]))
+    assert events.count("tl.dist_submit_") == (1 if mode == "zero" else 2)
+    assert events.count("tl.dist_wait_send") == 1
+    assert (events.index("tl.dist_wait_send") < events.index("source_write")) == wait_before_write
+
+
+def test_single_trip_has_no_backedge_to_the_first_write():
+    src = tvm.tir.decl_buffer((32,), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((32,), "int32", name="dst", scope="shared.rsram")
+    write = tvm.tir.BufferStore(src, tvm.tir.const(0, "int32"), [0])
+    send = _dist_leaf("dist_put_", _encoded_region(src, 1), _encoded_region(dst, 2), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+    body = tvm.tir.SeqStmt([write, send, _dist_leaf("dist_submit_")])
+    loop = tvm.tir.For(tvm.tir.Var("i", "int32"), 0, 1, tvm.tir.ForKind.SERIAL, body)
+    events = _source_write_events(_inject_queue_body(loop, [src.data, dst.data]))
+    assert events == ["source_write", "tl.dist_put_", "tl.dist_submit_", "tl.dist_wait_send", "tir.ret"]
+
+
+def test_consuming_empty_loop_result_does_not_drain_live_payload():
+    src = tvm.tir.decl_buffer((32,), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((32,), "int32", name="dst", scope="shared.rsram")
+    send = _dist_leaf("dist_put_", _encoded_region(src, 1), _encoded_region(dst, 2), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+    # The first iteration submits the payload. The remaining submits consume
+    # empty handles, so the write still needs a local completion wait.
+    loop = _queue_loop("for", _dist_leaf("dist_submit_"))
+    write = tvm.tir.BufferStore(src, tvm.tir.const(0, "int32"), [0])
+    body = tvm.tir.SeqStmt([send, loop, _dist_leaf("dist_submit_"), write])
+    events = _source_write_events(_inject_queue_body(body, [src.data, dst.data]))
+    assert events == ["tl.dist_put_", "tl.dist_submit_", "tl.dist_submit_", "tl.dist_wait_send", "source_write", "tir.ret"]
+
+
 @pytest.mark.parametrize("loop_kind", ["for", "while"])
 def test_statically_empty_loop_submit_is_removed(loop_kind):
     loop = _queue_loop(loop_kind, _dist_leaf("dist_submit_"))
