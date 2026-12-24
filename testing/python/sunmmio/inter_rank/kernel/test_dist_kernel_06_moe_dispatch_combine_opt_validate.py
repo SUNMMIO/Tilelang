@@ -613,14 +613,15 @@ def test_full_workload_codegen_validates(tmp_path, variant, factory, num_local_e
         # Every path to a subsequent batch crosses the phase barrier.
         # The last batch still needs the drain after the output copy.
         assert source.count("suvm.dist.batch_submit") == 5
-        assert source.count("suvm.dist.flush") == 1
-        assert source.rindex("suvm.copy_async") < source.index("suvm.dist.flush")
     if variant == "sender":
         assert collect_calls(result.device_mod, "tl.dist_wait_any_")
         assert "suvm.dist.signal_fetch" in source
         assert "arith.cmpi uge" in source
         assert "scf.while" in source
-    assert source.rindex("suvm.dist.flush") < source.rindex("return")
+    # Expert and sender use disjoint blocks even when a submit is empty.
+    assert len(collect_calls(result.device_mod, "tl.dist_wait_send")) == 1
+    assert source.count("suvm.dist.flush") == 1
+    assert source.rindex("suvm.copy_async") < source.index("suvm.dist.flush") < source.rindex("return")
     (tmp_path / "phase.txt").write_text("validated\n")
 
 

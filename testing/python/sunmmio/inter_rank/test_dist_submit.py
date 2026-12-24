@@ -874,6 +874,42 @@ def test_optional_payload_waits_once_at_first_conflicting_write(first):
     ]
 
 
+@pytest.mark.parametrize("mode", ["unique", "wrap-inner", "wrap-outer", "second-write", "unconditional"])
+def test_nested_linearized_send_slots(mode):
+    # Each peer owns three slots. The fourth outer iteration normally
+    # drains the pipeline without writing. Allow a spare element for the
+    # negative case where that iteration aliases the next peer's slot.
+    src = tvm.tir.decl_buffer((13, 32), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((1, 32), "int32", name="dst", scope="shared.rsram")
+    chunk, peer = tvm.tir.Var("chunk", "int32"), tvm.tir.Var("peer", "int32")
+    owner = (peer + 1) % (2 if mode == "wrap-inner" else 4)
+    slot = owner * 3 + chunk
+
+    def region(buf, access, index):
+        return tvm.tir.Call("handle", tvm.ir.Op.get("tl.tileop.region"), [buf[index, 0], access, 1, 32])
+
+    def write(index):
+        unit = tvm.tir.Call("handle", tvm.ir.Op.get("tl.odma_unit"), [tvm.tir.StringImm("odma0")])
+        return _dist_leaf("dma_copy", region(dst, 1, 0), region(src, 2, index), 0, unit)
+
+    writes = [write(slot)]
+    if mode == "second-write":
+        # Same numeric envelope as the safe write but a different residue.
+        writes.append(write(owner * 3 + (chunk + 2) % 3))
+    send = _dist_leaf("dist_put_", region(src, 1, slot), region(dst, 2, 0), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+    batch = tvm.tir.SeqStmt([send, _dist_leaf("dist_submit_")])
+    # Leave the first source live even across several skipped submissions.
+    issue = tvm.tir.IfThenElse(tvm.tir.all(chunk == 0, peer == 0), batch, None)
+    inner = tvm.tir.For(peer, 0, 4, tvm.tir.ForKind.SERIAL, tvm.tir.SeqStmt([*writes, issue]))
+    outer_body = inner if mode in ("wrap-outer", "unconditional") else tvm.tir.IfThenElse(chunk < 3, inner, None)
+    outer = tvm.tir.For(chunk, 0, 3 if mode == "unconditional" else 4, tvm.tir.ForKind.SERIAL, outer_body)
+    func = _inject_queue_body(outer, [src.data, dst.data])
+    events = _source_write_events(func)
+    needs_wait = mode not in ("unique", "unconditional")
+    assert ("tl.dist_wait_send" in events[: events.index("tl.dma_copy")]) == needs_wait
+    assert events[-2:] == ["tl.dist_wait_send", "tir.ret"]
+
+
 def test_loop_carried_source_preserves_invariant_disjoint_dimensions():
     src = tvm.tir.decl_buffer((16, 128), "bfloat16", name="src", scope="shared.rsram")
     dst = tvm.tir.decl_buffer((16, 128), "bfloat16", name="dst", scope="shared.rsram")

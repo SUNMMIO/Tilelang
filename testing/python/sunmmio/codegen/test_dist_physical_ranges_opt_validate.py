@@ -175,3 +175,73 @@ def test_peer_loop_mandatory_ack_releases_prior_payload(tmp_path, ack):
     before, after = tail.split("suvm.copy_async")
     assert before.count("suvm.dist.flush") == int(not ack)
     assert after.count("suvm.dist.flush") == int(ack)
+
+
+@tilelang.jit(target="sunmmio")
+def metadata_kernel(reuse, world_size: int = 2):
+    @T.prim_func
+    def main(rank: T.dist.RankId):
+        with T.Kernel():
+            src = T.alloc_shared((4, 2, 32), T.float32)
+            dst = T.alloc_shared((4, 2, 32), T.float32)
+            ready = T.dist.signal(expect="manual")
+            for i in T.serial(4):
+                slot = 0 if reuse else i
+                for lane in T.Tiles((32,)):
+                    src[slot, 0, lane] = T.float32(1)
+                    src[slot, 1, lane] = T.float32(2)
+                T.dist.put(src[slot, :, :], dst[i, :, :], (rank + 1) % world_size, signal=ready, submit=True)
+
+    return main
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_tile_store_protects_only_overlapping_metadata_slots(tmp_path, reuse):
+    _, source = generate(metadata_kernel, tmp_path, reuse=reuse)
+    before, after = source.split("suvm.dist.batch_submit")
+    assert before.count("suvm.dist.flush") == int(reuse)
+    if reuse:
+        assert before.index("suvm.dist.flush") < before.index("suvm.tile.store")
+    assert after.count("suvm.dist.flush") == 1
+
+
+@tilelang.jit(target="sunmmio")
+def blocked_send_kernel(count, dynamic, world_size: int = 2):
+    @T.prim_func
+    def main(rank: T.dist.RankId):
+        with T.Kernel():
+            src = T.alloc_shared((13, 2, 32), T.float32)
+            dst = T.alloc_shared((13, 2, 32), T.float32)
+            ready = T.dist.signal(expect="manual")
+            members = T.dist.signals(count, kind=T.dist.SignalKind.SRAM_FLAGREG_VALUE, expect="manual")
+            deltas = T.alloc_shared((16,), T.uint32)
+            T.fill(deltas, T.uint32(1))
+            T.fill(src, T.float32(1))
+            for i in T.serial(3):
+                for lane in T.Tiles((32,)):
+                    src[i * 4, 0, lane] = T.float32(2)
+                if dynamic:
+                    done = T.dist.completion(members, expected_deltas=deltas[:count])
+                    while T.dist.has_pending(done):
+                        member = T.dist.wait_any(done)
+                        slot = i * 4 + member
+                        T.dist.put(src[slot, :, :], dst[slot, :, :], (rank + 1) % world_size, signal=ready, submit=True)
+                else:
+                    for peer in T.serial(count):
+                        slot = i * 4 + peer
+                        T.dist.put(src[slot, :, :], dst[slot, :, :], (rank + 1) % world_size, signal=ready, submit=True)
+
+    return main
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("count", [4, 5])
+def test_block_boundary_includes_every_possible_member(tmp_path, count, dynamic):
+    # Member 4 can still be in flight when the next iteration writes slot 0.
+    _, source = generate(blocked_send_kernel, tmp_path, count=count, dynamic=dynamic)
+    before, after = source.split("suvm.dist.batch_submit")
+    assert before.count("suvm.dist.flush") == int(count == 5)
+    if count == 5:
+        store = re.search(r"suvm\.tile\.store .* !suvm\.tile<32xf32>", before)
+        assert store and before.index("suvm.dist.flush") < store.start()
+    assert after.count("suvm.dist.flush") == 1

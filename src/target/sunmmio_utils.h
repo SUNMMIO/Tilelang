@@ -123,7 +123,8 @@ GetSunmmioStoreCarrier(const std::vector<int64_t> &logical, DataType dtype,
 
 // Empty interior_shape selects scalar access. Otherwise each nonzero entry
 // names a tiled dimension and its logical size. same_iteration optionally
-// receives the finite-width scalar footprint at this program point.
+// receives the finite-width footprint at this program point. For tile
+// writes only proven independent untiled coordinates remain symbolic.
 tir::Region GetSunmmioScalarTileAccessRegion(
     const tir::Buffer &buffer, const ffi::Array<PrimExpr> &indices,
     const ffi::Map<tir::Buffer, Layout> &layouts,

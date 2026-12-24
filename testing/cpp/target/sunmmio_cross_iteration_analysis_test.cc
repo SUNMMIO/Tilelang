@@ -68,6 +68,64 @@ TEST_F(CrossIterationTest, DistanceDoesNotNarrowTheIterationDomain) {
       CanProveDisjointAcrossIterations(region, region, {*loop.get(), {}, 1}));
 }
 
+TEST_F(CrossIterationTest, LinearizedSlotsAcrossDifferentOwners) {
+  Var peer("peer");
+  auto owner = floormod(peer, 8);
+  EXPECT_TRUE(Prove(owner * 4 + i));
+  EXPECT_TRUE(Prove(i + 4 * owner));
+  EXPECT_TRUE(Prove((owner * 4 + i) * 32, 32, 32));
+  EXPECT_FALSE(Prove(owner * 3 + i));
+  EXPECT_FALSE(Prove(owner * 4 + i, 2, 2));
+  EXPECT_FALSE(Prove(floormod(owner * 4 + i, 3)));
+  EXPECT_FALSE(Prove(Cast(DataType::UInt(8), owner * 85 + i)));
+
+  auto slot = Slice(owner * 3 + i);
+  EXPECT_TRUE(
+      CanProveDisjointAcrossIterations(slot, slot, {*loop.get(), {}, 2}));
+  EXPECT_FALSE(
+      CanProveDisjointAcrossIterations(slot, slot, {*loop.get(), {}, 3}));
+}
+
+TEST_F(CrossIterationTest, OuterOffsetMustBeInvariant) {
+  auto slot = Slice(floormod(i, 4) * 3 + offset);
+  EXPECT_TRUE(CanProveDisjointAcrossIterations(
+      slot, slot, {*loop.get(), {{offset, Range::FromMinExtent(0, 3)}}}));
+  EXPECT_FALSE(CanProveDisjointAcrossIterations(slot, slot, {*loop.get(), {}}));
+}
+
+TEST_F(CrossIterationTest, IndependentOffsetsWithinBlocks) {
+  IterationDomain domain{*loop.get(), {}};
+  Var peer("peer");
+  auto send = Slice(i * 128 + floormod(peer, 4) * 32, 32);
+  auto write = Slice(32 * offset + 128 * i, 32);
+  EXPECT_FALSE(CanProveDisjointAcrossIterations(send, write, domain));
+  domain.bounds.Set(offset, arith::ConstIntBound(0, 3));
+  EXPECT_TRUE(CanProveDisjointAcrossIterations(send, write, domain));
+  EXPECT_TRUE(CanProveDisjointAcrossIterations(write, send, domain));
+  EXPECT_TRUE(
+      CanProveDisjointAcrossIterations(send, Slice(i * 128, 128), domain));
+  EXPECT_TRUE(CanProveDisjointAcrossIterations(write, write, domain));
+  EXPECT_FALSE(CanProveDisjointAcrossIterations(
+      send, Slice(i * 128 + 32 * offset, 33), domain));
+  EXPECT_FALSE(
+      CanProveDisjointAcrossIterations(send, Slice(i * 64 + offset), domain));
+  EXPECT_FALSE(CanProveDisjointAcrossIterations(
+      send, Slice(Cast(DataType::UInt(8), i * 128 + offset)), domain));
+  domain.bounds.Set(offset, arith::ConstIntBound(0, 4));
+  EXPECT_FALSE(CanProveDisjointAcrossIterations(write, send, domain));
+  domain.bounds.Set(offset, arith::ConstIntBound(-1, 3));
+  EXPECT_FALSE(CanProveDisjointAcrossIterations(send, write, domain));
+}
+
+TEST_F(CrossIterationTest, BoundedDoesNotMeanInvariant) {
+  IterationDomain domain{*loop.get(), {}};
+  domain.bounds.Set(offset, arith::ConstIntBound(0, 3));
+  auto shifted = Slice(i + offset);
+  EXPECT_FALSE(CanProveDisjointAcrossIterations(shifted, shifted, domain));
+  auto wrapped = Slice(floormod(i + offset, 4));
+  EXPECT_FALSE(CanProveDisjointAcrossIterations(wrapped, wrapped, domain));
+}
+
 TEST_F(CrossIterationTest, PhysicalViewsAndMultipleDimensions) {
   Buffer matrix = decl_buffer({8, 32}, DataType::Int(32), "matrix");
   auto row = Range::FromMinExtent(i, 1);
