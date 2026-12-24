@@ -5,6 +5,7 @@
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/node/structural_hash.h>
+#include <tvm/tir/analysis.h>
 #include <tvm/tir/builtin.h>
 #include <tvm/tir/transform.h>
 
@@ -417,6 +418,84 @@ std::optional<int64_t> StaticSerialTripCount(const ForNode *loop) {
   return count->value;
 }
 
+// Partition only the analysis, never the generated loop. All phases share
+// the original statement identities so wait requests accumulate at each site.
+struct LoopPhase {
+  int64_t count;
+  std::unordered_map<const IfThenElseNode *, bool> guards;
+};
+
+std::vector<LoopPhase> SenderLoopPhases(const ForNode *loop, int64_t trips) {
+  const auto *seq = loop->body.as<SeqStmtNode>();
+  if (!seq)
+    return {};
+
+  const int64_t first = loop->min.as<IntImmNode>()->value;
+  const int64_t last = first + trips - 1;
+  auto decide = [&](const PrimExpr &condition, int64_t lo,
+                    int64_t hi) -> std::optional<bool> {
+    arith::Analyzer analyzer;
+    analyzer.const_int_bound.Update(loop->loop_var,
+                                    arith::ConstIntBound(lo, hi));
+    auto result = FiniteWidthInteger(&analyzer).Analyze(condition);
+    if (!result.valid || result.range.lo != result.range.hi)
+      return std::nullopt;
+    return result.range.lo != 0;
+  };
+
+  LoopPhase head{1, {}}, middle{trips - 2, {}}, tail{1, {}};
+  for (const Stmt &stmt : seq->seq) {
+    const auto *branch = stmt.as<IfThenElseNode>();
+    if (!branch || SideEffect(branch->condition) > CallEffectKind::kPure ||
+        !UsesVar(branch->condition, [&](const VarNode *var) {
+          return var == loop->loop_var.get();
+        }))
+      continue;
+    bool changes_batch = false;
+    PostOrderVisit(stmt, [&](const ObjectRef &node) {
+      if (const auto *call = node.as<CallNode>())
+        changes_batch |= call->op.same_as(dist_submit_()) ||
+                         call->op.same_as(dist_wait_send());
+    });
+    if (!changes_batch)
+      continue;
+    // Both arms must be visited. Prove the entire interior range, not
+    // just its endpoints. For two trips the empty middle merges with head.
+    auto at_first = decide(branch->condition, first, first);
+    auto at_last = decide(branch->condition, last, last);
+    if (!at_first || !at_last || *at_first == *at_last)
+      continue;
+    auto between =
+        trips == 2 ? at_first : decide(branch->condition, first + 1, last - 1);
+    if (!between)
+      continue;
+    head.guards.emplace(branch, *at_first);
+    middle.guards.emplace(branch, *between);
+    tail.guards.emplace(branch, *at_last);
+  }
+  if (head.guards.empty())
+    return {};
+
+  // A jump can bypass a boundary branch or exit before the final phase.
+  bool jumps = false;
+  PostOrderVisit(loop->body, [&](const ObjectRef &node) {
+    if (const auto *call = node.as<CallNode>())
+      jumps |= call->op.same_as(builtin::break_loop()) ||
+               call->op.same_as(builtin::continue_loop()) ||
+               call->op.same_as(builtin::ret());
+  });
+  if (jumps)
+    return {};
+
+  if (head.guards == middle.guards)
+    head.count += middle.count;
+  else if (tail.guards == middle.guards)
+    tail.count += middle.count;
+  else
+    return {head, middle, tail};
+  return {head, tail};
+}
+
 // Track the implicit per-core send queue across structured control flow.
 class DistQueueValidator : public StmtVisitor {
 public:
@@ -604,6 +683,16 @@ private:
 
   void VisitStmt_(const IfThenElseNode *op) final {
     VisitExpr(op->condition);
+    if (phase_) {
+      auto guard = phase_->guards.find(op);
+      if (guard != phase_->guards.end()) {
+        if (guard->second)
+          VisitBranch(op->then_case, GetState());
+        else if (op->else_case)
+          VisitBranch(op->else_case.value(), GetState());
+        return;
+      }
+    }
     State incoming = GetState();
     State then_state = VisitBranch(op->then_case, incoming);
     State else_state = incoming;
@@ -620,11 +709,19 @@ private:
       return state;
     };
     const auto trips = StaticSerialTripCount(loop);
+    // Bound the cost to a single partitioned level, even for nested loops.
+    const LoopPhase *outer = phase_;
+    std::vector<LoopPhase> phases;
+    if (!outer && trips && *trips > 1)
+      phases = SenderLoopPhases(loop, *trips);
+    size_t phase = 0;
     State incoming = GetState();
     State entry = incoming;
     loop_exits_.emplace_back();
     loop_allocation_depths_.push_back(active_allocations_.size());
     while (true) {
+      if (!phases.empty())
+        phase_ = &phases[phase];
       loop_exits_.back() = LoopExits{};
       State body_state = VisitBranch(body, entry);
       // Continue reaches the next iteration; break only reaches the loop exit.
@@ -650,7 +747,14 @@ private:
       // can clear an older send and cause oscillation on the next visit.
       State exhausted = widen(std::move(backedge));
       State next = Join(entry, exhausted);
-      if (trips == 1 || SameLoopState(next, entry)) {
+      bool single = phases.empty() ? trips == 1 : phases[phase].count == 1;
+      if (single || SameLoopState(next, entry)) {
+        if (phase + 1 < phases.size()) {
+          // Only paths completing this phase can enter the next one.
+          entry = std::move(exhausted);
+          ++phase;
+          continue;
+        }
         // The header includes the state before the first iteration. It can
         // reach the exit directly only if the loop may execute zero times.
         SetState(
@@ -664,6 +768,7 @@ private:
       }
       entry = next;
     }
+    phase_ = outer;
     loop_allocation_depths_.pop_back();
     loop_exits_.pop_back();
   }
@@ -814,6 +919,7 @@ private:
     StmtVisitor::VisitStmt_(op);
   }
 
+  const LoopPhase *phase_{nullptr};
   Queue queue_{Queue::kEmpty};
   bool carried_handle_{false};
   bool strict_batch_open_{false};

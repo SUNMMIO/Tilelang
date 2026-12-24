@@ -1071,6 +1071,69 @@ def test_loop_exit_batch_occupancy(mode, wait_before_write):
     assert (events.index("tl.dist_wait_send") < events.index("source_write")) == wait_before_write
 
 
+@pytest.mark.parametrize("guard", ["lt", "ne", "add", "else", "skipped", "dynamic", "continue", "wrap"])
+def test_last_iteration_does_not_flow_to_loop_header(guard):
+    src = tvm.tir.decl_buffer((32,), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((32,), "int32", name="dst", scope="shared.rsram")
+    i = tvm.tir.Var("i", "int32")
+    n = tvm.tir.Var("n", "int32")
+    send = _dist_leaf("dist_put_", _encoded_region(src, 1), _encoded_region(dst, 2), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+    drain = tvm.tir.SeqStmt([_queued_signal_put(), _dist_leaf("dist_submit_")])
+    write = tvm.tir.BufferStore(src, tvm.tir.const(0, "int32"), [0])
+    # For range(3, 7) the false path of i < 6 cannot reach a later iteration.
+    condition = {
+        "ne": i != 6,
+        "add": i + 1 < 7,
+        "skipped": i < 5,
+        "dynamic": i < n,
+        "wrap": tvm.tir.Cast("uint8", i + 252) < 2,
+    }.get(guard, i < 6)
+    body = [write, send, _dist_leaf("dist_submit_")]
+    if guard == "continue":
+        body.append(tvm.tir.IfThenElse(i == 4, _loop_jump("continue"), None))
+    if guard == "else":
+        body.append(tvm.tir.IfThenElse(i == 6, tvm.tir.Evaluate(0), drain))
+    else:
+        body.append(tvm.tir.IfThenElse(condition, drain, None))
+    loop = tvm.tir.For(i, 3, 4, tvm.tir.ForKind.SERIAL, tvm.tir.SeqStmt(body))
+    # The last iteration still owns the source when control leaves the loop.
+    reuse = tvm.tir.BufferStore(src, tvm.tir.const(1, "int32"), [0])
+    func = _inject_queue_body(tvm.tir.SeqStmt([loop, reuse]), [src.data, dst.data, n])
+    events = _source_write_events(func)
+    assert events[-3:] == ["tl.dist_wait_send", "source_write", "tir.ret"]
+    assert events.count("tl.dist_submit_") == 2
+    assert (events[0] == "tl.dist_wait_send") == (guard in ("skipped", "dynamic", "continue", "wrap"))
+
+
+@pytest.mark.parametrize("trips", [2, 5])
+@pytest.mark.parametrize("barrier_mode", ["matching", "skipped", "last-only"])
+def test_first_iteration_correlates_send_and_barrier(trips, barrier_mode):
+    src = tvm.tir.decl_buffer((32,), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((32,), "int32", name="dst", scope="shared.rsram")
+    i = tvm.tir.Var("i", "int32")
+    put = _dist_leaf("dist_put_", _encoded_region(src, 1), _encoded_region(dst, 2), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+    send = tvm.tir.SeqStmt([put, _dist_leaf("dist_submit_")])
+    barrier = tvm.tir.SeqStmt([_queued_signal_put(), _dist_leaf("dist_submit_")])
+    write = tvm.tir.BufferStore(src, tvm.tir.const(1, "int32"), [0])
+    # A last-only barrier covers the sole send for two trips, but the
+    # intermediate iterations of a longer loop still need protection.
+    guard = {"matching": i > 0, "skipped": i > 2, "last-only": i == trips - 1}[barrier_mode]
+    body = tvm.tir.SeqStmt(
+        [
+            tvm.tir.IfThenElse(i > 0, send, None),
+            tvm.tir.IfThenElse(guard, barrier, None),
+            write,
+        ]
+    )
+    loop = tvm.tir.For(i, 0, trips, tvm.tir.ForKind.SERIAL, body)
+    events = _source_write_events(_inject_queue_body(loop, [src.data, dst.data]))
+    assert events.count("tl.dist_submit_") == 2
+    hazard = barrier_mode == "skipped" or (barrier_mode == "last-only" and trips > 2)
+    assert (events[events.index("source_write") - 1] == "tl.dist_wait_send") == hazard
+    if not hazard:
+        assert events[-2:] == ["tl.dist_wait_send", "tir.ret"]
+
+
 def test_single_trip_has_no_backedge_to_the_first_write():
     src = tvm.tir.decl_buffer((32,), "int32", name="src", scope="shared.rsram")
     dst = tvm.tir.decl_buffer((32,), "int32", name="dst", scope="shared.rsram")
