@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import math
 import operator
 import os
 from pathlib import Path
 from typing import Any, Callable
 from collections.abc import Sequence
 
+import numpy as np
 from tvm import tir
 from tvm.target import Target
 
@@ -302,6 +304,7 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
 
         workdir = Path(working_dir) if working_dir is not None else None
         device_args = self._prepare_group_args(sunsim.commgroup.GlobalTensor, group, rank_args, rank_index)
+        staged = group._tensors
 
         if self.abi.requires_sucomm:
             memory = getattr(group, "_tilelang_symmetric_memory", None)
@@ -311,15 +314,54 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
                     raise ValueError(f"Declare remote-writable DRAM argument {name!r} with SymmetricMemory.create before launch.")
                 memory.validate_tensor(name, [args[target.index] for args in device_args])
 
-            # Control and signals alone can be declared on the first launch.
             if memory is None:
+                # Building the implicit control and signal slots consumes the
+                # group's one declaration. Reject bad user arrays first.
+                self._check_staged_tensors(sunsim, group, device_args, staged)
                 memory = SunsimSymmetricMemory.build(group, self.abi.dram_memory_signal_count, {})
+                staged = (*memory.controls, *memory.signals)
             bindings = memory.prepare_launch(self.abi.dram_memory_signal_count)
             for args, hidden in zip(device_args, bindings, strict=True):
                 args.extend(hidden)
+        self._check_staged_tensors(sunsim, group, device_args, staged)
         for rank, args in enumerate(device_args):
             group[rank].compute.launch(artifact.elf_path, artifact.runtime_kernel_name, args=args)
         return group.run(timeout=timeout, working_dir=workdir)
+
+    def _check_staged_tensors(self, sunsim: Any, group: Any, device_args: Sequence[Sequence[Any]], tensors: Sequence[Any]) -> None:
+        def label(tensor: Any) -> str:
+            args = zip(self.abi.device_param_names, device_args[tensor.device], strict=False)
+            name = next((name for name, arg in args if arg is tensor), None)
+            memory = getattr(group, "_tilelang_symmetric_memory", None)
+            if name is None and isinstance(memory, SunsimSymmetricMemory):
+                name = memory.allocation_name(tensor)
+            key = repr(name) if name is not None else f"slot {tensor.slot}"
+            return f"Sunmmio rank {tensor.device} staged tensor {key}"
+
+        # CommGroup stages every supplied array, including tensors omitted
+        # from this kernel. GlobalTensor.array can change between launches.
+        for tensor in tensors:
+            array = tensor.array
+            if array is None:
+                continue
+            if not isinstance(array, np.ndarray):
+                raise TypeError(f"{label(tensor)} requires a NumPy array, got {type(array).__name__}.")
+            if array.dtype != tensor.dtype:
+                raise TypeError(f"{label(tensor)} requires dtype {tensor.dtype}, got {array.dtype}.")
+            if array.shape != tensor.shape:
+                raise ValueError(f"{label(tensor)} requires shape {tensor.shape}, got {array.shape}.")
+
+            # Match the padded shards written by SunSim without copying the data.
+            try:
+                shape = sunsim.commgroup.local_padded_shape(array.shape, tensor.placement, sunsim.commgroup.MESH, tensor.layout)
+            except sunsim.LayoutValidationError as exc:
+                raise ValueError(f"{label(tensor)} has invalid layout for shape {array.shape}. {exc}") from exc
+            size = math.prod(shape) * array.itemsize
+            _, capacity = group._tensor_slots[tensor.slot]
+            if size != capacity or tensor.local_bytes != capacity:
+                raise ValueError(f"{label(tensor)} reserves {capacity} bytes per core, declared {tensor.local_bytes}, staged {size}.")
+            if shape != tensor.local_shape:
+                raise ValueError(f"{label(tensor)} requires per-core shape {tensor.local_shape}, got {shape}.")
 
     def _prepare_group_args(
         self,

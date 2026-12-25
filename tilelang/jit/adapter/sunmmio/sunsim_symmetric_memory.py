@@ -105,6 +105,10 @@ class SunsimSymmetricMemory(SymmetricMemory):
     def __getitem__(self, name: str) -> tuple[Any, ...]:
         return self._tensors[name]
 
+    def allocation_name(self, tensor: Any) -> str | None:
+        """Look up a user declaration for launch diagnostics."""
+        return next((name for name, slot in self._tensors.items() if any(t is tensor for t in slot)), None)
+
     def validate_tensor(self, name: str, tensors: Sequence[Any]) -> None:
         expected = self._offsets.get(tuple(map(id, tensors)))
         if expected is None:
