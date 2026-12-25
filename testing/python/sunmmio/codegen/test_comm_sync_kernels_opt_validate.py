@@ -207,6 +207,19 @@ def sync_simple_copy_kernel(M=128, N=128, block_M=32, block_N=32, dtype="bfloat1
 
 
 @target("Sunmmio")
+def sync_invariant_copy_kernel():
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), T.bfloat16), B: T.Tensor((32, 64), T.bfloat16)):
+        with T.Kernel():
+            shared = T.alloc_shared((32, 32), T.bfloat16)
+            T.copy(A, shared)
+            for block in T.serial(2):
+                T.copy(shared, B[0:32, block * 32 : (block + 1) * 32])
+
+    return main
+
+
+@target("Sunmmio")
 def sync_mma_kernel(
     M=128,
     N=128,
@@ -618,6 +631,23 @@ def test_sync_simple_copy_kernel_codegen_validates_with_npuir_opt(tmp_path):
     assert all(unit not in final_sync for unit in ("odma1", "tc", "vector", "rsram"))
 
 
+def test_loop_invariant_copy_completes_producer_before_consumer(tmp_path):
+    src = _validate_kernel(
+        sync_invariant_copy_kernel(),
+        tmp_path,
+        mlir_filename="sync_invariant_copy.mlir",
+        expected_tokens=("suvm.copy_async", "scf.for", "suvm.sync"),
+    )
+    lines = src.splitlines()
+    loop_index = next(i for i, line in enumerate(lines) if "scf.for" in line)
+    indent = len(lines[loop_index]) - len(lines[loop_index].lstrip())
+    end = next(i for i in range(loop_index + 1, len(lines)) if lines[i].startswith(" " * indent + "}"))
+    producer = next(i for i, line in enumerate(lines) if "suvm.copy_async" in line)
+    consumer = next(i for i in range(loop_index + 1, end) if "suvm.copy_async" in lines[i])
+    assert any("suvm.sync odma0" in line for line in lines[producer + 1 : consumer])
+    assert any("suvm.sync odma0" in line for line in lines[end:])
+
+
 def test_sync_mma_kernel_codegen_validates_with_npuir_opt(tmp_path):
     src = _validate_kernel(
         sync_mma_kernel(),
@@ -760,6 +790,60 @@ def _split_serial_loop(src, operation):
         if any(operation in stmt for stmt in body):
             return lines[:start], body, lines[end + 1 :]
     raise AssertionError(f"expected a serial loop containing {operation}")
+
+
+@target("Sunmmio")
+def optional_dma_kernel(modulus):
+    from tilelang.layout import make_zz_layout
+
+    shape = (32, 32)
+    rows = (modulus * 32, 32)
+    placement = T.placement.replicated()
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(rows, placement, T.float32, layout=make_zz_layout(rows)),
+        B: T.MeshTensor(shape, placement, T.float32, layout=make_zz_layout(shape)),
+    ):
+        with T.Kernel(T.mesh_ncores()) as cid:
+            stage = T.alloc_shared(shape, T.float32, scope="shared.rsram")
+            T.copy(A[0, 0], stage)
+            for i in T.serial(cid % modulus):
+                T.copy(A[(i + 1) * 32, 0], stage)
+            T.copy(stage, B)
+
+    return main
+
+
+@pytest.mark.parametrize("modulus", [2, 3])
+def test_optional_dma_completion_validates_with_npuir_opt(tmp_path, modulus):
+    src = _validate_kernel(optional_dma_kernel(modulus), tmp_path, mlir_filename="optional_dma.mlir", opt_args=STRICT_OPT_ARGS)
+    _, body, _ = _split_serial_loop(src, "suvm.copy_async")
+    ops = [line.strip() for line in body if "suvm.copy_async" in line or "suvm.sync" in line]
+    assert len(ops) == 2 and "suvm.copy_async" in ops[0] and ops[1] == "suvm.sync odma0"
+
+
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("modulus", [2, 3])
+def test_optional_dma_values(tmp_path, modulus):
+    import numpy as np
+    import sunsim
+
+    program = tilelang.compile(optional_dma_kernel(modulus), target="sunmmio", execution_backend="sunmmio_sunsim")
+    data = np.arange(modulus * 32 * 32, dtype=np.float32).reshape(-1, 32)
+    layout = sunsim.layout.blockwise()
+    result = program(
+        sunsim.Input(data, layout=layout),
+        sunsim.Output((32, 32), np.float32, layout=layout),
+        working_dir=tmp_path,
+        timeout=120,
+    )
+    assert result.exit_code == 0
+    output = program.adapter.abi.device_param_names.index("B")
+    for core in range(16):
+        values = np.fromfile(tmp_path / "outputs" / f"arg{output}" / f"core{core}.dat", np.float32).reshape(32, 32)
+        start = (core % modulus) * 32
+        np.testing.assert_array_equal(values, data[start : start + 32])
 
 
 def test_dma_completion_can_cross_serial_loop(tmp_path):

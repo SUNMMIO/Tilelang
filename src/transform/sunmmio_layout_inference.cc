@@ -31,6 +31,7 @@
 #include "../op/utils.h"
 #include "../target/sunmmio_utils.h"
 #include "../target/utils.h"
+#include "common/attr.h"
 #include "common/global_layout_utils.h"
 
 namespace tvm {
@@ -72,6 +73,8 @@ PrimFunc SunmmioLayoutInferencePass::Run(PrimFunc f) {
 
   // Phase 5: kCommon — BFS propagation (ops derive and override defaults)
   pass.PropagateBFS();
+
+  pass.PreferCompactSingletonCopyLayouts();
 
   // Phase 5A: Alias propagation
   pass.PropagateAliases();
@@ -125,6 +128,61 @@ PrimFunc SunmmioLayoutInferencePass::Run(PrimFunc f) {
 // ---------------------------------------------------------------------------
 
 namespace {
+
+bool IsCompatibleLayoutForInference(const Layout &lhs, const Layout &rhs,
+                                    arith::Analyzer *analyzer) {
+  if (IsSameLayout(lhs, rhs, analyzer)) {
+    return true;
+  }
+
+  const auto *lhs_cute = lhs.as<CuteLayoutNode>();
+  const auto *rhs_cute = rhs.as<CuteLayoutNode>();
+  if (!lhs_cute || !rhs_cute) {
+    return false;
+  }
+
+  Array<PrimExpr> lhs_logical_shape = lhs_cute->GetLogicalShape();
+  Array<PrimExpr> rhs_logical_shape = rhs_cute->GetLogicalShape();
+  Array<PrimExpr> lhs_mode_shape = lhs_cute->GetModeShape();
+  Array<PrimExpr> rhs_mode_shape = rhs_cute->GetModeShape();
+  Array<PrimExpr> lhs_mode_stride = lhs_cute->GetModeStride();
+  Array<PrimExpr> rhs_mode_stride = rhs_cute->GetModeStride();
+  Array<Integer> lhs_dim_levels = lhs_cute->GetDimLevels();
+  Array<Integer> rhs_dim_levels = rhs_cute->GetDimLevels();
+
+  if (lhs_logical_shape.size() != rhs_logical_shape.size() ||
+      lhs_mode_shape.size() != rhs_mode_shape.size() ||
+      lhs_mode_stride.size() != rhs_mode_stride.size() ||
+      lhs_dim_levels.size() != rhs_dim_levels.size()) {
+    return false;
+  }
+  for (size_t index = 0; index < lhs_logical_shape.size(); ++index) {
+    if (!analyzer->CanProveEqual(lhs_logical_shape[index],
+                                 rhs_logical_shape[index])) {
+      return false;
+    }
+  }
+  for (size_t index = 0; index < lhs_dim_levels.size(); ++index) {
+    if (lhs_dim_levels[index].IntValue() != rhs_dim_levels[index].IntValue()) {
+      return false;
+    }
+  }
+  for (size_t index = 0; index < lhs_mode_shape.size(); ++index) {
+    if (!analyzer->CanProveEqual(lhs_mode_shape[index],
+                                 rhs_mode_shape[index])) {
+      return false;
+    }
+    PrimExpr one = make_const(lhs_mode_shape[index].dtype(), 1);
+    if (analyzer->CanProveEqual(lhs_mode_shape[index], one)) {
+      continue;
+    }
+    if (!analyzer->CanProveEqual(lhs_mode_stride[index],
+                                 rhs_mode_stride[index])) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /*!
  * \brief IR visitor that collects TileOps, T.Tiles buffers,
@@ -208,12 +266,21 @@ public:
     StmtExprVisitor::VisitStmt_(op);
   }
 
+  void VisitStmt_(const ForNode *op) final {
+    bool was_in_tiles = inside_tiles_loop_;
+    inside_tiles_loop_ |= op->annotations.count(attr::tile_level_loop);
+    StmtExprVisitor::VisitStmt_(op);
+    inside_tiles_loop_ = was_in_tiles;
+  }
+
   void VisitExpr_(const BufferLoadNode *op) final {
     RegisterBuffer(op->buffer);
     if (!inside_tileop_) {
-      // 1b: T.Tiles buffer — element-wise access outside a TileOp
+      // 1b: Track direct accesses outside tile operators.
       if (IsSunmmioSramScope(op->buffer.scope())) {
-        tiles_buffers_->insert(op->buffer);
+        if (inside_tiles_loop_) {
+          tiles_buffers_->insert(op->buffer);
+        }
         // Register with sentinel op index -1
         if (buffer_to_ops_->find(op->buffer) == buffer_to_ops_->end()) {
           (*buffer_to_ops_)[op->buffer] = {-1};
@@ -227,7 +294,9 @@ public:
     RegisterBuffer(op->buffer);
     if (!inside_tileop_) {
       if (IsSunmmioSramScope(op->buffer.scope())) {
-        tiles_buffers_->insert(op->buffer);
+        if (inside_tiles_loop_) {
+          tiles_buffers_->insert(op->buffer);
+        }
         if (buffer_to_ops_->find(op->buffer) == buffer_to_ops_->end()) {
           (*buffer_to_ops_)[op->buffer] = {-1};
         }
@@ -339,6 +408,7 @@ private:
 
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> all_buffers_;
   bool inside_tileop_ = false;
+  bool inside_tiles_loop_ = false;
 };
 
 } // namespace
@@ -408,6 +478,18 @@ void SunmmioLayoutInferencePass::SeedImmutableLayouts(const PrimFunc &f) {
     ICHECK(!mx_views_.count(buf->data.get()))
         << "MX field layouts are derived from the parent and cannot be "
            "annotated";
+    if (global_layout_map_.count(buf)) {
+      const Layout &global = global_layout_map_[buf];
+      const auto *annotated = layout.as<CuteLayoutNode>();
+      if (buf->shape.size() == 1 && !sunmmio::IsMXDType(buf->dtype) &&
+          annotated && annotated->GetModeShape().size() == 1 &&
+          is_one(annotated->GetModeStride()[0]) &&
+          StructuralEqual()(layout->InputShape(), global->InputShape()) &&
+          IsSameLayout(global, sunmmio::MakeAlignedRowMajor(
+                                   buf->shape, buf->dtype, 1024))) {
+        continue;
+      }
+    }
     TryAssign(buf, layout, InferLevel::kStrict, -1, /*immutable=*/true);
   }
   if (!unresolved_fields_) {
@@ -565,6 +647,57 @@ void SunmmioLayoutInferencePass::PropagateBFS() {
   }
 }
 
+void SunmmioLayoutInferencePass::PreferCompactSingletonCopyLayouts() {
+  for (auto &[buffer, entry] : layout_entries_) {
+    if (buffer.scope() != kSunmmioScopeRSRAM ||
+        entry.level != InferLevel::kFree || entry.is_immutable ||
+        tiles_buffers_.count(buffer) ||
+        buffer_data_to_buffers_.at(buffer->data).size() != 1) {
+      continue;
+    }
+    auto use = buffer_to_ops_.find(buffer);
+    if (use == buffer_to_ops_.end()) {
+      continue;
+    }
+
+    Layout compact;
+    bool compatible = true;
+    bool has_singleton_copy = false;
+    for (int i : use->second) {
+      if (i < 0) {
+        continue; // Scalar accesses follow the buffer layout.
+      }
+      const auto *copy = op_list_[i].as<CopyNode>();
+      if (!copy) {
+        compatible = false;
+        break;
+      }
+      const Buffer &peer = copy->src.same_as(buffer) ? copy->dst : copy->src;
+      if (peer.scope() != "global" || !global_layout_map_.count(peer)) {
+        compatible = false;
+        break;
+      }
+      if (!compact.defined()) {
+        compact = sunmmio::MakeRowMajor(buffer->shape);
+      }
+      const Layout &dram = global_layout_map_[peer];
+      const bool to_dram = copy->src.same_as(buffer);
+      if (!copy->CanUseCompactSunmmioDma(to_dram ? compact : dram,
+                                         to_dram ? dram : compact, target_,
+                                         &analyzer_)) {
+        compatible = false;
+        break;
+      }
+      has_singleton_copy |= copy->src_range.size() != copy->dst_range.size();
+    }
+    // Run after kCommon propagation so an actual consumer can establish its
+    // layout first. Tile loops and aliases can also depend on the default.
+    if (compatible && has_singleton_copy) {
+      entry.layout = compact;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Phase 5A: Alias propagation (after BFS)
 // ---------------------------------------------------------------------------
@@ -714,7 +847,7 @@ bool SunmmioLayoutInferencePass::TryAssign(const Buffer &buffer,
     auto &existing = it->second;
     if (existing.is_immutable) {
       // Same layout is fine — silently deduplicate.
-      if (IsSameLayout(existing.layout, layout, &analyzer_)) {
+      if (IsCompatibleLayoutForInference(existing.layout, layout, &analyzer_)) {
         return false;
       }
       // Different layout proposed for an immutable buffer.
@@ -737,7 +870,7 @@ bool SunmmioLayoutInferencePass::TryAssign(const Buffer &buffer,
       return true;
     }
     if (level == existing.level) {
-      if (IsSameLayout(existing.layout, layout, &analyzer_)) {
+      if (IsCompatibleLayoutForInference(existing.layout, layout, &analyzer_)) {
         return false; // same layout, no change
       }
       // A reduction can request compact rank-1 output while its whole-buffer

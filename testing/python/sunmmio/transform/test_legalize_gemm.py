@@ -99,6 +99,27 @@ def test_gemm_folds_only_private_zero_fill(initial_value, fold):
         assert not bool(args[9])
 
 
+@pytest.mark.parametrize("write_at", [0, 2])
+def test_gemm_fold_requires_first_write_to_accumulator(write_at):
+    @T.prim_func
+    def main():
+        with T.Kernel():
+            activation = T.alloc_shared((16, 32), "bfloat16", scope="shared.asram")
+            weight = T.alloc_shared((32, 32), "bfloat16", scope="shared.wsram")
+            acc = T.alloc_shared((16, 32), "float32", scope="shared.rsram")
+            output = T.alloc_shared((16, 32), "bfloat16", scope="shared.rsram")
+            T.clear(acc)
+            for k in T.Pipelined(3, num_stages=2):
+                T.gemm(activation, weight, acc, final_out=output, write_final_out=k == write_at)
+
+    mod = apply_pipeline_up_to_legalize_gemm(tvm.IRModule({"main": main}))
+    ((args, _),) = find_call_args(mod, "tl.tileop.gemm_py")
+    assert count_call_op(mod, "tl.tileop.fill") == int(write_at == 0)
+    loop = _find_k_loop_for(mod)
+    expected = tvm.tir.const(False, "bool") if write_at == 0 else loop.loop_var == loop.min
+    tvm.ir.assert_structural_equal(args[9], expected)
+
+
 def test_gemm_keeps_fill_when_loop_min_reads_mutable_storage():
     @T.prim_func
     def main():

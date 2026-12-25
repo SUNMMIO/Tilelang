@@ -15,6 +15,7 @@
 #include "../tileview/tileview_planner.h"
 #include "common/attr.h"
 #include "common/constr_visitor.h"
+#include "common/sunmmio_scalar_tile_reuse.h"
 #include "sunmmio_full_row_slide.h"
 
 namespace tvm {
@@ -585,7 +586,16 @@ private:
                              ? " The unroll hint was not applied because it "
                                "only targets legalized tile loops."
                              : "");
-        return StripTileLoopAnnotations(loop);
+        For fallback = Downcast<For>(StripTileLoopAnnotations(loop));
+        // Annotated loops take the conservative sync path. Leave unrelated
+        // scalar fallbacks eligible for cross-iteration dependency analysis.
+        if (domain.size() == 1 &&
+            MatchScalarRowUpdate(fallback.get(),
+                                 fallback->body.as<BufferStoreNode>())) {
+          fallback.CopyOnWrite()->annotations.Set(attr::kScalarTileReuse,
+                                                  Integer(1));
+        }
+        return fallback;
       }
       active_tileview_plan_ = plan.value();
       if (active_tileview_plan_.requires_aligned_1d_bridge) {

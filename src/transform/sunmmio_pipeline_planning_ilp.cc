@@ -6,12 +6,16 @@
 #include "../op/utils.h"
 #include "../target/sunmmio/cost_model.h"
 #include "../target/sunmmio/hardware_types.h"
+#include "../target/sunmmio/sunmmio_async_op_info.h"
 #include "common/ast_traverser.h"
 #include "common/mx_view.h"
 #include "common/sunmmio_lowered_alias.h"
 #include "common/sunmmio_pipeline_utils.h"
+#include "sunmmio_pipeline_planning/final_out.h"
+#include "sunmmio_pipeline_planning/mx_pipeline.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "sunmmio_pipeline_planning/resource_types_for_ilp.h"
+#include "sunmmio_pipeline_planning/scalar_pipeline.h"
 #include "tvm/arith/pattern.h"
 #include "tvm/ffi/reflection/registry.h"
 #include "tvm/runtime/logging.h"
@@ -123,6 +127,18 @@ struct Problem {
   std::vector<int> R;
   std::unordered_map<int, int> cap;
   std::vector<CommandSpec> P;
+  std::vector<CostEstimate> cost_estimates;
+  std::string cost_model_profile{"heuristic"};
+  bool strict_calibration{false};
+  int64_t solver_scale_factor{1};
+  bool solver_scaled{false};
+  int faster{1};
+  int latency_gcd{1};
+  bool disable_gcd_scaling{false};
+  bool gcd_scaling_enabled{true};
+  bool auto_faster_selected{false};
+  bool planner_fallback{false};
+  bool fallback_used{false};
   std::vector<std::pair<int, int>> dep_edges;
   std::unordered_map<long long, int> delta;
   std::vector<FlowSpec> flows;
@@ -379,7 +395,7 @@ TryGCDWithOptionalBumps(const std::vector<std::pair<int, int>> &items,
 
 std::pair<int, std::vector<int>>
 AutoSelectSunmmioILPFaster(const std::vector<CommandSpec> &specs,
-                           int target_upper = 69) {
+                           bool bound_gem5_horizon, int target_upper = 69) {
   // HiGHS works on integral time slots, but raw cost-model latencies can make
   // the modulo model unnecessarily large.  Scale time using the most heavily
   // occupied resource because its total latency gives the dominant lower bound
@@ -438,6 +454,14 @@ AutoSelectSunmmioILPFaster(const std::vector<CommandSpec> &specs,
   // latency with (d_i + b_i) / g, so the reduced model remains integral.
   auto [gcd_value, bump_vec] = TryGCDWithOptionalBumps(
       usage[target_resource], target_total, target_upper);
+  if (bound_gem5_horizon) {
+    // Calibrated cycle counts need not share a useful divisor. Keep the search
+    // horizon comparable to the legacy path and round command durations up.
+    const int minimum_scale = CeilDiv(target_total, target_upper);
+    if (gcd_value < minimum_scale) {
+      return {minimum_scale, {}};
+    }
+  }
   return {std::max(1, gcd_value), bump_vec};
 }
 
@@ -501,6 +525,94 @@ void WriteJsonString(std::ostream &os, const std::string &value) {
   os << "\"" << JsonEscape(value) << "\"";
 }
 
+void WriteCostEstimateJson(std::ostream &out, const CostEstimate &estimate) {
+  out << "{";
+  out << "\"status\": ";
+  WriteJsonString(out, CostModel::StatusName(estimate.status));
+  out << ", \"profile\": ";
+  WriteJsonString(out, std::string(estimate.profile));
+  out << ", \"model_version\": ";
+  WriteJsonString(out, std::string(estimate.model_version));
+  out << ", \"latency_source\": ";
+  WriteJsonString(out, std::string(estimate.latency_source));
+  out << ", \"fallback_reason\": ";
+  WriteJsonString(out, std::string(estimate.fallback_reason));
+  out << ", \"op_kind\": ";
+  WriteJsonString(out, std::string(estimate.op_kind));
+  out << ", \"transfer_path\": ";
+  WriteJsonString(out, std::string(estimate.transfer_path));
+  out << ", \"src_scope\": ";
+  WriteJsonString(out, std::string(estimate.src_scope));
+  out << ", \"dst_scope\": ";
+  WriteJsonString(out, std::string(estimate.dst_scope));
+  out << ", \"input_dtype\": ";
+  WriteJsonString(out, std::string(estimate.input_dtype));
+  out << ", \"weight_dtype\": ";
+  WriteJsonString(out, std::string(estimate.weight_dtype));
+  out << ", \"output_dtype\": ";
+  WriteJsonString(out, std::string(estimate.output_dtype));
+  out << ", \"timing_origin\": ";
+  WriteJsonString(out, std::string(estimate.timing_origin));
+  out << ", \"timing_end\": ";
+  WriteJsonString(out, std::string(estimate.timing_end));
+  out << ", \"latency_cycles\": " << estimate.latency_cycles;
+  out << ", \"issue_start_cycles\": " << estimate.issue_start_cycles;
+  out << ", \"issue_finish_cycles\": " << estimate.issue_finish_cycles;
+  out << ", \"bytes\": " << estimate.bytes;
+  out << ", \"packet_count\": " << estimate.packet_count;
+  out << ", \"descriptor_count\": " << estimate.descriptor_count;
+  out << ", \"descriptor_fetch_cycles\": " << estimate.descriptor_fetch_cycles;
+  out << ", \"command_frontend_cycles\": " << estimate.command_frontend_cycles;
+  out << ", \"path_start_delay\": " << estimate.path_start_delay;
+  out << ", \"endpoint_completion_cycles\": "
+      << estimate.endpoint_completion_cycles;
+  out << ", \"link_completion_cycles\": " << estimate.link_completion_cycles;
+  out << ", \"issue_interval_cycles\": " << estimate.issue_interval_cycles;
+  out << ", \"odma_channel\": " << estimate.odma_channel;
+  out << ", \"odma_channel_mask\": " << estimate.odma_channel_mask;
+  out << ", \"row_size\": " << estimate.row_size;
+  out << ", \"col_size\": " << estimate.col_size;
+  out << ", \"reduction_size\": " << estimate.reduction_size;
+  out << ", \"vector_chunks\": " << estimate.vector_chunks;
+  out << ", \"load_ops\": " << estimate.load_ops;
+  out << ", \"store_ops\": " << estimate.store_ops;
+  out << ", \"arithmetic_ops\": " << estimate.arithmetic_ops;
+  out << ", \"compare_convert_ops\": " << estimate.compare_convert_ops;
+  out << ", \"nonlinear_ops\": " << estimate.nonlinear_ops;
+  out << ", \"reduce_ops\": " << estimate.reduce_ops;
+  out << ", \"galu_ops\": " << estimate.galu_ops;
+  out << ", \"exact_static_submodel\": " << estimate.exact_static_submodel;
+  out << ", \"used_fallback\": " << estimate.used_fallback;
+  out << ", \"solver_scale_factor\": " << estimate.solver_scale_factor;
+  out << ", \"solver_latency_cycles\": " << estimate.solver_latency_cycles;
+  out << ", \"solver_scaled\": " << estimate.solver_scaled;
+  out << ", \"endpoint_timing_modeled\": " << estimate.endpoint_timing_modeled;
+  out << ", \"resource_overlap_modeled\": "
+      << estimate.resource_overlap_modeled;
+  out << ", \"command_frontend_modeled\": "
+      << estimate.command_frontend_modeled;
+  out << ", \"descriptor_plan_modeled\": " << estimate.descriptor_plan_modeled;
+  out << ", \"link_completion_modeled\": " << estimate.link_completion_modeled;
+  out << "}";
+}
+
+void WriteCostModelJson(std::ostream &out, const Problem &prob) {
+  out << "{";
+  out << "\"profile\": ";
+  WriteJsonString(out, prob.cost_model_profile);
+  out << ", \"strict_calibration\": " << prob.strict_calibration;
+  out << ", \"solver_scale_factor\": " << prob.solver_scale_factor;
+  out << ", \"solver_scaled\": " << prob.solver_scaled;
+  out << ", \"faster\": " << prob.faster;
+  out << ", \"latency_gcd\": " << prob.latency_gcd;
+  out << ", \"disable_gcd_scaling\": " << prob.disable_gcd_scaling;
+  out << ", \"gcd_scaling_enabled\": " << prob.gcd_scaling_enabled;
+  out << ", \"auto_faster_selected\": " << prob.auto_faster_selected;
+  out << ", \"planner_fallback\": " << prob.planner_fallback;
+  out << ", \"fallback_used\": " << prob.fallback_used;
+  out << "}";
+}
+
 void WriteProblemJson(const Problem &prob, const std::string &path) {
   std::ofstream out(path);
   ICHECK(out.is_open()) << "Failed to open ILP problem json path: " << path;
@@ -508,6 +620,9 @@ void WriteProblemJson(const Problem &prob, const std::string &path) {
   out << "{\n";
   out << "  \"N\": " << prob.N << ",\n";
   out << "  \"Tmax\": " << prob.Tmax << ",\n";
+  out << "  \"cost_model\": ";
+  WriteCostModelJson(out, prob);
+  out << ",\n";
 
   out << "  \"R\": [";
   for (size_t i = 0; i < prob.R.size(); ++i) {
@@ -544,6 +659,12 @@ void WriteProblemJson(const Problem &prob, const std::string &path) {
     }
     out << "], \"name\": ";
     WriteJsonString(out, prob.P[i].name);
+    out << ", \"cost_estimate\": ";
+    if (i < static_cast<int>(prob.cost_estimates.size())) {
+      WriteCostEstimateJson(out, prob.cost_estimates[i]);
+    } else {
+      out << "null";
+    }
     out << "}";
     out << (i + 1 == prob.N ? "\n" : ",\n");
   }
@@ -697,6 +818,10 @@ std::string ResourceName(int r) {
     return "odma0";
   case static_cast<int>(IlpResourceType::kODMA1):
     return "odma1";
+  case static_cast<int>(IlpResourceType::kVLink):
+    return "vlink";
+  case static_cast<int>(IlpResourceType::kHLink):
+    return "hlink";
   case static_cast<int>(IlpResourceType::kWsramIn):
     return "wsram.in";
   case static_cast<int>(IlpResourceType::kWsramOut):
@@ -982,6 +1107,9 @@ void WriteSolutionJson(
   out << "{\n";
   out << "  \"ii\": " << sol.II << ",\n";
   out << "  \"makespan\": " << sol.makespan << ",\n";
+  out << "  \"cost_model\": ";
+  WriteCostModelJson(out, prob);
+  out << ",\n";
   out << "  \"wsram_flip\": " << sol.bank_flip_mode.wsram_flip << ",\n";
   out << "  \"asram_flip\": " << sol.bank_flip_mode.asram_flip << ",\n";
   out << "  \"vc_blocking_issue_modeled\": " << sol.vc_blocking_issue_modeled
@@ -1206,13 +1334,22 @@ private:
     if (const auto *call = op->value.as<CallNode>()) {
       if (call->op.same_as(dma_copy())) {
         ICHECK_GE(call->args.size(), 3U);
-        AddAccess(NormalizeToBufferRegion(call->args[0]), false,
+        BufferRegion source = NormalizeToBufferRegion(call->args[0]);
+        BufferRegion destination = NormalizeToBufferRegion(call->args[1]);
+        AddAccess(source, false,
                   SunmmioLoweredShiftIdentity(call, call->args[2]));
-        AddAccess(NormalizeToBufferRegion(call->args[1]), true);
+        AddAccess(destination, true);
+        for (const BufferRegion &region : {source, destination}) {
+          for (const Range &range : region->region) {
+            VisitExpr(range->min);
+            VisitExpr(range->extent);
+          }
+        }
         return;
       }
       if (call->op.same_as(sunmmio_layout_transform()) ||
-          call->op.same_as(sunmmio_cumsum())) {
+          call->op.same_as(sunmmio_cumsum()) ||
+          call->op.same_as(sunmmio_transpose())) {
         AddAccess(NormalizeToBufferRegion(call->args[0]), false);
         AddAccess(NormalizeToBufferRegion(call->args[1]), true);
         return;
@@ -1230,19 +1367,24 @@ private:
         return;
       }
       if (call->op.same_as(mma_sunmmio())) {
+        VisitExpr(call->args[5]); // clear_accum
         AddAccess(NormalizeToBufferRegion(call->args[0]), false);
         AddAccess(NormalizeToBufferRegion(call->args[1]), false);
         BufferRegion c_region = NormalizeToBufferRegion(call->args[2]);
         AddAccess(c_region, false);
         AddAccess(c_region, true);
+        if (MmaSunmmioHasFinalOut(call)) {
+          AddAccess(NormalizeToBufferRegion(call->args[kMmaSunmmioArgFinalOut]),
+                    true);
+        }
         return;
       }
-      if (call->op.same_as(Op::Get("tl.broadcast_"))) {
+      if (call->op.same_as(broadcast_())) {
         ICHECK_GE(call->args.size(), static_cast<size_t>(kBroadcastArgCount));
         AddAccess(NormalizeToBufferRegion(call->args[kBroadcastArgSrc]), false,
                   SunmmioLoweredShiftIdentity(
                       call, call->args[kBroadcastArgSrcOffsetByte]));
-        AddAccess(NormalizeToBufferRegion(call->args[1]), true);
+        AddAccess(NormalizeToBufferRegion(call->args[kBroadcastArgDst]), true);
         return;
       }
       if (call->op.same_as(Op::Get("tl.vector_core_in_tile_reduce"))) {
@@ -1619,6 +1761,7 @@ public:
   DeviceType type{DeviceType::Unspecified};
   std::vector<AccessInfo> accesses;
   CommandSpec spec;
+  CostEstimate cost_estimate;
 
   TemplateCommand(int id, const Stmt &stmt)
       : id(id), name("cmd_" + std::to_string(id)), stmt(stmt) {}
@@ -2318,8 +2461,9 @@ BufferRegion MaterializeBufferRegion(const BufferRegion &region,
   return BufferRegion(region->buffer, materialized);
 }
 
-std::vector<Buffer>
-DetectVersionedBuffers(const std::vector<TemplateCommand> &commands) {
+std::vector<Buffer> DetectVersionedBuffers(
+    const std::vector<TemplateCommand> &commands,
+    const std::unordered_set<const VarNode *> &fixed_storage) {
   std::set<Buffer> used_buffers;
   std::unordered_set<const BufferNode *> consumer_used;
   std::unordered_set<const BufferNode *> producer_used;
@@ -2376,7 +2520,8 @@ DetectVersionedBuffers(const std::vector<TemplateCommand> &commands) {
 
   for (const Buffer &buffer : used_buffers) {
     const BufferNode *buf = buffer.get();
-    if (self_dependent_buffers.count(buf)) {
+    if (self_dependent_buffers.count(buf) ||
+        fixed_storage.count(buffer->data.get())) {
       continue;
     }
     auto it_w = first_write_index.find(buf);
@@ -2412,7 +2557,8 @@ DetectVersionedBuffers(const std::vector<TemplateCommand> &commands) {
         continue;
       }
       const BufferNode *buf = buffer.get();
-      if (self_dependent_buffers.count(buf)) {
+      if (self_dependent_buffers.count(buf) ||
+          fixed_storage.count(buffer->data.get())) {
         continue;
       }
       auto it_writes = write_indexes.find(buf);
@@ -2456,7 +2602,8 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
                                   int iter_mod,
                                   const std::vector<Buffer> &versioned_buffers,
                                   const Var &pipeline_loop_var,
-                                  const BankFlipMode &mode, Problem *problem) {
+                                  const BankFlipMode &mode, Problem *problem,
+                                  const PipelineStorageRoots &scalar_storage) {
   std::unordered_set<const BufferNode *> versioned;
   std::unordered_set<const BufferNode *> banked_versioned;
   std::unordered_set<const BufferNode *> bank_rotating_versioned;
@@ -2853,6 +3000,16 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
   }
   if (all_gather_ids.size() > 1) {
     maybe_record_edge(all_gather_ids.back(), all_gather_ids.front(), 1);
+  }
+
+  ScalarStorageDependencies scalar_dependencies(scalar_storage);
+  for (const auto &cmd : commands) {
+    for (const auto &access : cmd.accesses) {
+      scalar_dependencies.Add(cmd.id, access.buffer(), access.is_write);
+    }
+  }
+  for (const auto &[source, target, distance] : scalar_dependencies.Edges()) {
+    maybe_record_edge(source, target, distance);
   }
 
   for (const auto &kv : best_delta) {
@@ -3575,7 +3732,22 @@ public:
 
 private:
   SunmmioPipelinePlannerILP(const PrimFunc &f, bool debug)
-      : func_(f), traverser_(f), debug_(debug) {}
+      : func_(f), fixed_final_out_storage_(
+                      CollectFinalOutStorage(CollectFinalOutMmas(f->body))),
+        scalar_pipeline_(f,
+                         [&](const Stmt &body) {
+                           SunmmioStmtAccessAnalyzer collector(f);
+                           PipelineStorageRoots roots;
+                           for (const AccessInfo &access :
+                                collector.Collect(body)) {
+                             if (access.is_write) {
+                               roots.insert(access.buffer()->data.get());
+                             }
+                           }
+                           return roots;
+                         }),
+        storage_versioning_(f, /*ilp=*/true), traverser_(f), mx_accesses_(f),
+        debug_(debug) {}
 
   Optional<For> FindPipelineLoop(const Stmt &stmt) {
     Optional<For> result;
@@ -3590,28 +3762,6 @@ private:
       }
     });
     return result;
-  }
-
-  const SeqStmtNode *GetPipelineBodySeq(const For &loop) {
-    Stmt current = loop->body;
-    if (const auto *realize = current.as<BlockRealizeNode>()) {
-      current = realize->block->body;
-    }
-    while (true) {
-      if (const auto *seq = current.as<SeqStmtNode>()) {
-        return seq;
-      }
-      if (const auto *if_node = current.as<IfThenElseNode>()) {
-        ICHECK(!if_node->else_case.defined());
-        current = if_node->then_case;
-        continue;
-      }
-      if (const auto *let_node = current.as<LetStmtNode>()) {
-        current = let_node->body;
-        continue;
-      }
-      return nullptr;
-    }
   }
 
   struct IlpLoopAnalysis {
@@ -3652,6 +3802,9 @@ private:
 
     ASTTraverser traverser(func_);
     SunmmioRoleMarker role_marker(traverser, func_);
+    CostModelContext cost_context = CostModel::BuildContext(func_);
+    const bool gem5_profile =
+        cost_context.options.profile == CostModelProfile::kGem5A4E2026;
     SunmmioStmtAccessAnalyzer access_analyzer(func_);
     result.commands.reserve(pipeline_body_seq->seq.size());
 
@@ -3666,15 +3819,28 @@ private:
       const Stmt &stmt = pipeline_body_seq->seq[i];
       TemplateCommand cmd(i, stmt);
       role_marker(stmt);
-      cmd.role = role_marker.GetRole(stmt);
+      bool scalar_store = stmt.as<BufferStoreNode>() != nullptr;
+      cmd.role = scalar_store ? Role::kConsumer : role_marker.GetRole(stmt);
       traverser.traverse_stmt(stmt);
-      cmd.type = HardwareMapper::Map(stmt);
+      cmd.type =
+          scalar_store ? DeviceType::VectorCore : HardwareMapper::Map(stmt);
       cmd.accesses = access_analyzer.Collect(stmt, loop->loop_var);
-      const double latency =
-          std::ceil(CostModel::EstimateDelay(cmd.type, stmt));
-      cmd.spec.latency = static_cast<int>(
-          std::clamp(latency, 1.0, static_cast<double>(max_command_latency)));
-      cmd.spec.resources = BuildIlpResources(stmt, cmd.type, cmd.accesses);
+      cmd.cost_estimate = CostModel::Estimate(cmd.type, stmt, cost_context);
+      ICHECK(!cost_context.options.strict_calibration ||
+             cmd.cost_estimate.latency_cycles <= max_command_latency)
+          << "Strict Gem5 calibration exceeds the ILP command latency limit";
+      cmd.spec.latency = static_cast<int>(std::clamp<int64_t>(
+          cmd.cost_estimate.latency_cycles, 1, max_command_latency));
+      cmd.spec.resources =
+          BuildIlpResources(stmt, cmd.type, cmd.accesses, gem5_profile);
+      auto &accesses = cmd.accesses;
+      accesses.erase(std::remove_if(accesses.begin(), accesses.end(),
+                                    [&](const AccessInfo &access) {
+                                      return mx_accesses_.Owns(access.buffer());
+                                    }),
+                     accesses.end());
+      for (const auto &access : mx_accesses_.Collect(stmt))
+        accesses.push_back({access.region, access.write, 0});
       cmd.spec.name = cmd.name + ": " + SummarizeStmtForName(stmt);
       for (int resource : cmd.spec.resources) {
         resource_set.insert(resource);
@@ -3699,6 +3865,7 @@ private:
     }
 
     int faster = 0;
+    bool auto_faster_selected = false;
     std::vector<int> bump_indices;
     {
       auto pass_ctx = tvm::transform::PassContext::Current();
@@ -3710,14 +3877,18 @@ private:
     if (faster <= 0) {
       faster = GetEnvInt("TL_SUNMMIO_FASTER", 0);
     }
-    if (faster <= 0) {
-      auto auto_selected = AutoSelectSunmmioILPFaster(result.prob.P);
+    if (faster <= 0 && !cost_context.options.strict_calibration) {
+      auto auto_selected =
+          AutoSelectSunmmioILPFaster(result.prob.P, gem5_profile);
+      auto_faster_selected = true;
       faster = auto_selected.first;
       bump_indices = std::move(auto_selected.second);
     }
     if (faster <= 0) {
       faster = 1;
     }
+    ICHECK(!cost_context.options.strict_calibration || faster == 1)
+        << "Strict Gem5 calibration requires solver scale 1, got " << faster;
 
     std::unordered_set<int> bump_index_set(bump_indices.begin(),
                                            bump_indices.end());
@@ -3733,18 +3904,55 @@ private:
                         : GcdInt(latency_gcd, result.commands[i].spec.latency);
     }
 
-    if (latency_gcd <= 0) {
+    const bool disable_gcd_scaling =
+        gem5_profile && GetEnvBool("TL_SUNMMIO_DISABLE_GCD_SCALING", false);
+    const bool gcd_scaling_enabled =
+        !disable_gcd_scaling && !cost_context.options.strict_calibration;
+    if (latency_gcd <= 0 || !gcd_scaling_enabled) {
       latency_gcd = 1;
     }
+    const int64_t solver_scale_factor =
+        static_cast<int64_t>(faster) * latency_gcd;
     for (TemplateCommand &cmd : result.commands) {
-      cmd.spec.latency /= latency_gcd;
-      if (faster > 1) {
-        cmd.spec.latency = CeilDiv(cmd.spec.latency, faster);
-      }
+      // Preserve raw hardware cycles in cost_estimate. The solver consumes
+      // ceil(raw / (faster * gcd)); use int64_t to avoid rounding overflow.
+      const int64_t solver_input_cycles = cmd.spec.latency;
+      cmd.spec.latency =
+          static_cast<int>(solver_input_cycles / solver_scale_factor +
+                           (solver_input_cycles % solver_scale_factor != 0));
+      cmd.cost_estimate.solver_scale_factor = solver_scale_factor;
+      cmd.cost_estimate.solver_latency_cycles = cmd.spec.latency;
+      cmd.cost_estimate.solver_scaled = solver_scale_factor > 1;
     }
-    total_latency /= latency_gcd;
-    if (faster > 1) {
-      total_latency = CeilDiv(total_latency, faster);
+    result.prob.cost_model_profile =
+        CostModel::ProfileName(cost_context.options.profile);
+    result.prob.strict_calibration = cost_context.options.strict_calibration;
+    result.prob.solver_scale_factor = solver_scale_factor;
+    result.prob.solver_scaled = solver_scale_factor > 1;
+    result.prob.faster = faster;
+    result.prob.latency_gcd = latency_gcd;
+    result.prob.disable_gcd_scaling = disable_gcd_scaling;
+    result.prob.gcd_scaling_enabled = gcd_scaling_enabled;
+    result.prob.auto_faster_selected = auto_faster_selected;
+    result.prob.planner_fallback = false;
+    result.prob.fallback_used = false;
+    result.prob.cost_estimates.clear();
+    result.prob.cost_estimates.reserve(result.commands.size());
+    for (const TemplateCommand &cmd : result.commands) {
+      result.prob.cost_estimates.push_back(cmd.cost_estimate);
+      result.prob.fallback_used =
+          result.prob.fallback_used || cmd.cost_estimate.used_fallback;
+    }
+    if (gem5_profile) {
+      total_latency = 0;
+      for (const TemplateCommand &cmd : result.commands) {
+        total_latency += cmd.spec.latency;
+      }
+    } else {
+      total_latency /= latency_gcd;
+      if (faster > 1) {
+        total_latency = CeilDiv(total_latency, faster);
+      }
     }
 
     result.prob.Tmax = total_latency + 10;
@@ -3755,7 +3963,25 @@ private:
     for (const TemplateCommand &cmd : result.commands) {
       result.prob.P[cmd.id] = cmd.spec;
     }
-    result.versioned_buffers = DetectVersionedBuffers(result.commands);
+    auto ordinary_single_slot_storage = storage_versioning_.FixedStorage();
+    const auto &scalar_storage = scalar_pipeline_.FixedStorage();
+    ordinary_single_slot_storage.insert(scalar_storage.begin(),
+                                        scalar_storage.end());
+    auto single_slot_storage = ordinary_single_slot_storage;
+    single_slot_storage.insert(fixed_final_out_storage_.begin(),
+                               fixed_final_out_storage_.end());
+    result.versioned_buffers =
+        DetectVersionedBuffers(result.commands, single_slot_storage);
+    auto &versions = result.versioned_buffers;
+    versions.erase(std::remove_if(versions.begin(), versions.end(),
+                                  [&](const Buffer &buffer) {
+                                    return mx_accesses_.IsField(buffer);
+                                  }),
+                   versions.end());
+    if (num_stages == 2) {
+      for (const Buffer &field : mx_accesses_.VersionedFields(loop.get()))
+        versions.push_back(field);
+    }
     std::sort(
         result.versioned_buffers.begin(), result.versioned_buffers.end(),
         [](const Buffer &a, const Buffer &b) { return a->name < b->name; });
@@ -3773,7 +3999,7 @@ private:
     }
     BuildTemplateDependencyGraph(result.commands, num_stages,
                                  result.versioned_buffers, loop->loop_var, mode,
-                                 &result.prob);
+                                 &result.prob, ordinary_single_slot_storage);
     result.graph_valid = ValidateProblemGraph(result.commands, result.prob);
     return result;
   }
@@ -4089,6 +4315,19 @@ private:
     if (op->annotations.find("num_stages") == op->annotations.end()) {
       return StmtExprMutator::VisitStmt_(op);
     }
+    if (storage_versioning_.HasUnsupportedAlias(op)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(fallback, "ilp", "planning",
+                                  "unsupported_pipeline_storage_alias");
+    }
+    const ScalarPipelineLoop *scalar = scalar_pipeline_.Find(op);
+    if (scalar && (scalar->error || scalar->single_command)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(fallback, "ilp", "planning",
+                                  scalar->error ? scalar->error
+                                                : "single_command",
+                                  scalar->error != nullptr);
+    }
 
     // A single logical iteration has no cross-iteration overlap to schedule.
     // Leaving it in the ILP window model can manufacture an out-of-range
@@ -4109,16 +4348,35 @@ private:
                                   "short_extent_unsupported");
     }
 
-    const SeqStmtNode *pipeline_body_seq = GetPipelineBodySeq(loop);
+    auto final_out_mmas = CollectFinalOutMmas(loop->body);
+    auto fixed_storage = CollectFinalOutStorage(final_out_mmas);
+    if (const char *error = CheckFinalOutPipeline(
+            op, func_->body, final_out_mmas, fixed_storage)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(
+          fallback, PipelineDiagnostic{false, "ilp", "planning",
+                                       "unsupported_final_out", error});
+    }
+
+    if (scalar) {
+      loop.CopyOnWrite()->body = scalar->body;
+    }
+    Stmt command_body = GetPipelineCommandBody(loop->body);
+    const SeqStmtNode *pipeline_body_seq = command_body.as<SeqStmtNode>();
     if (!pipeline_body_seq) {
-      For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
-      sequential.CopyOnWrite()->annotations.erase("num_stages");
-      return MakePipelineFallback(sequential, "ilp", "planning",
-                                  "non_sequence_body");
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      fallback.CopyOnWrite()->annotations.erase("num_stages");
+      bool mx = mx_accesses_.Touches(op->body);
+      return MakePipelineFallback(
+          fallback, "ilp", "planning",
+          mx ? "single_command" : "unsupported_statement", !mx);
     }
     for (const Stmt &stmt : pipeline_body_seq->seq) {
-      if (!stmt.as<BlockRealizeNode>() && !stmt.as<EvaluateNode>() &&
+      if (!(scalar && stmt.as<BufferStoreNode>()) &&
+          !stmt.as<BlockRealizeNode>() && !stmt.as<EvaluateNode>() &&
           !stmt.as<ForNode>()) {
+        if (stmt.as<IfThenElseNode>())
+          mx_accesses_.CheckCoverage(op);
         For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
         Map<String, Any> annotations;
         for (const auto &kv : sequential->annotations) {
@@ -4148,11 +4406,12 @@ private:
     int threads = GetEnvInt("HIGHS_THREADS", 20);
     IlpLoopAnalysis analysis;
     SolveResult sol;
-    if (ShouldEnableStageShrink()) {
+    if (ShouldEnableStageShrink() && !mx_accesses_.Touches(loop->body)) {
       StageShrinkResult shrink_result =
           SolveWithStageShrink(loop, pipeline_body_seq, threads);
       analysis = std::move(shrink_result.analysis);
       sol = std::move(shrink_result.sol);
+      MaybeExportProblemJson(analysis.prob, debug_);
     } else {
       StageShrinkResult mode_result =
           FindMinimalIIAcrossFlipModes(loop, pipeline_body_seq, threads);
@@ -4249,6 +4508,8 @@ private:
         analysis.runtime_bank_read_delta_parities,
         analysis.runtime_bank_writer_phases,
         analysis.runtime_bank_reader_phases, analysis.runtime_bank_flip_modes);
+    if (analysis.iterations == 2)
+      mx_accesses_.Annotate(op, &annotations);
     annotations.Set("iterations", Integer(analysis.iterations));
     annotations.Set("ii", Integer(sol.II));
     annotations.Set("makespan", Integer(sol.makespan));
@@ -4337,12 +4598,21 @@ private:
     annotations.Set("used_buffers", used_buffers_array);
     Array<Buffer> versioned_buffers_array(analysis.versioned_buffers.begin(),
                                           analysis.versioned_buffers.end());
+    auto remove_mx_fields = [&](const Array<Buffer> &buffers) {
+      Array<Buffer> filtered;
+      for (const Buffer &buffer : buffers) {
+        if (!mx_accesses_.IsField(buffer))
+          filtered.push_back(buffer);
+      }
+      return filtered;
+    };
+    versioned_buffers_array = remove_mx_fields(versioned_buffers_array);
     annotations.Set("versioned_buffers", versioned_buffers_array);
     Array<Buffer> runtime_multiversion_buffers_array(
         analysis.runtime_multiversion_buffers.begin(),
         analysis.runtime_multiversion_buffers.end());
     annotations.Set("runtime_multiversion_buffers",
-                    runtime_multiversion_buffers_array);
+                    remove_mx_fields(runtime_multiversion_buffers_array));
     Array<Buffer> runtime_banked_buffers_array(
         analysis.runtime_banked_buffers.begin(),
         analysis.runtime_banked_buffers.end());
@@ -4402,7 +4672,7 @@ private:
     }
     annotations.Set("runtime_bank_flip_modes", runtime_bank_flip_modes);
 
-    Stmt body = this->VisitStmt(op->body);
+    Stmt body = this->VisitStmt(loop->body);
     For new_loop = loop;
     ForNode *loop_ptr = new_loop.CopyOnWrite();
     loop_ptr->body = body;
@@ -4411,7 +4681,11 @@ private:
   }
 
   PrimFunc func_;
+  std::unordered_set<const VarNode *> fixed_final_out_storage_;
+  ScalarPipelineAnalysis scalar_pipeline_;
+  PipelineStorageVersioning storage_versioning_;
   ASTTraverser traverser_;
+  MXPipelineAccesses mx_accesses_;
   bool debug_{false};
 };
 
@@ -4419,6 +4693,7 @@ tvm::transform::Pass SunmmioPipelinePlanningILP(bool debug = false) {
   using namespace tir::transform;
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
     CheckMXViewPipeline(f);
+    f = PrepareMXPipelineBindings(std::move(f));
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = SunmmioPipelinePlannerILP::Substitute(f, debug);
     return f;

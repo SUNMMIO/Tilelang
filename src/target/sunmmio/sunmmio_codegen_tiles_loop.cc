@@ -1,5 +1,6 @@
 #include "codegen_sunmmio.h"
 
+#include "../../op/builtin.h"
 #include "../../op/utils.h"
 #include "../../transform/common/attr.h"
 #include "../sunmmio_utils.h"
@@ -27,6 +28,15 @@ namespace codegen {
 namespace {
 
 using namespace tir;
+
+Optional<PrimExpr> TileCastOperand(const PrimExpr &expr) {
+  if (const auto *cast = expr.as<CastNode>())
+    return cast->value;
+  if (const auto *call = expr.as<CallNode>();
+      call && call->op.same_as(tl::sunmmio_tile_integer_cast()))
+    return call->args[0];
+  return std::nullopt;
+}
 
 bool IsSunmmioLocalVarBuffer(const tir::Buffer &buffer) {
   if (!buffer.defined()) {
@@ -531,6 +541,115 @@ std::optional<int> GetInteriorAxisAnnotation(const ForNode *loop) {
   return static_cast<int>(Downcast<Integer>((*axis_it).second)->value);
 }
 
+// Only accept direct, one-to-one RSRAM accesses. A Select evaluates both
+// values, including lanes that did not execute the original branch.
+bool IsDirectTileAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
+                        const std::vector<const ForNode *> &axes,
+                        const std::vector<const ForNode *> &tiles,
+                        bool require_full = false) {
+  if (!IsRsramScope(buffer.scope()) || indices.size() != axes.size() ||
+      buffer->shape.size() != axes.size() || axes.empty() ||
+      tiles.size() != axes.size() || !buffer->strides.empty() ||
+      !is_zero(buffer->elem_offset))
+    return false;
+  for (size_t i = 0; i < axes.size(); ++i) {
+    auto width = GetStaticLoopExtent(axes[i]);
+    auto count = GetStaticLoopExtent(tiles[i]);
+    auto size = TryGetIntImm(buffer->shape[i]);
+    if (!width || !count || !size || *width <= 0 || *count <= 0 ||
+        *count > *size / *width || !is_zero(axes[i]->min) ||
+        !is_zero(tiles[i]->min) || !axes[i]->HasTrivialStep() ||
+        !tiles[i]->HasTrivialStep())
+      return false;
+    if (require_full && *count * *width != *size)
+      return false;
+
+    // Legalization emits tile * width + lane. Simplification folds a
+    // singleton tile loop to zero. Reject shifted or indirect accesses.
+    if (*count == 1 && indices[i].same_as(axes[i]->loop_var))
+      continue;
+    PrimExpr index = tiles[i]->loop_var * axes[i]->extent + axes[i]->loop_var;
+    if (!StructuralEqual()(indices[i], index))
+      return false;
+  }
+  return true;
+}
+
+// A preceding unconditional full-tile write in this sequence dominates the
+// conditional store. Do not infer initialization from writes inside branches.
+bool HasFullTileWrite(const SeqStmtNode *sequence, const ForNode *root,
+                      const Buffer &buffer) {
+  if (!sequence)
+    return false;
+  bool initialized = false;
+  for (const Stmt &stmt : sequence->seq) {
+    if (stmt.get() == root)
+      return initialized;
+    if (initialized)
+      continue;
+    if (auto *eval = stmt.as<EvaluateNode>()) {
+      auto *call = eval->value.as<CallNode>();
+      if (call && call->op.same_as(tl::dma_copy())) {
+        auto dst = tl::NormalizeToBufferRegion(call->args[1]);
+        if (dst->buffer.same_as(buffer) &&
+            dst->region.size() == buffer->shape.size()) {
+          bool full = true;
+          for (size_t i = 0; i < dst->region.size(); ++i)
+            full &= is_zero(dst->region[i]->min) &&
+                    StructuralEqual()(dst->region[i]->extent, buffer->shape[i]);
+          initialized |= full;
+        }
+      }
+      continue;
+    }
+    auto *loop = stmt.as<ForNode>();
+    if (!loop || !loop->annotations.count(tl::attr::kTileDomain))
+      continue;
+    auto chain = CollectLinearForChain(loop);
+    std::vector<const ForNode *> axes;
+    std::vector<const ForNode *> tiles(buffer->shape.size(), nullptr);
+    for (auto *axis : chain) {
+      if (GetInteriorAxisAnnotation(axis))
+        axes.push_back(axis);
+      if (auto dim = GetExecutionAxisAnnotation(axis);
+          dim && *dim >= 0 && static_cast<size_t>(*dim) < tiles.size())
+        tiles[*dim] = axis;
+    }
+    if (axes.size() != buffer->shape.size())
+      continue;
+    const Stmt &body = chain.back()->body;
+    auto *seq = body.as<SeqStmtNode>();
+    if (seq && seq->seq.empty())
+      continue;
+    auto *store = (seq ? seq->seq[0] : body).as<BufferStoreNode>();
+    if (!store || !store->buffer.same_as(buffer) ||
+        store->predicate.defined() ||
+        !IsDirectTileAccess(buffer, store->indices, axes, tiles,
+                            /*require_full=*/true))
+      continue;
+    initialized =
+        std::all_of(chain.begin(), chain.end(), [](const ForNode *axis) {
+          return GetStaticLoopExtent(axis).value_or(0) > 0;
+        });
+  }
+  return false;
+}
+
+bool UsesTileValue(const PrimExpr &expr, const TileBlockState &state) {
+  bool found = false;
+  tir::PostOrderVisit(expr, [&](const ObjectRef &obj) {
+    if (auto *v = obj.as<VarNode>()) {
+      auto it = state.let_values.find(v);
+      found |= (state.interior_axis0_loop &&
+                v == state.interior_axis0_loop->loop_var.get()) ||
+               (state.interior_axis1_loop &&
+                v == state.interior_axis1_loop->loop_var.get()) ||
+               (it != state.let_values.end() && IsTileLike(it->second));
+    }
+  });
+  return found;
+}
+
 std::optional<TiledIndexMatch>
 MatchTiledIndex(const PrimExpr &index, const Var &exec, const Var &interior,
                 int64_t tile_extent, bool allow_standalone_interior,
@@ -720,13 +839,16 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         << "Reduce tiles scope is missing interior axis 0 loop";
     scope.tile_block_body = tile_scope_stmt;
   } else if (const auto *ifs = tile_scope_stmt.as<IfThenElseNode>()) {
+    if (!ifs->else_case.defined())
+      UnsupportedStmt(
+          ifs,
+          "T.Tiles cannot lower a one-sided guard around an interior loop");
     // This wrapper is decomposed into the full-tile and tail-tile paths below,
     // so it never enters lower_stmt itself.
     MarkVisitedNodeType(ifs->GetTypeKey());
     scope.tail_predicate = ifs->condition;
     scope.full_tile_body = ifs->then_case;
-    scope.tail_tile_body =
-        ifs->else_case.defined() ? ifs->else_case.value() : Stmt();
+    scope.tail_tile_body = ifs->else_case.value();
     auto full_loops = FindInteriorLoops(scope.full_tile_body);
     scope.interior_axis0_loop = full_loops.first;
     scope.interior_axis1_loop = full_loops.second;
@@ -770,8 +892,9 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
 
     access->aligned_load_bytes = align_bytes;
     access->aligned_load_elems = align_elems;
-    access->requires_aligned_1d_load =
-        access->tile_shape[0] < access->aligned_load_elems;
+    auto carrier = tl::GetSunmmioStoreCarrier(
+        access->tile_shape, dtype, tile_processor_config, {}, {}, {});
+    access->requires_aligned_1d_load = carrier.value() != access->tile_shape;
     access->may_cross_aligned_1d_carrier =
         access->requires_aligned_1d_load &&
         access->aligned_load_elems % access->tile_shape[0] != 0;
@@ -827,71 +950,15 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         ExtractStaticPrimExprs(memtensor_type.layout_hshape, "layout shape");
     std::vector<int64_t> strides =
         ExtractStaticPrimExprs(memtensor_type.layout_hstride, "layout stride");
-    int64_t capacity_elems = tile_processor_config.register_bits / dtype.bits();
-    int64_t logical_elems = access->tile_shape[0] * access->tile_shape[1];
-    bool is_flat_row_major = memtensor_type.layout_dim_levels[0] == 1 &&
-                             memtensor_type.layout_dim_levels[1] == 1 &&
-                             layout_shape.size() == 2 && strides.size() == 2 &&
-                             strides[1] == 1 && strides[0] == layout_shape[1];
-    // A contiguous full-width tile only needs RSRAM transfer alignment,
-    // not a full vector register.  Preserve the direct load/store path for
-    // these tiles before considering wider read-modify-write carriers.
-    if (is_flat_row_major && access->tile_shape[1] == layout_shape[1] &&
-        layout_shape[0] % access->tile_shape[0] == 0 &&
-        (logical_elems * dtype.bits()) %
-                (tile_processor_config.rsram_align_bytes * 8) ==
-            0) {
-      return;
-    }
-    if (is_flat_row_major && logical_elems < capacity_elems) {
-      int64_t carrier_width = layout_shape[1];
-      bool legal_carrier =
-          carrier_width > 0 && capacity_elems % carrier_width == 0;
-      int64_t carrier_height =
-          legal_carrier ? capacity_elems / carrier_width : 0;
-      legal_carrier = legal_carrier && carrier_height > 0 &&
-                      carrier_height <= layout_shape[0] &&
-                      access->tile_shape[0] <= carrier_height &&
-                      access->tile_shape[1] <= carrier_width &&
-                      carrier_height % access->tile_shape[0] == 0 &&
-                      carrier_width % access->tile_shape[1] == 0;
-      ICHECK(legal_carrier)
-          << "Row-major small 2D tile " << access->tile_shape[0] << "x"
-          << access->tile_shape[1]
-          << " must fit entirely in one 4096-bit carrier whose width is the "
-             "covered row extent "
-          << carrier_width << ", but no such carrier exists for buffer "
-          << access->buffer->name << ".";
+    auto carrier = tl::GetSunmmioStoreCarrier(
+        access->tile_shape, dtype, tile_processor_config,
+        memtensor_type.layout_dim_levels, layout_shape, strides);
+    ICHECK(carrier)
+        << "Row-major small 2D tile must fit entirely in one 4096-bit carrier";
+    if (*carrier != access->tile_shape) {
       access->requires_aligned_2d_carrier = true;
-      access->aligned_2d_carrier_shape = {carrier_height, carrier_width};
-      return;
+      access->aligned_2d_carrier_shape = *carrier;
     }
-
-    if (memtensor_type.layout_dim_levels[0] < 2 ||
-        memtensor_type.layout_dim_levels[1] < 2) {
-      return;
-    }
-    size_t width_mode = memtensor_type.layout_dim_levels[0];
-    if (width_mode >= layout_shape.size() || width_mode >= strides.size() ||
-        strides[width_mode] != 1 || strides[0] != layout_shape[width_mode]) {
-      return;
-    }
-    int64_t carrier_width = layout_shape[width_mode];
-    if (carrier_width <= 0 || capacity_elems < carrier_width) {
-      return;
-    }
-    int64_t carrier_height =
-        std::min(layout_shape[0], capacity_elems / carrier_width);
-    if (carrier_height <= 0 || access->tile_shape[0] > carrier_height ||
-        access->tile_shape[1] > carrier_width ||
-        carrier_height % access->tile_shape[0] != 0 ||
-        carrier_width % access->tile_shape[1] != 0 ||
-        (access->tile_shape[0] == carrier_height &&
-         access->tile_shape[1] == carrier_width)) {
-      return;
-    }
-    access->requires_aligned_2d_carrier = true;
-    access->aligned_2d_carrier_shape = {carrier_height, carrier_width};
   };
 
   auto analyze_access = [&](const Buffer &buffer,
@@ -3362,8 +3429,8 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       }
       return std::nullopt;
     }
-    if (const auto *cast = expr.as<CastNode>()) {
-      return infer_tile_expr_shape(cast->value, state);
+    if (auto operand = TileCastOperand(expr)) {
+      return infer_tile_expr_shape(*operand, state);
     }
     if (const auto *add = expr.as<AddNode>()) {
       return infer_binary_shape(add->a, add->b);
@@ -4282,25 +4349,34 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       return emit_select(select->condition, select->true_value,
                          select->false_value, select->dtype);
     }
-    if (const auto *cast = expr.as<CastNode>()) {
+    if (auto operand = TileCastOperand(expr)) {
       // An explicit cast applies after its operand has been evaluated.
-      SunMMIOValue value = lower_expr(cast->value, state, std::nullopt);
+      SunMMIOValue value = lower_expr(*operand, state, std::nullopt);
       if (IsTileLike(value)) {
-        DataType dst_dtype = CanonicalizeSuvmDType(cast->dtype).with_lanes(1);
+        DataType dst_dtype = CanonicalizeSuvmDType(expr.dtype()).with_lanes(1);
+        if (expr.as<CallNode>()) {
+          int src_bits = value.dtype.bits();
+          ICHECK((src_bits == 16 || src_bits == 32) &&
+                 (dst_dtype.bits() == src_bits ||
+                  (src_bits == 32 && dst_dtype.bits() == 16)))
+              << "SunMMIO cannot preserve tile integer Cast from "
+              << value.dtype << " to " << dst_dtype;
+        }
         if (value.dtype == dst_dtype) {
           return value;
         }
-        SunMMIOType dst_type = MakeTileType(CanonicalizeSuvmDType(cast->dtype),
+        SunMMIOType dst_type = MakeTileType(CanonicalizeSuvmDType(expr.dtype()),
                                             ExtractStaticShape(value.type));
-        return builder_->Cast(NewValueName(), value, dst_type,
-                              CanonicalizeSuvmDType(cast->dtype).with_lanes(1));
+        return builder_->Cast(
+            NewValueName(), value, dst_type,
+            CanonicalizeSuvmDType(expr.dtype()).with_lanes(1));
       }
       SunMMIOType scalar_type{SunMMIOType::Kind::kScalar,
-                              CanonicalizeSuvmDType(cast->dtype),
+                              CanonicalizeSuvmDType(expr.dtype()),
                               1,
                               {}};
       return builder_->Cast(NewValueName(), value, scalar_type,
-                            CanonicalizeSuvmDType(cast->dtype).with_lanes(1));
+                            CanonicalizeSuvmDType(expr.dtype()).with_lanes(1));
     }
     if (const auto *call = expr.as<CallNode>()) {
       const auto *op_node = call->op.as<OpNode>();
@@ -4426,6 +4502,91 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
                     "select/cast/constants and selected unary math calls");
   };
 
+  auto convert_tile_if = [&](const IfThenElseNode *ifs,
+                             TileBlockState *state) -> Stmt {
+    auto *store = ifs->then_case.as<BufferStoreNode>();
+    if (!store || scope.is_reduce_scope)
+      UnsupportedStmt(ifs, "T.Tiles elementwise if requires a single "
+                           "buffer store per branch");
+    std::vector<const ForNode *> axes;
+    for (auto *loop : {state->interior_axis0_loop, state->interior_axis1_loop})
+      if (loop)
+        axes.push_back(loop);
+    auto direct = [&](const Buffer &buffer, const Array<PrimExpr> &indices) {
+      return IsDirectTileAccess(buffer, indices, axes, scope.execution_loops) &&
+             !LookupBuffer(buffer).is_external &&
+             !dist_destinations_.count(buffer->data.get());
+    };
+    if (!direct(store->buffer, store->indices))
+      UnsupportedStmt(ifs, "T.Tiles elementwise if requires a private, "
+                           "directly indexed RSRAM tile");
+    // emit_select picks its index width from the value dtype. Never
+    // silently narrow a dynamic i32 limit to a 16-bit mask operand.
+    if (store->buffer->dtype.bits() != 32)
+      UnsupportedStmt(ifs,
+                      "T.Tiles elementwise if requires a 32-bit destination");
+    PrimExpr cond = ifs->condition, other, scalar;
+    if (ifs->else_case.defined()) {
+      auto *alt = ifs->else_case.value().as<BufferStoreNode>();
+      if (!alt || !alt->buffer.same_as(store->buffer) ||
+          !StructuralEqual()(alt->indices, store->indices) ||
+          !StructuralEqual()(alt->predicate, store->predicate))
+        UnsupportedStmt(ifs, "T.Tiles elementwise if/else requires stores "
+                             "to the same address with the same predicate");
+      other = alt->value;
+    } else {
+      other = BufferLoad(store->buffer, store->indices);
+      // Keep a uniform guard scalar instead of mixing it with a tile mask.
+      if (auto *both = cond.as<AndNode>();
+          both && !UsesTileValue(both->a, *state)) {
+        MarkVisitedExprRoot(cond);
+        scalar = both->a;
+        cond = both->b;
+      }
+    }
+    // SUVM logical mask operations require two tile masks. Do not silently
+    // broadcast a scalar operand in a remaining mixed condition.
+    tir::PostOrderVisit(cond, [&](const ObjectRef &obj) {
+      auto check = [&](const PrimExpr &lhs, const PrimExpr &rhs) {
+        if (UsesTileValue(lhs, *state) != UsesTileValue(rhs, *state))
+          UnsupportedStmt(ifs, "T.Tiles mixed conditions require a leading "
+                               "scalar guard and a single store without else");
+      };
+      if (auto *both = obj.as<AndNode>())
+        check(both->a, both->b);
+      if (auto *either = obj.as<OrNode>())
+        check(either->a, either->b);
+    });
+    // Both Select values are eager. Reject speculative accesses whose
+    // address, initialization or arithmetic safety is unknown.
+    for (const auto &value : {cond, store->value, other}) {
+      tir::PostOrderVisit(value, [&](const ObjectRef &obj) {
+        if (const auto *expr = obj.as<PrimExprNode>();
+            expr && !expr->dtype.is_handle() && expr->dtype.bits() > 32)
+          UnsupportedStmt(
+              ifs, "T.Tiles elementwise if cannot narrow a wide tile operand");
+        if (auto *load = obj.as<BufferLoadNode>()) {
+          if (!direct(load->buffer, load->indices) ||
+              !HasFullTileWrite(enclosing_sequence_, op, load->buffer))
+            UnsupportedStmt(ifs, "T.Tiles elementwise if requires initialized, "
+                                 "directly indexed RSRAM reads");
+        } else if (obj.as<CallNode>() || obj.as<DivNode>() ||
+                   obj.as<ModNode>() || obj.as<FloorDivNode>() ||
+                   obj.as<FloorModNode>()) {
+          UnsupportedStmt(
+              ifs,
+              "T.Tiles elementwise if cannot safely evaluate both branches");
+        }
+      });
+    }
+    Stmt selected =
+        BufferStore(store->buffer, Select(cond, store->value, other),
+                    store->indices, store->predicate, store->span);
+    if (scalar.defined())
+      selected = IfThenElse(scalar, selected, Stmt(), ifs->span);
+    return selected;
+  };
+
   lower_stmt = [&](const Stmt &stmt, TileBlockState *state) {
     MarkVisitedNodeType(stmt->GetTypeKey());
     if (const auto *seq = stmt.as<SeqStmtNode>()) {
@@ -4467,6 +4628,10 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       return;
     }
     if (const auto *ifs = stmt.as<IfThenElseNode>()) {
+      if (UsesTileValue(ifs->condition, *state)) {
+        lower_stmt(convert_tile_if(ifs, state), state);
+        return;
+      }
       SunMMIOType bool_ty{SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
       SunMMIOValue cond =
           EnsureType(EvalExpr(ifs->condition), bool_ty, DataType::Bool());
@@ -5039,6 +5204,9 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       return;
     }
     if (const auto *ifs = stmt.as<IfThenElseNode>()) {
+      if (UsesTileValue(ifs->condition, *state))
+        UnsupportedStmt(ifs,
+                        "T.Tiles elementwise if is unsupported in a reduction");
       SunMMIOType bool_ty{SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
       SunMMIOValue cond =
           EnsureType(EvalExpr(ifs->condition), bool_ty, DataType::Bool());

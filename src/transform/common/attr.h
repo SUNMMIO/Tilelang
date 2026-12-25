@@ -1,3 +1,5 @@
+#pragma once
+
 /*!
  * \file attr.h
  * \brief Check attributes of the IR
@@ -33,6 +35,8 @@ constexpr const char *kSunmmioCarrierAccess = "sunmmio.carrier_access";
 // Requests unroll counts on materialized T.Tiles loops.
 constexpr const char *kTileLoopUnroll = "tile.loop_unroll";
 constexpr const char *kTileLoopUnrollAndJam = "tile.loop_unroll_and_jam";
+// A scalar T.Tiles fallback that codegen may group by physical tile.
+constexpr const char *kScalarTileReuse = "tile.scalar_reuse";
 
 // ---- these attrs will be added / normalized by legalize_tiles_loop pass ----
 // On an initial T.Tiles root, tile.tile_size optionally requests exact extents

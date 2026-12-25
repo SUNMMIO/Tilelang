@@ -22,12 +22,14 @@
 #include "../op/builtin.h"
 #include "../op/comm.h"
 #include "../op/copy.h"
+#include "../op/dist_comm.h"
 #include "../op/operator.h"
 #include "../op/transpose.h"
 #include "../op/utils.h"
 #include "../target/sunmmio_utils.h"
 #include "../target/utils.h"
 #include "common/attr.h"
+#include "dist_transform_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -93,6 +95,13 @@ private:
       ValidateAllgatherOp(op);
     } else if (IsCommAllreduceOp(op)) {
       ValidateAllreduceOp(op);
+    } else if (op->op.same_as(DistPeerPutOp::Get()) ||
+               op->op.same_as(DistPutOp::Get())) {
+      ValidateTwoRegionOp(op, "T.dist.put", 0, /*dist=*/true);
+    } else if (op->op.same_as(DistRoutedPeerPutOp::Get())) {
+      for (size_t i = 3; i + 1 < op->args.size(); i += 2) {
+        ValidateTwoRegionOp(op, "T.dist.routed_peer_put", i, /*dist=*/true);
+      }
     }
     StmtExprVisitor::VisitExpr_(op);
   }
@@ -195,15 +204,36 @@ private:
   }
 
   void ValidateTwoRegionOp(const CallNode *call, const char *op_name,
-                           size_t arg_base) {
+                           size_t arg_base, bool dist = false) {
     ICHECK_GE(call->args.size(), arg_base + 2)
         << op_name << " expects at least src and dst region arguments";
 
     BufferRegion src = NormalizeToBufferRegion(call->args[arg_base]);
     BufferRegion dst = NormalizeToBufferRegion(call->args[arg_base + 1]);
 
-    ValidateRegionCanFormTileView(src, op_name, "src");
-    ValidateRegionCanFormTileView(dst, op_name, "dst");
+    const bool collective_copy =
+        IsCopyTileOp(call) &&
+        call->annotations.count(dist_transform::kDistCompilerRegionAttr);
+    bool elementwise_rsram = false;
+    if (IsCopyTileOp(call) && src->region.size() != dst->region.size() &&
+        !scope_stack_.empty()) {
+      auto copy = Downcast<Copy>(ParseOperator(ffi::GetRef<Call>(call)));
+      const ScopeFrame &frame = scope_stack_.back();
+      auto layout = [&](const Buffer &buffer) {
+        const auto &map = buffer.scope() == "global" ? frame.global_layout_map
+                                                     : frame.layout_map;
+        return map.count(buffer) ? map[buffer] : Layout();
+      };
+      auto plan = copy->PlanSunmmioSingletonCopy(layout(src->buffer),
+                                                 layout(dst->buffer),
+                                                 target_.value(), &analyzer_);
+      elementwise_rsram =
+          plan == CopyNode::SunmmioSingletonCopyPlan::kElementwise;
+    }
+    ValidateRegionCanFormTileView(src, op_name, "src", dist, collective_copy,
+                                  elementwise_rsram);
+    ValidateRegionCanFormTileView(dst, op_name, "dst", dist, collective_copy,
+                                  elementwise_rsram);
   }
 
   void ValidateAllgatherOp(const CallNode *call) {
@@ -413,7 +443,10 @@ private:
 
   void ValidateRegionCanFormTileView(const BufferRegion &region,
                                      const char *op_name,
-                                     const char *operand_name) {
+                                     const char *operand_name,
+                                     bool dist = false,
+                                     bool collective_copy = false,
+                                     bool elementwise_rsram = false) {
     ICHECK(region.defined())
         << op_name << " " << operand_name << " region is undefined";
     ICHECK(region->buffer.defined())
@@ -441,18 +474,27 @@ private:
       non_unit_dims.push_back(static_cast<int>(dim));
     }
 
-    if (non_unit_dims.empty()) {
+    if (non_unit_dims.empty() ||
+        (elementwise_rsram && region->buffer.scope() == kSunmmioScopeRSRAM)) {
       return;
     }
 
     Layout layout = LookupLayout(region->buffer, op_name, operand_name);
+    // Only the DRAM side of a collective's local copy shares the remote
+    // partition contract. ValidateBasicDim still checks logical bounds.
+    Array<PrimExpr> partition_shape = region->buffer->shape;
+    if (collective_copy &&
+        dist_transform::IsDramScope(region->buffer.scope())) {
+      if (const auto *cute = layout.as<CuteLayoutNode>())
+        partition_shape = cute->GetCoveredShape();
+    }
     const size_t tile_dim_count = std::min<size_t>(2, non_unit_dims.size());
     const size_t tile_dim_begin = non_unit_dims.size() - tile_dim_count;
     for (size_t idx = 0; idx < non_unit_dims.size(); ++idx) {
       size_t dim = static_cast<size_t>(non_unit_dims[idx]);
-      if (idx >= tile_dim_begin) {
-        ValidateTileViewDim(region, layout, dim, static_extents[dim], op_name,
-                            operand_name);
+      if (dist || idx >= tile_dim_begin) {
+        ValidateTileViewDim(region, layout, dim, static_extents[dim],
+                            partition_shape[dim], op_name, operand_name, dist);
       }
     }
   }
@@ -545,13 +587,14 @@ private:
   void ValidateTileViewDim(const BufferRegion &region, const Layout &layout,
                            size_t dim,
                            const std::optional<int64_t> &static_extent,
-                           const char *op_name, const char *operand_name) {
+                           const PrimExpr &partition_extent,
+                           const char *op_name, const char *operand_name,
+                           bool dist) {
     if (!static_extent.has_value()) {
       return;
     }
 
     const Range &range = region->region[dim];
-    const PrimExpr &buffer_shape = region->buffer->shape[dim];
     const PrimExpr &region_min = range->min;
     const PrimExpr &region_extent = range->extent;
 
@@ -590,18 +633,24 @@ private:
       return;
     }
 
+    // Dist checks layout-covered divisibility at communication lowering.
+    // Logical shape may exclude padding and is only a region bounds limit.
+    if (dist && !info.is_blockwise)
+      return;
+
     DivisibilityProof shape_divisibility =
-        ProveDivisibility(buffer_shape, region_extent);
+        dist ? DivisibilityProof::kDivisible
+             : ProveDivisibility(partition_extent, region_extent);
     ICHECK(shape_divisibility != DivisibilityProof::kNotDivisible)
         << op_name << " " << operand_name << " region extent at dim " << dim
         << " for buffer " << region->buffer->name
-        << " must divide buffer shape " << buffer_shape
+        << " must divide buffer shape " << partition_extent
         << ", but got extent=" << region_extent << ".";
     if (shape_divisibility == DivisibilityProof::kUnknown) {
       LOG(WARNING) << op_name << " " << operand_name << " region extent at dim "
                    << dim << " for buffer " << region->buffer->name
                    << " cannot be proven to divide buffer shape "
-                   << buffer_shape
+                   << partition_extent
                    << "; skip buffer-shape divisibility validation for this "
                       "dimension. extent="
                    << region_extent << ".";

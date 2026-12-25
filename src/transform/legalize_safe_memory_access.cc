@@ -15,6 +15,7 @@
 #include "../op/builtin.h"
 #include "../op/parallel.h"
 #include "arith/ir_mutator_with_analyzer.h"
+#include "dist_transform_utils.h"
 #include "loop_partition.h"
 #include "loop_vectorize.h"
 
@@ -145,6 +146,7 @@ public:
   // Static method to substitute and transform the given PrimFunc
   static PrimFunc Substitute(PrimFunc f) {
     arith::Analyzer analyzer;
+    dist_transform::BindRankIdAccessBounds(f, &analyzer);
     // Create an instance of the legalizer with the analyzer
     SafeMemorysRewriter substituter(&analyzer);
     // Get a mutable copy of the function node

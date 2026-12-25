@@ -6,11 +6,17 @@
 #include "../../layout/layout.h"
 #include "../../op/builtin.h"
 #include "../../op/comm.h"
+#include "../../op/copy.h"
 #include "../../op/region.h"
 #include "../../op/utils.h"
+#include "../../support/finite_width_integer.h"
 #include "../../tileview/tileview_planner_common.h"
 #include "../../transform/common/attr.h"
+#include "../../transform/common/sunmmio_scalar_tile_reuse.h"
+#include "../../transform/dist_transform_utils.h"
 #include "../sunmmio_utils.h"
+#include "arith/ir_visitor_with_analyzer.h"
+#include "npuir/Dialect/SUVM/IR/Ops.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ir/type.h>
@@ -28,6 +34,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -382,35 +389,6 @@ std::string PrimExprArrayToString(const ffi::Array<PrimExpr> &exprs) {
   return os.str();
 }
 
-std::string IntVectorToString(const std::vector<int64_t> &values) {
-  std::ostringstream os;
-  os << "[";
-  for (size_t i = 0; i < values.size(); ++i) {
-    if (i != 0) {
-      os << ", ";
-    }
-    os << values[i];
-  }
-  os << "]";
-  return os.str();
-}
-
-int64_t StaticIntOrNegative(const PrimExpr &expr, arith::Analyzer *analyzer) {
-  PrimExpr simplified = analyzer->Simplify(expr);
-  const auto *imm = simplified.as<IntImmNode>();
-  if (!imm || imm->value <= 0) {
-    return -1;
-  }
-  return imm->value;
-}
-
-struct ScalarTileAccessPlan {
-  std::vector<int64_t> tile_shape;
-  std::vector<int64_t> tiled_dims;
-  std::vector<PrimExpr> partition_indices;
-  std::vector<PrimExpr> local_indices;
-};
-
 std::string DescribeScalarTileAccess(const tir::Buffer &buffer,
                                      const ffi::Array<PrimExpr> &indices,
                                      DataType dtype,
@@ -428,283 +406,319 @@ std::string DescribeScalarTileAccess(const tir::Buffer &buffer,
   return os.str();
 }
 
-std::vector<int64_t> GetScalarAccessLayoutExtents(
-    const tir::Buffer &buffer, const ffi::Optional<tl::Layout> &layout,
-    arith::Analyzer *analyzer, std::string *failure_reason) {
-  ffi::Array<PrimExpr> extents;
-  if (layout.defined()) {
-    const auto *cute = layout.value().as<tl::CuteLayoutNode>();
-    if (!cute) {
-      if (failure_reason != nullptr) {
-        *failure_reason = "Sunmmio scalar tile access planning expects a "
-                          "CuteLayout when a layout annotation is present.";
-      }
-      return {};
+std::optional<int64_t> StaticElementCount(const Array<PrimExpr> &shape) {
+  int64_t numel = 1;
+  for (const PrimExpr &dim : shape) {
+    const auto *extent = dim.as<IntImmNode>();
+    if (!extent || extent->value <= 0 ||
+        numel > std::numeric_limits<int32_t>::max() / extent->value) {
+      return std::nullopt;
     }
-    extents = cute->GetCoveredShape();
-  } else {
-    extents = buffer->shape;
+    numel *= extent->value;
   }
-
-  std::vector<int64_t> static_extents;
-  static_extents.reserve(extents.size());
-  for (const PrimExpr &extent : extents) {
-    static_extents.push_back(StaticIntOrNegative(extent, analyzer));
-  }
-  return static_extents;
+  return numel;
 }
 
-int64_t TileElementCount(const std::vector<int64_t> &shape) {
-  int64_t elems = 1;
-  for (int64_t extent : shape) {
-    elems *= extent;
-  }
-  return elems;
-}
+// Only full ODMA0 copies and bounded scalar reads can share the flat device
+// description. Track by data Var so a second Buffer view or a raw pointer use
+// also vetoes the rewrite.
+class FlatScalarAccessCollector : public arith::IRVisitorWithAnalyzer {
+public:
+  struct Uses {
+    Buffer buffer;
+    std::vector<const VarNode *> peers;
+    const AllocateNode *allocation = nullptr;
+    bool scalar_read = false;
+    bool unsupported = false;
+  };
+  std::unordered_map<const VarNode *, Uses> uses;
 
-bool TileTransferSizeIsLegal(const tir::Buffer &buffer, DataType dtype,
-                             const std::vector<int64_t> &tile_shape,
-                             const tl::SunmmioTileProcessorConfig &config) {
-  if (!IsSunmmioRsramScope(buffer.scope())) {
-    return true;
-  }
-  if (config.rsram_align_bytes <= 0) {
-    return true;
-  }
-  int64_t tile_bits =
-      TileElementCount(tile_shape) * static_cast<int64_t>(dtype.bits());
-  if (tile_bits % 8 != 0) {
-    return false;
-  }
-  int64_t tile_bytes = tile_bits / 8;
-  return tile_bytes >= config.rsram_align_bytes &&
-         tile_bytes % config.rsram_align_bytes == 0;
-}
+  FlatScalarAccessCollector(const tl::LayoutMap &local_layouts,
+                            const tl::LayoutMap &global_layouts, Target target)
+      : local_layouts_(local_layouts), global_layouts_(global_layouts),
+        target_(std::move(target)) {}
 
-bool CandidateExtentsAreLegal(const tl::TrailingTilePattern &pattern,
-                              const std::vector<int64_t> &layout_extents,
-                              std::string *failure_reason) {
-  for (size_t i = 0; i < pattern.mapped_dims.size(); ++i) {
-    int dim = pattern.mapped_dims[i];
-    int64_t extent = layout_extents[dim];
-    int64_t tile_extent = pattern.tile_shape[i];
-    if (extent < 0) {
+private:
+  using Visitor = arith::IRVisitorWithAnalyzer;
+
+  Uses &Record(const Buffer &buffer) {
+    auto &entry = uses[buffer->data.get()];
+    entry.unsupported |=
+        entry.buffer.defined() && !entry.buffer.same_as(buffer);
+    entry.buffer = buffer;
+    entry.unsupported |=
+        buffer->buffer_type != kDefault || !buffer->axis_separators.empty();
+    return entry;
+  }
+
+  void VisitOpaqueExpr(const PrimExpr &expr) {
+    const bool was_disabled = scalar_disabled_;
+    scalar_disabled_ = true;
+    VisitExpr(expr);
+    scalar_disabled_ = was_disabled;
+  }
+
+  void VisitStmt_(const DeclBufferNode *op) final {
+    Record(op->buffer);
+    Visitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const AllocateNode *op) final {
+    auto &entry = uses[op->buffer_var.get()];
+    entry.unsupported |= entry.allocation != nullptr;
+    entry.allocation = op;
+    Visitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const AttrStmtNode *op) final {
+    if (auto expr = op->node.as<PrimExpr>()) {
+      VisitOpaqueExpr(expr.value());
+    }
+    Visitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const BlockNode *op) final {
+    for (const Buffer &buffer : op->alloc_buffers) {
+      Record(buffer).unsupported = true;
+    }
+    for (const auto &region : op->reads) {
+      Record(region->buffer).unsupported = true;
+    }
+    for (const auto &region : op->writes) {
+      Record(region->buffer).unsupported = true;
+    }
+    for (const auto &match : op->match_buffers) {
+      Record(match->buffer).unsupported = true;
+      Record(match->source->buffer).unsupported = true;
+    }
+    Visitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const ForNode *op) final {
+    const bool was_disabled = scalar_disabled_;
+    scalar_disabled_ |= op->annotations.count(tl::attr::kTileDomain) ||
+                        op->annotations.count(tl::attr::tile_level_loop);
+    Visitor::VisitStmt_(op);
+    scalar_disabled_ = was_disabled;
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    Record(op->buffer).unsupported = true;
+    Visitor::VisitStmt_(op);
+    if (op->predicate.defined()) {
+      VisitOpaqueExpr(op->predicate.value());
+    }
+  }
+
+  void VisitExpr_(const VarNode *op) final {
+    if (op->dtype.is_handle()) {
+      uses[op].unsupported = true;
+    }
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    auto &entry = Record(op->buffer);
+    bool supported = !scalar_disabled_ && !op->predicate.defined() &&
+                     IsSunmmioRsramScope(op->buffer.scope()) &&
+                     op->buffer->shape.size() == 3 && op->indices.size() == 3 &&
+                     op->dtype == DataType::BFloat(16);
+    for (size_t i = 0; supported && i < op->indices.size(); ++i) {
+      const PrimExpr &idx = op->indices[i];
+      supported = idx.dtype().is_scalar() &&
+                  analyzer_.CanProve(idx >= 0 && idx < op->buffer->shape[i]);
+    }
+    entry.scalar_read |= supported;
+    entry.unsupported |= !supported;
+    Visitor::VisitExpr_(op);
+    if (op->predicate.defined()) {
+      VisitOpaqueExpr(op->predicate.value());
+    }
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    auto is_plain_region = [](const PrimExpr &expr) {
+      const auto *region = expr.as<CallNode>();
+      return region && region->op.same_as(tl::RegionOp::Get()) &&
+             region->annotations.empty();
+    };
+    if (op->op.same_as(tl::dma_copy()) && op->args.size() == 4 &&
+        is_zero(op->args[2]) && op->annotations.empty() &&
+        tl::ParseSunmmioOdmaUnitExpr(op->args[3]) ==
+            tl::SunmmioOdmaUnit::kOdma0 &&
+        is_plain_region(op->args[0]) && is_plain_region(op->args[1])) {
+      auto copy = tl::Copy({op->args[0], op->args[1]}, {});
+      auto layout = [&](const Buffer &buffer) {
+        const auto &map =
+            buffer.scope() == "global" ? global_layouts_ : local_layouts_;
+        return map.count(buffer) ? map[buffer] : tl::Layout();
+      };
+      if (copy->src->dtype == DataType::BFloat(16) &&
+          copy->CanUseCompactSunmmioDma(layout(copy->src), layout(copy->dst),
+                                        target_, &analyzer_)) {
+        Record(copy->src).peers.push_back(copy->dst->data.get());
+        Record(copy->dst).peers.push_back(copy->src->data.get());
+        return;
+      }
+    }
+    const bool was_disabled = scalar_disabled_;
+    scalar_disabled_ |= op->dtype.is_handle();
+    // SUVM evaluates both operands of tir.if_then_else before selecting.
+    // Prove each read using facts that already hold on entry to the call.
+    StmtExprVisitor::VisitExpr_(op);
+    scalar_disabled_ = was_disabled;
+  }
+
+  const tl::LayoutMap &local_layouts_;
+  const tl::LayoutMap &global_layouts_;
+  Target target_;
+  bool scalar_disabled_ = false;
+};
+
+class FlatScalarAccessRewriter : public StmtExprMutator {
+public:
+  Map<Buffer, Buffer> buffers;
+
+private:
+  Stmt VisitStmt_(const DeclBufferNode *op) final {
+    if (auto flat = buffers.Get(op->buffer)) {
+      return DeclBuffer(flat.value(), VisitStmt(op->body), op->span);
+    }
+    return StmtExprMutator::VisitStmt_(op);
+  }
+
+  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
+    if (auto flat = buffers.Get(op->buffer)) {
+      PrimExpr index = 0;
+      for (size_t i = 0; i < op->indices.size(); ++i) {
+        index = index * cast(DataType::Int(32), op->buffer->shape[i]) +
+                cast(DataType::Int(32), VisitExpr(op->indices[i]));
+      }
+      return BufferLoad(flat.value(), {index}, std::nullopt, op->span);
+    }
+    return StmtExprMutator::VisitExpr_(op);
+  }
+
+  PrimExpr VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(tl::dma_copy()) && op->args.size() == 4) {
+      auto src = buffers.Get(tl::NormalizeToBufferRegion(op->args[0])->buffer);
+      auto dst = buffers.Get(tl::NormalizeToBufferRegion(op->args[1])->buffer);
+      if (src || dst) {
+        ICHECK(src && dst) << "Both endpoints of a flattened DMA must agree";
+        auto region = [](const Buffer &buffer, int access) {
+          return tl::MakeRegionExpr(
+              buffer, {Range::FromMinExtent(0, buffer->shape[0])}, access);
+        };
+        return Call(op->dtype, op->op,
+                    {region(src.value(), 1), region(dst.value(), 2),
+                     op->args[2], op->args[3]},
+                    op->annotations, op->span);
+      }
+    }
+    return StmtExprMutator::VisitExpr_(op);
+  }
+};
+
+PrimFunc FlattenCompactScalarAccess(
+    PrimFunc f, tl::LayoutMap &local_layouts, tl::LayoutMap &global_layouts,
+    Target target, std::unordered_set<const VarNode *> &flat_scalar_buffers) {
+  const auto config = tl::GetSunmmioTileProcessorConfig(target);
+  const int64_t block = tl::GetSunmmioRsramAlignmentElems(
+      config.rsram_align_bytes, DataType::BFloat(16));
+  Map<Buffer, Integer> candidates;
+  for (const auto &[buffer, layout] : local_layouts) {
+    if (buffer.scope() != tl::kSunmmioScopeRSRAM || buffer->shape.size() != 3 ||
+        buffer->dtype != DataType::BFloat(16)) {
       continue;
     }
-    if (tile_extent > extent) {
-      if (failure_reason != nullptr) {
-        std::ostringstream os;
-        os << "tile extent " << tile_extent << " exceeds layout extent "
-           << extent << " at buffer dim " << dim << ".";
-        *failure_reason = os.str();
-      }
-      return false;
-    }
-    if (extent % tile_extent != 0) {
-      if (failure_reason != nullptr) {
-        std::ostringstream os;
-        os << "layout extent " << extent << " is not divisible by tile extent "
-           << tile_extent << " at buffer dim " << dim << ".";
-        *failure_reason = os.str();
-      }
-      return false;
+    auto numel = StaticElementCount(buffer->shape);
+    auto plane = StaticElementCount({buffer->shape[1], buffer->shape[2]});
+    // Leave the usual planner alone when a plane has an aligned footprint.
+    // SUVM alloc aligns the base for its vector users. Requiring a whole
+    // number of those blocks also keeps the final read within the allocation.
+    if (numel && plane && *plane % block != 0 && *numel % block == 0 &&
+        tl::IsSameLayout(layout, tl::sunmmio::MakeRowMajor(buffer->shape))) {
+      candidates.Set(buffer, Integer(*numel));
     }
   }
-  return true;
-}
+  if (candidates.empty()) {
+    return f;
+  }
 
-bool HasTrailingRowMajorContiguousOrder(
-    const tir::Buffer &buffer,
-    const ffi::Map<tir::Buffer, tl::Layout> &layout_map,
-    std::string *failure_reason) {
-  std::vector<tl::ContiguousStep> steps =
-      tl::GetBufferContiguousSteps(buffer, layout_map);
-  if (steps.empty()) {
-    if (failure_reason != nullptr) {
-      *failure_reason = "cannot recover a contiguous trailing layout step.";
-    }
-    return false;
+  FlatScalarAccessCollector collector(local_layouts, global_layouts, target);
+  for (const auto &[param, buffer] : f->buffer_map) {
+    // Keep function buffer maps intact. Device arguments represented by
+    // DeclBuffers can be remapped without changing the public ABI.
+    collector.uses[buffer->data.get()].unsupported = true;
   }
-  int width_dim = static_cast<int>(buffer->shape.size()) - 1;
-  if (steps.front().dim != width_dim) {
-    if (failure_reason != nullptr) {
-      std::ostringstream os;
-      os << "the innermost contiguous layout step is dim " << steps.front().dim
-         << ", not the trailing width dim " << width_dim
-         << "; suvm.tile.load/store require row-major tile views.";
-      *failure_reason = os.str();
-    }
-    return false;
+  collector(f->body);
+  std::unordered_set<const VarNode *> params;
+  for (const Var &param : f->params) {
+    params.insert(param.get());
   }
-  return true;
-}
-
-std::optional<tl::TrailingTilePattern>
-SelectScalarTilePattern(const tir::Buffer &buffer, int tile_rank,
-                        DataType dtype,
-                        const ffi::Map<tir::Buffer, tl::Layout> &layout_map,
-                        const std::vector<int64_t> &layout_extents,
-                        const tl::SunmmioTileProcessorConfig &config,
-                        arith::Analyzer *analyzer, std::string *last_reason) {
-  std::vector<tl::TrailingTilePattern> legal_patterns;
-  for (const tl::TrailingTilePattern &pattern :
-       tl::EnumerateInferredTrailingTilePatterns(
-           buffer, tile_rank, layout_map, config, analyzer,
-           {tl::TileExtentPolicy::kRegisterBounded,
-            tl::AlignmentMode::kStrict})) {
-    if (static_cast<int>(pattern.tile_shape.size()) != tile_rank) {
+  FlatScalarAccessRewriter rewriter;
+  auto flatten = [&](const Buffer &buffer, int64_t count) {
+    Buffer flat = buffer;
+    auto *data = flat.CopyOnWrite();
+    data->shape = {IntImm(DataType::Int(32), count)};
+    data->strides = {};
+    rewriter.buffers.Set(buffer, flat);
+  };
+  for (const auto &[buffer, count] : candidates) {
+    const auto *data = buffer->data.get();
+    auto use = collector.uses.find(data);
+    if (use == collector.uses.end()) {
       continue;
     }
-    std::vector<int64_t> tile_shape(pattern.tile_shape.begin(),
-                                    pattern.tile_shape.end());
-    if (!TileTransferSizeIsLegal(buffer, dtype, tile_shape, config)) {
-      if (last_reason != nullptr) {
-        std::ostringstream os;
-        os << "tile shape " << IntVectorToString(tile_shape)
-           << " does not satisfy the " << config.rsram_align_bytes
-           << "-byte RSRAM vector-transfer size/alignment constraint.";
-        *last_reason = os.str();
+    const auto &entry = use->second;
+    const int64_t numel = count.IntValue();
+    if (!entry.buffer.same_as(buffer) || !entry.scalar_read ||
+        entry.unsupported || !entry.allocation ||
+        !entry.allocation->annotations.empty() || entry.peers.empty() ||
+        StaticElementCount(entry.allocation->extents) != numel ||
+        entry.allocation->dtype != buffer->dtype) {
+      continue;
+    }
+    bool compatible = true;
+    bool has_singleton_copy = false;
+    for (const auto *peer : entry.peers) {
+      const auto &other = collector.uses.at(peer);
+      if (other.unsupported || !params.count(peer) || other.allocation ||
+          std::any_of(other.peers.begin(), other.peers.end(),
+                      [&](const VarNode *user) { return user != data; })) {
+        compatible = false;
+        break;
       }
+      has_singleton_copy |= other.buffer->shape.size() != buffer->shape.size();
+    }
+    if (!compatible || !has_singleton_copy) {
       continue;
     }
-    if (!CandidateExtentsAreLegal(pattern, layout_extents, last_reason)) {
-      continue;
-    }
-    legal_patterns.push_back(pattern);
-  }
-
-  if (legal_patterns.empty()) {
-    return std::nullopt;
-  }
-
-  int64_t native_elements = config.register_bits / dtype.bits();
-  std::sort(legal_patterns.begin(), legal_patterns.end(),
-            [native_elements](const tl::TrailingTilePattern &lhs,
-                              const tl::TrailingTilePattern &rhs) {
-              int64_t lhs_elems = tl::TileElements(lhs.tile_shape);
-              int64_t rhs_elems = tl::TileElements(rhs.tile_shape);
-              bool lhs_native = lhs_elems <= native_elements;
-              bool rhs_native = rhs_elems <= native_elements;
-              if (lhs_native != rhs_native) {
-                return lhs_native;
-              }
-              if (lhs_elems != rhs_elems) {
-                return lhs_elems > rhs_elems;
-              }
-              return lhs.tile_shape > rhs.tile_shape;
-            });
-  return legal_patterns.front();
-}
-
-std::optional<ScalarTileAccessPlan> PlanScalarTileAccess(
-    const tir::Buffer &buffer, const ffi::Array<PrimExpr> &indices,
-    DataType dtype, const ffi::Optional<tl::Layout> &layout,
-    const tl::SunmmioTileProcessorConfig &config, std::string *failure_reason) {
-  int buffer_rank = static_cast<int>(buffer->shape.size());
-  if (buffer_rank < 1) {
-    if (failure_reason != nullptr) {
-      *failure_reason = "scalar tile access requires a rank >= 1 buffer.";
-    }
-    return std::nullopt;
-  }
-  if (static_cast<int>(indices.size()) != buffer_rank) {
-    if (failure_reason != nullptr) {
-      std::ostringstream os;
-      os << "indices rank " << indices.size()
-         << " does not match source buffer rank " << buffer_rank << ".";
-      *failure_reason = os.str();
-    }
-    return std::nullopt;
-  }
-
-  arith::Analyzer analyzer;
-  ffi::Map<tir::Buffer, tl::Layout> layout_map;
-  if (layout.defined()) {
-    layout_map.Set(buffer, layout.value());
-  }
-
-  std::string local_reason;
-  std::vector<int64_t> layout_extents =
-      GetScalarAccessLayoutExtents(buffer, layout, &analyzer, &local_reason);
-  if (layout_extents.empty()) {
-    if (failure_reason != nullptr) {
-      *failure_reason = local_reason;
-    }
-    return std::nullopt;
-  }
-  if (static_cast<int>(layout_extents.size()) != buffer_rank) {
-    if (failure_reason != nullptr) {
-      std::ostringstream os;
-      os << "layout covered rank " << layout_extents.size()
-         << " does not match buffer rank " << buffer_rank << ".";
-      *failure_reason = os.str();
-    }
-    return std::nullopt;
-  }
-
-  if (!HasTrailingRowMajorContiguousOrder(buffer, layout_map, &local_reason)) {
-    if (failure_reason != nullptr) {
-      *failure_reason = local_reason;
-    }
-    return std::nullopt;
-  }
-
-  std::vector<int> ranks_to_try;
-  if (buffer_rank >= 2) {
-    ranks_to_try.push_back(2);
-  }
-  ranks_to_try.push_back(1);
-
-  std::optional<tl::TrailingTilePattern> selected;
-  for (int tile_rank : ranks_to_try) {
-    selected = SelectScalarTilePattern(buffer, tile_rank, dtype, layout_map,
-                                       layout_extents, config, &analyzer,
-                                       &local_reason);
-    if (selected.has_value()) {
-      break;
+    flatten(buffer, numel);
+    flat_scalar_buffers.insert(data);
+    for (const auto *peer : entry.peers) {
+      flatten(collector.uses.at(peer).buffer, numel);
     }
   }
+  if (rewriter.buffers.empty()) {
+    return f;
+  }
 
-  if (!selected.has_value()) {
-    if (failure_reason != nullptr) {
-      std::ostringstream os;
-      os << "cannot infer a legal trailing rank-1/rank-2 tile_view";
-      if (!local_reason.empty()) {
-        os << ": " << local_reason;
+  auto rewrite_layouts = [&](tl::LayoutMap &map) {
+    tl::LayoutMap updated;
+    for (const auto &[buffer, layout] : map) {
+      if (auto flat = rewriter.buffers.Get(buffer)) {
+        updated.Set(flat.value(),
+                    tl::sunmmio::MakeRowMajor(flat.value()->shape));
+      } else {
+        updated.Set(buffer, layout);
       }
-      os << ". Use an aligned-row-major staging layout when logical extents "
-            "are "
-            "not compatible with 64B RSRAM vector transfers.";
-      *failure_reason = os.str();
     }
-    return std::nullopt;
-  }
-
-  ScalarTileAccessPlan plan;
-  plan.tile_shape.assign(selected->tile_shape.begin(),
-                         selected->tile_shape.end());
-  plan.tiled_dims.assign(selected->mapped_dims.begin(),
-                         selected->mapped_dims.end());
-  plan.partition_indices.reserve(buffer_rank);
-  std::unordered_map<int, int64_t> tiled_dim_to_extent;
-  for (size_t i = 0; i < selected->mapped_dims.size(); ++i) {
-    tiled_dim_to_extent[selected->mapped_dims[i]] = selected->tile_shape[i];
-  }
-
-  for (int dim = 0; dim < buffer_rank; ++dim) {
-    auto it = tiled_dim_to_extent.find(dim);
-    if (it == tiled_dim_to_extent.end()) {
-      plan.partition_indices.push_back(indices[dim]);
-      continue;
-    }
-    PrimExpr tile_extent = IntImm(indices[dim].dtype(), it->second);
-    plan.partition_indices.push_back(
-        analyzer.Simplify(floordiv(indices[dim], tile_extent)));
-    plan.local_indices.push_back(
-        analyzer.Simplify(floormod(indices[dim], tile_extent)));
-  }
-
-  return plan;
+    map = std::move(updated);
+  };
+  rewrite_layouts(local_layouts);
+  rewrite_layouts(global_layouts);
+  f.CopyOnWrite()->body = rewriter(f->body);
+  return f;
 }
 
 bool SameTypeShape(const SunMMIOType &lhs, const SunMMIOType &rhs) {
@@ -828,6 +842,7 @@ void CodeGenTileLangSunMMIO::Clear() {
   local_var_table_.clear();
   buffer_registry_.clear();
   buffer_data_to_buffer_.clear();
+  flat_scalar_buffers_.clear();
   reduce_register_temp_roles_.clear();
   attr_stack_.clear();
   scoped_vars_.clear();
@@ -848,6 +863,8 @@ SunMMIOValue CodeGenTileLangSunMMIO::EvalExpr(const tvm::PrimExpr &expr) {
 }
 
 void CodeGenTileLangSunMMIO::VisitStmtTracked(const tir::Stmt &stmt) {
+  EmitDistBatchBegins(stmt.get());
+  PrepareDistRebuilds(stmt.get());
   // ForNode selects its coverage domain in VisitStmt_(ForNode*) before it is
   // marked.  All other statements inherit the domain of their lowering path.
   if (stmt.defined() && !stmt.as<tir::ForNode>()) {
@@ -1120,25 +1137,28 @@ void CodeGenTileLangSunMMIO::CheckCoverageOrFail() const {
 }
 
 void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
-                                         const tir::PrimFunc &f) {
+                                         const tir::PrimFunc &input) {
   if (!initialized_) {
     Init();
   }
   ICHECK(builder_) << "CodeGenTileLangSunMMIO builder is not initialized";
-  CopyRegionAlignmentVerifier()(f->body);
-  CollectExpectedCoverage(f);
-  CollectDeclBuffers(f->body);
-
   SunMMIOBuilder::TirLayoutMap layout_map;
   SunMMIOBuilder::TirLayoutMap global_layout_map;
   if (auto opt =
-          f->GetAttr<SunMMIOBuilder::TirLayoutMap>(tl::attr::kLayoutMap)) {
+          input->GetAttr<SunMMIOBuilder::TirLayoutMap>(tl::attr::kLayoutMap)) {
     layout_map = opt.value();
   }
-  if (auto opt = f->GetAttr<SunMMIOBuilder::TirLayoutMap>(
+  if (auto opt = input->GetAttr<SunMMIOBuilder::TirLayoutMap>(
           tl::attr::kGlobalLayoutMap)) {
     global_layout_map = opt.value();
   }
+  flat_scalar_buffers_.clear();
+  PrimFunc f = FlattenCompactScalarAccess(input, layout_map, global_layout_map,
+                                          target_, flat_scalar_buffers_);
+  CopyRegionAlignmentVerifier()(f->body);
+  CollectExpectedCoverage(f);
+  CollectDeclBuffers(f->body);
+  AnalyzeDistFunction(f);
   for (const auto &[handle, info] : tl::CollectMXViews(f->body)) {
     layout_map.Set(info.parent,
                    Downcast<tl::Layout>(
@@ -1172,7 +1192,37 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
     }
   }
 
+  const auto signal_counts = f->GetAttr<ffi::Map<ffi::String, Integer>>(
+      tl::dist_transform::kDistSignalCountsAttr);
+  bool uses_dist =
+      signal_counts &&
+      std::any_of(signal_counts.value().begin(), signal_counts.value().end(),
+                  [](const auto &count) { return count.second->value > 0; });
+  DataType heap_dtype = DataType::UInt(64);
+  SunMMIOValue heap_ctrl{heap_dtype, "%sucomm_heap_ctrl", MapType(heap_dtype)};
+  if (uses_dist) {
+    args.push_back({heap_ctrl.value, heap_ctrl.type});
+    // Global memory signals are a single host-owned group. The planner
+    // already assigned each logical signal its index within this group.
+    auto count = signal_counts.value().Get("dram_memory");
+    if (count && count.value()->value > 0) {
+      SunMMIOType type;
+      type.kind = SunMMIOType::Kind::kDistSignal;
+      type.dtype = DataType::Handle();
+      type.signal_kind = "memory";
+      type.memory_scope = "global";
+      type.signal_count = count.value()->value;
+      SunMMIOValue pool{type.dtype, "%dram_signals", type};
+      args.push_back({pool.value, pool.type});
+      dist_signals_.emplace("dram_memory", pool);
+    }
+  }
   builder_->BeginFunction(gvar->name_hint, args);
+  BindDistResources(f);
+  if (uses_dist) {
+    builder_->DistInit(heap_ctrl);
+  }
+  BindDistCaptures();
   for (const PendingExternalBuffer &pending : pending_external_buffers) {
     BindExternalBufferLayout(pending);
   }
@@ -1181,6 +1231,7 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
   builder_->EndFunction();
   ExitScope();
   builder_->PopLayoutScope();
+  ClearDistFunctionState();
 }
 
 std::string CodeGenTileLangSunMMIO::Finish() {
@@ -1238,6 +1289,7 @@ CodeGenTileLangSunMMIO::MapBufferType(const tir::Buffer &buffer) const {
   type.shape = std::move(shape);
   type.memory_scope = buffer.scope();
   type.byte_offset = 0;
+  type.peer_writable = dist_destinations_.count(buffer->data.get()) != 0;
   if (builder_) {
     builder_->ApplyLayoutToType(buffer, &type);
   }
@@ -1245,9 +1297,11 @@ CodeGenTileLangSunMMIO::MapBufferType(const tir::Buffer &buffer) const {
 }
 
 void CodeGenTileLangSunMMIO::VisitStmt_(const tir::SeqStmtNode *op) {
+  auto *outer = std::exchange(enclosing_sequence_, op);
   for (const Stmt &stmt : op->seq) {
     VisitStmtTracked(stmt);
   }
+  enclosing_sequence_ = outer;
 }
 
 SunMMIOValue CodeGenTileLangSunMMIO::EmitConstIndex(int64_t v) {
@@ -1261,8 +1315,14 @@ SunMMIOValue CodeGenTileLangSunMMIO::EnsureIndex(const SunMMIOValue &v) {
   if (v.type.kind == SunMMIOType::Kind::kIndex) {
     return v;
   }
+  // index_cast sign-extends narrow integers. Preserve unsigned values before
+  // converting to the target's 64-bit index type.
+  SunMMIOValue source = v;
+  if ((v.dtype.is_uint() || v.dtype.is_bool()) && v.dtype.bits() < 64) {
+    source = EmitCast(v, DataType::UInt(64));
+  }
   return builder_->Cast(
-      NewValueName(), v,
+      NewValueName(), source,
       SunMMIOType{SunMMIOType::Kind::kIndex, DataType::Int(32), 1, {}},
       DataType::Int(32));
 }
@@ -1530,7 +1590,10 @@ CodeGenTileLangSunMMIO::EmitLocalVarLoad(const tir::Buffer &buffer,
   ICHECK(index_imm && index_imm->value == 0)
       << "local.var buffer loads only support index 0";
   MarkVisitedExprTree(indices[0]);
-  return LookupLocalVar(buffer->data.get());
+  // A load is a value at this program point, not the mutable alias itself.
+  // Otherwise an immutable TIR Let can silently read a later loop iter_arg.
+  return builder_->BindValueAlias(NewValueName(),
+                                  LookupLocalVar(buffer->data.get()));
 }
 
 void CodeGenTileLangSunMMIO::EmitLocalVarStore(
@@ -1603,27 +1666,103 @@ void CodeGenTileLangSunMMIO::EmitFor(const tir::ForNode *op) {
   std::vector<SunMMIOValue> local_live_out_values =
       CollectLocalVarLiveOutValues(op->body);
 
-  SunMMIOValue min = EnsureIndex(EvalExpr(op->min));
-  SunMMIOValue extent = EnsureIndex(EvalExpr(op->extent));
-  SunMMIOValue step = op->step.has_value()
-                          ? EnsureIndex(EvalExpr(op->step.value()))
-                          : EmitConstIndex(1);
-  SunMMIOValue upper = builder_->Binary(
-      NewValueName(), BinaryOp::kAdd, ArithmeticFlavor::kIndex, min, extent,
-      SunMMIOType{SunMMIOType::Kind::kIndex, DataType::Int(32), 1, {}},
-      DataType::Int(32));
+  DataType dtype = op->loop_var.dtype();
+  SunMMIOValue min, upper, step, entry_min, entry_step;
+  bool count_from_zero = dtype.bits() == 64;
+  bool unit_counter =
+      is_zero(op->min) && (!op->step || is_one(op->step.value()));
+  bool restore_iv = count_from_zero && !unit_counter;
+  if (count_from_zero) {
+    PrimExpr raw_step = op->step.value_or(make_const(dtype, 1));
+    arith::Analyzer analyzer;
+    BindIntegerContext(&analyzer);
+    tl::FiniteWidthInteger facts(&analyzer, 1, &dist_let_bindings_);
+    auto extent_bound = facts.Analyze(op->extent);
+    auto step_bound = facts.Analyze(raw_step);
+    ICHECK(step_bound.valid && step_bound.range.lo > 0)
+        << "SunMMIO 64-bit For requires a provably positive step";
+    using Wide = tl::FiniteWidthInteger::Wide;
+    Wide maximum_extent = std::max(Wide(0), extent_bound.range.hi);
+    Wide maximum_count = maximum_extent / step_bound.range.lo +
+                         (maximum_extent % step_bound.range.lo != 0);
+    ICHECK(extent_bound.valid && maximum_count <= (Wide(1) << 63) - 1)
+        << "SunMMIO 64-bit For trip count must fit a signed 64-bit index";
+
+    if (unit_counter) {
+      // The frontend (or an earlier pass) already supplied a trip count.
+      // Validate representability above, then evaluate it exactly once.
+      min = EmitConstIndex(0);
+      upper = EnsureIndex(EvalExpr(op->extent));
+      step = EmitConstIndex(1);
+    } else {
+      // Capture entry values before BeginFor rebinds mutable locals to
+      // iter_args.
+      entry_min = builder_->BindValueAlias(
+          NewValueName(), EnsureType(EvalExpr(op->min), MapType(dtype), dtype));
+      SunMMIOValue extent =
+          EnsureType(EvalExpr(op->extent), MapType(dtype), dtype);
+      entry_step = builder_->BindValueAlias(
+          NewValueName(),
+          EnsureType(EvalExpr(raw_step), MapType(dtype), dtype));
+      auto zero =
+          builder_->ConstantInt(NewValueName(), 0, MapType(dtype), dtype);
+      auto flavor = GetArithmeticFlavor(dtype);
+      if (dtype.is_int()) {
+        extent = builder_->Binary(NewValueName(), BinaryOp::kMax, flavor,
+                                  extent, zero, MapType(dtype), dtype);
+      }
+      // ceil(extent / step), without overflowing extent + step - 1.
+      auto quotient =
+          builder_->Binary(NewValueName(), BinaryOp::kDiv, flavor, extent,
+                           entry_step, MapType(dtype), dtype);
+      auto remainder =
+          builder_->Binary(NewValueName(), BinaryOp::kMod, flavor, extent,
+                           entry_step, MapType(dtype), dtype);
+      auto extra = builder_->Compare(NewValueName(), CompareOp::kNE,
+                                     GetCompareDomain(dtype), remainder, zero,
+                                     MapType(dtype));
+      auto count =
+          builder_->Binary(NewValueName(), BinaryOp::kAdd, flavor, quotient,
+                           EmitCast(extra, dtype), MapType(dtype), dtype);
+      min = EmitConstIndex(0);
+      upper = EnsureIndex(count);
+      step = EmitConstIndex(1);
+    }
+  } else {
+    min = EnsureIndex(EvalExpr(op->min));
+    SunMMIOValue extent = EnsureIndex(EvalExpr(op->extent));
+    step = op->step.has_value() ? EnsureIndex(EvalExpr(op->step.value()))
+                                : EmitConstIndex(1);
+    upper = builder_->Binary(
+        NewValueName(), BinaryOp::kAdd, ArithmeticFlavor::kIndex, min, extent,
+        SunMMIOType{SunMMIOType::Kind::kIndex, DataType::Int(32), 1, {}},
+        DataType::Int(32));
+  }
   std::string iv = NewValueName();
+  AppendDistCaptureLiveOut(op, &local_live_out_values);
+  PrepareDistFor(op, &local_live_out_values);
   builder_->BeginFor(iv, min, upper, step, op->annotations,
                      local_live_out_values);
   EnterScope();
-  BindVar(
-      op->loop_var,
-      SunMMIOValue{
-          op->loop_var.dtype(), iv,
-          SunMMIOType{SunMMIOType::Kind::kIndex, DataType::Int(32), 1, {}}});
+  // The scf.for IV is an index; expressions in the body use the TIR dtype.
+  SunMMIOValue index_iv{
+      DataType::Int(64), iv,
+      SunMMIOType{SunMMIOType::Kind::kIndex, DataType::Int(64), 1, {}}};
+  SunMMIOValue logical_iv = EnsureType(index_iv, MapType(dtype), dtype);
+  if (restore_iv) {
+    auto offset = builder_->Binary(NewValueName(), BinaryOp::kMul,
+                                   GetArithmeticFlavor(dtype), logical_iv,
+                                   entry_step, MapType(dtype), dtype);
+    logical_iv = builder_->Binary(NewValueName(), BinaryOp::kAdd,
+                                  GetArithmeticFlavor(dtype), entry_min, offset,
+                                  MapType(dtype), dtype);
+  }
+  BindVar(op->loop_var, logical_iv);
   VisitStmtTracked(op->body);
   ExitScope();
+  YieldDistFor(op);
   builder_->EndFor();
+  FinishDistFor(op);
 }
 
 void CodeGenTileLangSunMMIO::EmitIf(const tir::IfThenElseNode *op) {
@@ -1639,11 +1778,17 @@ void CodeGenTileLangSunMMIO::EmitIf(const tir::IfThenElseNode *op) {
     AppendUniqueLocalVarLiveOutValues(&local_live_out_values,
                                       else_live_out_values);
   }
+  AppendDistCaptureLiveOut(op, &local_live_out_values);
   builder_->BeginIf(cond, local_live_out_values);
+  size_t mark = integer_constraints_.size();
+  integer_constraints_.push_back(op->condition);
   VisitStmtTracked(op->then_case);
+  integer_constraints_.resize(mark);
   if (op->else_case.defined()) {
     builder_->BeginElse();
+    integer_constraints_.push_back(Not(op->condition));
     VisitStmtTracked(op->else_case.value());
+    integer_constraints_.resize(mark);
   }
   builder_->EndIf();
 }
@@ -1654,7 +1799,7 @@ void CodeGenTileLangSunMMIO::VisitStmt_(const tir::ForNode *op) {
     coverage_domain_ = CoverageDomain::kTiles;
   }
   MarkVisitedNodeType(op->GetTypeKey());
-  if (TryLowerTilesScope(op)) {
+  if (TryLowerTilesScope(op) || TryLowerScalarTileReuse(op)) {
     coverage_domain_ = saved_domain;
     return;
   }
@@ -1662,9 +1807,156 @@ void CodeGenTileLangSunMMIO::VisitStmt_(const tir::ForNode *op) {
   coverage_domain_ = saved_domain;
 }
 
+bool CodeGenTileLangSunMMIO::TryLowerScalarTileReuse(const tir::ForNode *op) {
+  if (!op->annotations.count(tl::attr::kScalarTileReuse)) {
+    return false;
+  }
+
+  Stmt store_stmt = op->body;
+  Stmt trailing_sync;
+  if (const auto *seq = op->body.as<SeqStmtNode>()) {
+    if (seq->seq.size() != 2) {
+      return false;
+    }
+    store_stmt = seq->seq[0];
+    trailing_sync = seq->seq[1];
+    const auto *eval = trailing_sync.as<EvaluateNode>();
+    const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+    if (!call || !call->op.same_as(tl::sunmmio_sync()) ||
+        call->args.size() != 1 ||
+        !is_const_int(call->args[0],
+                      tl::kSunmmioSyncVector | tl::kSunmmioSyncRsram)) {
+      return false;
+    }
+  }
+  const auto *store = store_stmt.as<BufferStoreNode>();
+  auto update = tl::MatchScalarRowUpdate(op, store);
+  if (!update) {
+    return false;
+  }
+  const auto &[source, scale, scale_first, extent] = *update;
+  DataType dtype = store->buffer->dtype;
+
+  auto *suvm = dynamic_cast<SuvmSunmmioBuilder *>(builder_.get());
+  if (!suvm) {
+    return false;
+  }
+  const BufferBinding &dst = LookupBuffer(store->buffer);
+  const BufferBinding &src = LookupBuffer(source->buffer);
+  auto get_alloc = [&](const BufferBinding &binding) -> mlir::suvm::AllocOp {
+    mlir::Value value = suvm->Context().LookupMLIRValue(binding.handle);
+    return value ? value.getDefiningOp<mlir::suvm::AllocOp>() : nullptr;
+  };
+  auto dst_alloc = get_alloc(dst);
+  auto src_alloc = get_alloc(src);
+  if (!dst_alloc || !src_alloc || dst_alloc == src_alloc) {
+    return false;
+  }
+
+  auto config = tl::GetSunmmioTileProcessorConfig(target_);
+  auto dst_plan = tl::PlanSunmmioScalarTileAccess(
+      store->buffer, store->indices, dtype,
+      builder_->LookupLayout(store->buffer), config, nullptr);
+  auto src_plan = tl::PlanSunmmioScalarTileAccess(
+      source->buffer, source->indices, dtype,
+      builder_->LookupLayout(source->buffer), config, nullptr);
+  if (!dst_plan || !src_plan ||
+      dst_plan->tiled_dims != std::vector<int64_t>{0, 1} ||
+      dst_plan->tiled_dims != src_plan->tiled_dims ||
+      dst_plan->tile_shape != src_plan->tile_shape) {
+    return false;
+  }
+  const int64_t rows = dst_plan->tile_shape[0];
+  const int64_t cols = dst_plan->tile_shape[1];
+  if (rows <= 1 || extent % rows != 0 ||
+      rows * cols * dtype.bits() != config.register_bits) {
+    return false;
+  }
+
+  // The scalar planner uses row / rows and row % rows. The exact access
+  // indices and zero-based loop above let us use the group and lane IVs.
+  MarkVisitedExprTree(op->min);
+  MarkVisitedExprTree(op->extent);
+  if (op->step.defined()) {
+    MarkVisitedExprTree(op->step.value());
+  }
+  MarkVisitedNodeType(store->GetTypeKey());
+  MarkVisitedExprTree(store->value);
+  for (const PrimExpr &index : store->indices) {
+    MarkVisitedExprTree(index);
+  }
+
+  // The group and lane loops supply the row. Split each column using the
+  // same fixed-width index semantics as a scalar tile pick or set.
+  auto [dst_partitions, dst_lanes] =
+      EmitScalarTileIndices({store->indices[1]}, {0}, {cols});
+  auto [src_partitions, src_lanes] =
+      EmitScalarTileIndices({source->indices[1]}, {0}, {cols});
+  const auto scalar_type = MakeScalarType(dtype);
+  SunMMIOValue factor;
+  if (scale.defined()) {
+    factor = EnsureType(EvalExpr(scale), scalar_type, dtype);
+  }
+
+  const auto zero = EmitConstIndex(0);
+  const auto one = EmitConstIndex(1);
+  const auto index_type = zero.type;
+  const auto group_bound = EmitConstIndex(extent / rows);
+  const auto lane_bound = EmitConstIndex(rows);
+  const SunMMIOValue group{zero.dtype, NewValueName(), index_type};
+  const SunMMIOValue lane{zero.dtype, NewValueName(), index_type};
+  const auto &tile_shape = dst_plan->tile_shape;
+  const auto view_type =
+      MakeTileTypeForShape(dtype, tile_shape, SunMMIOType::Kind::kTileView);
+  const auto tile_type =
+      MakeTileTypeForShape(dtype, tile_shape, SunMMIOType::Kind::kTile);
+
+  builder_->BeginFor(group.value, zero, group_bound, one, {}, {});
+  auto make_view = [&](const BufferBinding &binding,
+                       const SunMMIOValue &partition) {
+    SunMMIOValue memtensor{dtype, binding.handle, binding.buffer_type};
+    return builder_->GetPartitionedTileView(
+        NewValueName(), memtensor, {group, partition}, dst_plan->tiled_dims,
+        view_type, dtype);
+  };
+  auto dst_view = make_view(dst, dst_partitions[0]);
+  auto src_view = make_view(src, src_partitions[0]);
+  auto dst_tile = builder_->TileLoad(NewValueName(), dst_view, tile_type,
+                                     std::nullopt, std::nullopt, dtype);
+  auto src_tile = builder_->TileLoad(NewValueName(), src_view, tile_type,
+                                     std::nullopt, std::nullopt, dtype);
+  builder_->BeginFor(lane.value, zero, lane_bound, one, {}, {dst_tile});
+  auto dst_value = builder_->TilePick(NewValueName(), dst_tile,
+                                      {lane, dst_lanes[0]}, scalar_type, dtype);
+  auto src_value = builder_->TilePick(NewValueName(), src_tile,
+                                      {lane, src_lanes[0]}, scalar_type, dtype);
+  const auto flavor = GetArithmeticFlavor(dtype);
+  if (scale.defined()) {
+    src_value =
+        builder_->Binary(NewValueName(), BinaryOp::kMul, flavor,
+                         scale_first ? factor : src_value,
+                         scale_first ? src_value : factor, scalar_type, dtype);
+  }
+  auto sum = builder_->Binary(NewValueName(), BinaryOp::kAdd, flavor, dst_value,
+                              src_value, scalar_type, dtype);
+  auto updated = builder_->TileSet(NewValueName(), sum, dst_tile,
+                                   {lane, dst_lanes[0]}, tile_type, dtype);
+  builder_->BindValueAlias(dst_tile.value, updated);
+  builder_->EndFor();
+  builder_->TileStore(dst_tile, dst_view, std::nullopt);
+  if (trailing_sync.defined()) {
+    // Each row used to write RSRAM. Only the group store needs that wait now.
+    MarkVisitedNodeType(op->body->GetTypeKey());
+    VisitStmtTracked(trailing_sync);
+  }
+  builder_->EndFor();
+  return true;
+}
+
 void CodeGenTileLangSunMMIO::EmitWhile(const tir::WhileNode *op) {
   std::vector<SunMMIOValue> local_live_out_values =
       CollectLocalVarLiveOutValues(op->body);
+  AppendDistCaptureLiveOut(op, &local_live_out_values);
   builder_->BeginWhile(local_live_out_values);
   SunMMIOValue cond = EnsureType(
       EvalExpr(op->condition),
@@ -1829,8 +2121,20 @@ void CodeGenTileLangSunMMIO::VisitStmt_(const tir::BufferRealizeNode *op) {
 }
 
 void CodeGenTileLangSunMMIO::VisitStmt_(const tir::AssertStmtNode *op) {
-  UnsupportedStmt(
-      op, "NPU-IR SUVM kernel input does not support runtime assertions");
+  if (!is_dist_kernel_) {
+    UnsupportedStmt(
+        op, "NPU-IR SUVM kernel input does not support runtime assertions");
+  }
+  SunMMIOValue cond = EnsureType(
+      EvalExpr(op->condition),
+      SunMMIOType{SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}},
+      DataType::Bool());
+  SunMMIOValue msg = EvalExpr(op->message);
+  std::string text = msg.value.empty() ? "\"assertion failed\"" : msg.value;
+  builder_->CheckCondition(cond, text);
+  integer_constraints_.push_back(op->condition);
+  VisitStmtTracked(op->body);
+  integer_constraints_.pop_back();
 }
 
 void CodeGenTileLangSunMMIO::VisitStmt_(const tir::EvaluateNode *op) {
@@ -2093,6 +2397,61 @@ CodeGenTileLangSunMMIO::EmitLoad(const tir::Buffer &buffer,
                         binding.buffer_type, dtype, MapType(dtype));
 }
 
+std::pair<std::vector<SunMMIOValue>, std::vector<SunMMIOValue>>
+CodeGenTileLangSunMMIO::EmitScalarTileIndices(
+    const ffi::Array<PrimExpr> &indices, const std::vector<int64_t> &dims,
+    const std::vector<int64_t> &shape) {
+  std::vector<SunMMIOValue> partitions, lanes(dims.size());
+  for (size_t dim = 0; dim < indices.size(); ++dim) {
+    // Evaluate the original index before widening; a narrowing cast is part of
+    // its runtime value. Partition and lane consume this same SSA value.
+    auto value = EvalExpr(indices[dim]);
+    auto found = std::find(dims.begin(), dims.end(), dim);
+    if (found == dims.end()) {
+      partitions.push_back(EnsureIndex(value));
+      continue;
+    }
+    size_t axis = found - dims.begin();
+    if (auto literal = tl::FiniteWidthInteger::Literal(indices[dim]);
+        literal && *literal >= 0 && *literal <= INT64_MAX) {
+      partitions.push_back(
+          EmitConstIndex(static_cast<int64_t>(*literal / shape[axis])));
+      lanes[axis] =
+          EmitConstIndex(static_cast<int64_t>(*literal % shape[axis]));
+      continue;
+    }
+    auto dtype = value.dtype.is_uint() ? DataType::UInt(64) : DataType::Int(64);
+    value = EmitCast(value, dtype);
+    auto width = builder_->ConstantInt(NewValueName(), shape[axis],
+                                       MapType(dtype), dtype);
+    auto flavor = GetArithmeticFlavor(dtype);
+    auto q = builder_->Binary(NewValueName(), BinaryOp::kDiv, flavor, value,
+                              width, MapType(dtype), dtype);
+    auto r = builder_->Binary(NewValueName(), BinaryOp::kMod, flavor, value,
+                              width, MapType(dtype), dtype);
+    if (dtype.is_int()) {
+      auto zero =
+          builder_->ConstantInt(NewValueName(), 0, MapType(dtype), dtype);
+      auto negative =
+          builder_->Compare(NewValueName(), CompareOp::kLT,
+                            CompareDomain::kSignedInt, r, zero, MapType(dtype));
+      auto one =
+          builder_->ConstantInt(NewValueName(), 1, MapType(dtype), dtype);
+      auto adjust = builder_->Select(NewValueName(), negative, one, zero,
+                                     MapType(dtype), dtype);
+      q = builder_->Binary(NewValueName(), BinaryOp::kSub, flavor, q, adjust,
+                           MapType(dtype), dtype);
+      auto correction = builder_->Select(NewValueName(), negative, width, zero,
+                                         MapType(dtype), dtype);
+      r = builder_->Binary(NewValueName(), BinaryOp::kAdd, flavor, r,
+                           correction, MapType(dtype), dtype);
+    }
+    partitions.push_back(EnsureIndex(q));
+    lanes[axis] = EnsureIndex(r);
+  }
+  return {partitions, lanes};
+}
+
 SunMMIOValue
 CodeGenTileLangSunMMIO::EmitScalarTilePick(const tir::BufferLoadNode *op) {
   const tir::Buffer &buffer = op->buffer;
@@ -2139,8 +2498,15 @@ CodeGenTileLangSunMMIO::EmitScalarTilePick(const tir::BufferLoadNode *op) {
   const tl::SunmmioTileProcessorConfig tile_processor_config =
       tl::GetSunmmioTileProcessorConfig(target_);
   std::string plan_failure;
-  std::optional<ScalarTileAccessPlan> plan = PlanScalarTileAccess(
-      buffer, indices, dtype, layout, tile_processor_config, &plan_failure);
+  std::optional<tl::SunmmioScalarTileAccessPlan> plan;
+  if (flat_scalar_buffers_.count(buffer->data.get())) {
+    int64_t block = tl::GetSunmmioRsramAlignmentElems(
+        tile_processor_config.rsram_align_bytes, dtype);
+    plan = tl::SunmmioScalarTileAccessPlan{{block}, {0}};
+  } else {
+    plan = tl::PlanSunmmioScalarTileAccess(
+        buffer, indices, dtype, layout, tile_processor_config, &plan_failure);
+  }
   if (!plan.has_value()) {
     UnsupportedExpr(op, "Sunmmio scalar BufferLoad cannot infer a legal "
                         "tile.pick view: " +
@@ -2150,16 +2516,8 @@ CodeGenTileLangSunMMIO::EmitScalarTilePick(const tir::BufferLoadNode *op) {
     MarkVisitedExprTree(indices[dim]);
   }
 
-  std::vector<SunMMIOValue> partition_indices;
-  partition_indices.reserve(plan->partition_indices.size());
-  for (const PrimExpr &idx : plan->partition_indices) {
-    partition_indices.push_back(EnsureIndex(EvalExpr(idx)));
-  }
-  std::vector<SunMMIOValue> local_indices;
-  local_indices.reserve(plan->local_indices.size());
-  for (const PrimExpr &idx : plan->local_indices) {
-    local_indices.push_back(EnsureIndex(EvalExpr(idx)));
-  }
+  auto [partition_indices, local_indices] =
+      EmitScalarTileIndices(indices, plan->tiled_dims, plan->tile_shape);
 
   SunMMIOValue memtensor{dtype, binding.handle, binding.buffer_type};
   SunMMIOType tile_view_type = MakeTileTypeForShape(
@@ -2213,8 +2571,9 @@ void CodeGenTileLangSunMMIO::EmitScalarTileSet(const tir::BufferStoreNode *op) {
   const tl::SunmmioTileProcessorConfig tile_processor_config =
       tl::GetSunmmioTileProcessorConfig(target_);
   std::string plan_failure;
-  std::optional<ScalarTileAccessPlan> plan = PlanScalarTileAccess(
-      buffer, indices, dtype, layout, tile_processor_config, &plan_failure);
+  std::optional<tl::SunmmioScalarTileAccessPlan> plan =
+      tl::PlanSunmmioScalarTileAccess(buffer, indices, dtype, layout,
+                                      tile_processor_config, &plan_failure);
   if (!plan.has_value()) {
     UnsupportedStmt(op, "Sunmmio scalar BufferStore cannot infer a legal "
                         "tile.set view: " +
@@ -2224,16 +2583,8 @@ void CodeGenTileLangSunMMIO::EmitScalarTileSet(const tir::BufferStoreNode *op) {
     MarkVisitedExprTree(indices[dim]);
   }
 
-  std::vector<SunMMIOValue> partition_indices;
-  partition_indices.reserve(plan->partition_indices.size());
-  for (const PrimExpr &idx : plan->partition_indices) {
-    partition_indices.push_back(EnsureIndex(EvalExpr(idx)));
-  }
-  std::vector<SunMMIOValue> local_indices;
-  local_indices.reserve(plan->local_indices.size());
-  for (const PrimExpr &idx : plan->local_indices) {
-    local_indices.push_back(EnsureIndex(EvalExpr(idx)));
-  }
+  auto [partition_indices, local_indices] =
+      EmitScalarTileIndices(indices, plan->tiled_dims, plan->tile_shape);
 
   SunMMIOValue memtensor{dtype, binding.handle, binding.buffer_type};
   SunMMIOType tile_view_type = MakeTileTypeForShape(
@@ -2373,6 +2724,13 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitBinary(const char *op_name,
   b = EnsureType(b, result_type, dtype);
   std::string out = NewValueName();
   const std::string op(op_name);
+  ICHECK((op != "floordiv" && op != "floormod") || dtype.is_int() ||
+         dtype.is_uint())
+      << "SunMMIO floor arithmetic requires integer operands";
+  if ((op == "floordiv" || op == "floormod") && dtype.is_int()) {
+    ICHECK(result_type.kind == SunMMIOType::Kind::kScalar)
+        << "SunMMIO signed floor arithmetic requires scalar integers";
+  }
   BinaryOp bin_op;
   if (op == "add")
     bin_op = BinaryOp::kAdd;
@@ -2832,8 +3190,8 @@ const char *CodeGenTileLangSunMMIO::CallBucketName(CallBucket bucket) const {
 
 SunMMIOValue CodeGenTileLangSunMMIO::EmitRegionCall(
     const tvm::PrimExpr &region_expr, int64_t byte_offset,
-    bool use_layout_covered_shape, bool preserve_region_rank, bool allow_rank3,
-    bool exact_device_lib_region) {
+    const char *copy_operand, bool use_layout_covered_shape,
+    bool preserve_region_rank, bool allow_rank3, bool exact_device_lib_region) {
   BufferRegion region = NormalizeRegionTracked(region_expr);
   const BufferBinding &binding = LookupBuffer(region->buffer);
   std::vector<int64_t> effective_extents;
@@ -2919,17 +3277,24 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitRegionCall(
   std::vector<int64_t> extents;
   mins.reserve(region->region.size());
   extents.reserve(region->region.size());
-  arith::Analyzer analyzer;
   for (size_t dim = 0; dim < region->region.size(); ++dim) {
     const Range &range = region->region[dim];
     const auto *extent_imm = range->extent.as<IntImmNode>();
     ICHECK(extent_imm) << "tl.tileop.region extent must be IntImm";
-    MarkVisitedExprRoot(range->extent);
     int64_t extent = use_layout_covered_shape
                          ? effective_extents[dim]
                          : static_cast<int64_t>(extent_imm->value);
+    if (copy_operand) {
+      ICHECK_GT(extent, 0) << "Sunmmio copy " << copy_operand << " buffer "
+                           << region->buffer->name
+                           << " has non-positive region extent at dim "
+                           << extents.size();
+    }
+    MarkVisitedExprRoot(range->extent);
     if (exact_device_lib_region) {
       ICHECK_GT(extent, 0);
+      arith::Analyzer analyzer;
+      BindIntegerContext(&analyzer);
       ICHECK(analyzer.CanProve(floormod(range->min, Integer(extent)) == 0))
           << "Device library region offset must be a multiple of its extent "
           << "at dimension " << dim << ": offset=" << range->min
@@ -2937,10 +3302,18 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitRegionCall(
           << "; this slice cannot be represented exactly by a partitioned view";
     }
     extents.push_back(extent);
-    PrimExpr min = floordiv(range->min, Integer(extent));
-    min = analyzer.Simplify(min);
-    MarkVisitedExprTree(range->min);
-    mins.push_back(EvalExpr(min));
+    if (copy_operand) {
+      // CopyRegionAlignmentVerifier proves these offsets in their full
+      // lexical context before codegen. Use the same canonical quotient for
+      // implicitly and explicitly aligned copy expressions.
+      arith::Analyzer analyzer;
+      PrimExpr index =
+          floordiv(range->min, make_const(range->min.dtype(), extent));
+      MarkVisitedExprTree(range->min);
+      mins.push_back(EvalExpr(analyzer.Simplify(index)));
+    } else {
+      mins.push_back(EmitRegionPartitionIndex(range->min, extent));
+    }
   }
   SunMMIOType ret_ty = MapType(region_expr.dtype());
   std::string result_name = region_expr.dtype().is_void() ? "" : NewValueName();
@@ -2988,16 +3361,36 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
   if (op->annotations.count(tl::kSunmmioCloseMcast) != 0) {
     attrs[SunMMIOCallAttrKey::kCloseMcast] = true;
   }
-  if (callee == "tir.if_then_else") {
+  if (op->op.same_as(tl::sunmmio_tile_integer_cast()) ||
+      tl::FiniteWidthInteger::IsIntegerSignReinterpret(op)) {
+    return EmitCast(EvalExpr(op->args[0]), op->dtype);
+  }
+  if (callee == "tir.large_uint_imm") {
+    auto value =
+        tl::FiniteWidthInteger::Literal(tvm::ffi::GetRef<PrimExpr>(op));
+    ICHECK(value && op->dtype == DataType::UInt(64))
+        << "Invalid large_uint_imm literal";
+    return builder_->ConstantInt(
+        NewValueName(), static_cast<int64_t>(static_cast<uint64_t>(*value)),
+        MapType(op->dtype), op->dtype);
+  } else if (callee.rfind("tl.dist_", 0) == 0) {
+    return EmitDistCall(op);
+  } else if (callee == "tir.if_then_else") {
     ICHECK_EQ(op->args.size(), 3U) << "tir.if_then_else expects 3 arguments";
     SunMMIOType bool_ty{SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
     SunMMIOValue cond =
         EnsureType(EvalExpr(op->args[0]), bool_ty, DataType::Bool());
-    SunMMIOValue tv = EvalExpr(op->args[1]);
-    SunMMIOValue fv = EvalExpr(op->args[2]);
-    fv = EnsureType(fv, tv.type, tv.dtype);
     DataType dtype = CanonicalizeSuvmDType(op->dtype);
-    return builder_->Select(NewValueName(), cond, tv, fv, tv.type, dtype);
+    SunMMIOValue result{dtype, NewValueName(), MapType(dtype)};
+    // Unlike Select, if_then_else must not evaluate the unselected operand.
+    builder_->BeginIf(cond, {result});
+    builder_->BindValueAlias(
+        result.value, EnsureType(EvalExpr(op->args[1]), result.type, dtype));
+    builder_->BeginElse();
+    builder_->BindValueAlias(
+        result.value, EnsureType(EvalExpr(op->args[2]), result.type, dtype));
+    builder_->EndIf();
+    return result;
   } else if (callee == "tl.sunmmio_slide_region" ||
              callee == "tl.sunmmio_pack_even" ||
              callee == "tl.sunmmio_pack_odd" ||
@@ -3127,6 +3520,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
       PrimExpr stride = Integer(1);
       for (size_t i = type.layout_hstride.size() - row_modes;
            i < type.layout_hstride.size(); ++i) {
+        // Once the inner modes cover the row, outer coordinates stay zero.
+        if (analyzer.CanProve(stride >= row->extent))
+          break;
         ICHECK(analyzer.CanProveEqual(type.layout_hstride[i], stride) ||
                analyzer.CanProveEqual(type.layout_hshape[i], 1))
             << "Sunmmio cumsum requires a contiguous row";
@@ -3204,6 +3600,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
         }
       }
       operands.push_back(EmitRegionCall(op->args[i], /*byte_offset=*/0,
+                                        /*copy_operand=*/nullptr,
                                         /*use_layout_covered_shape=*/false,
                                         /*preserve_region_rank=*/true,
                                         /*allow_rank3=*/false,
@@ -3288,8 +3685,8 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     ICHECK(TryConsumeSunmmioOdmaUnit(op->args[3], &attrs))
         << "tl.dma_copy expects fourth argument to be tl.odma_unit";
 
-    operands.push_back(EmitRegionCall(op->args[0], src_offset_byte));
-    operands.push_back(EmitRegionCall(op->args[1]));
+    operands.push_back(EmitRegionCall(op->args[0], src_offset_byte, "source"));
+    operands.push_back(EmitRegionCall(op->args[1], 0, "destination"));
   } else if (callee == "tl.sunmmio_layout_transform") {
     ICHECK_EQ(op->args.size(), 3)
         << "tl.sunmmio_layout_transform expects src region, dst region, and "
@@ -3345,11 +3742,11 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
 
     operands.reserve(2);
     operands.push_back(
-        EmitRegionCall(op->args[0], /*byte_offset=*/0,
+        EmitRegionCall(op->args[0], /*byte_offset=*/0, "source",
                        /*use_layout_covered_shape=*/is_unit_axis_2d_transform,
                        /*preserve_region_rank=*/is_unit_axis_2d_transform));
     operands.push_back(
-        EmitRegionCall(op->args[1], /*byte_offset=*/0,
+        EmitRegionCall(op->args[1], /*byte_offset=*/0, "destination",
                        /*use_layout_covered_shape=*/is_unit_axis_2d_transform,
                        /*preserve_region_rank=*/is_unit_axis_2d_transform));
 
@@ -3442,10 +3839,12 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     operands.reserve(5);
     operands.push_back(
         EmitRegionCall(op->args[tl::kBroadcastArgSrc], src_offset_byte,
+                       /*copy_operand=*/nullptr,
                        /*use_layout_covered_shape=*/false,
                        /*preserve_region_rank=*/false, allow_rank3));
     operands.push_back(
         EmitRegionCall(op->args[tl::kBroadcastArgDst], /*byte_offset=*/0,
+                       /*copy_operand=*/nullptr,
                        /*use_layout_covered_shape=*/false,
                        /*preserve_region_rank=*/false, allow_rank3));
     operands.push_back(EvalExpr(op->args[tl::kBroadcastArgSendMask]));
@@ -3498,9 +3897,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
     attrs[SunMMIOCallAttrKey::kDirection] =
         std::string(direction == 0 ? "row" : "col");
   } else if (callee == "tl.mma_sunmmio") {
-    ICHECK_EQ(op->args.size(), 7) << "tl.mma_sunmmio expects A/B/C regions, "
-                                     "three flag operands, and "
-                                     "acc_offset_byte";
+    bool has_final_out = tl::MmaSunmmioHasFinalOut(op);
     auto parse_bool_arg = [&](const PrimExpr &arg,
                               const char *arg_name) -> bool {
       const auto *imm = arg.as<IntImmNode>();
@@ -3508,23 +3905,28 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
       ICHECK(imm->dtype.is_bool()) << arg_name << " must have bool dtype";
       return imm->value != 0;
     };
-
-    const auto *acc_offset_imm = op->args[6].as<IntImmNode>();
-    ICHECK(acc_offset_imm)
-        << "tl.mma_sunmmio acc_offset_byte must be a constant IntImm";
-    int64_t acc_offset_byte = static_cast<int64_t>(acc_offset_imm->value);
-    ICHECK_GE(acc_offset_byte, 0)
-        << "tl.mma_sunmmio acc_offset_byte must be non-negative";
-    MarkVisitedNodeType(acc_offset_imm->GetTypeKey());
+    auto parse_byte_offset = [&](const PrimExpr &arg, const char *name) {
+      const auto *imm = arg.as<IntImmNode>();
+      ICHECK(imm) << "tl.mma_sunmmio " << name << " must be a constant IntImm";
+      int64_t offset = static_cast<int64_t>(imm->value);
+      ICHECK_GE(offset, 0) << "tl.mma_sunmmio " << name
+                           << " must be non-negative";
+      MarkVisitedNodeType(imm->GetTypeKey());
+      return offset;
+    };
+    int64_t acc_offset_byte = parse_byte_offset(op->args[6], "acc_offset_byte");
 
     operands.reserve(4);
     operands.push_back(EmitRegionCall(op->args[0], /*byte_offset=*/0,
+                                      /*copy_operand=*/nullptr,
                                       /*use_layout_covered_shape=*/false,
                                       /*preserve_region_rank=*/true));
     operands.push_back(EmitRegionCall(op->args[1], /*byte_offset=*/0,
+                                      /*copy_operand=*/nullptr,
                                       /*use_layout_covered_shape=*/false,
                                       /*preserve_region_rank=*/true));
     operands.push_back(EmitRegionCall(op->args[2], acc_offset_byte,
+                                      /*copy_operand=*/nullptr,
                                       /*use_layout_covered_shape=*/false,
                                       /*preserve_region_rank=*/true));
 
@@ -3539,6 +3941,57 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
         parse_bool_arg(op->args[3], "tl.mma_sunmmio transA");
     attrs[SunMMIOCallAttrKey::kTransB] =
         parse_bool_arg(op->args[4], "tl.mma_sunmmio transB");
+
+    if (has_final_out) {
+      const PrimExpr &out_region = op->args[tl::kMmaSunmmioArgFinalOut];
+      const PrimExpr &write_final_out =
+          op->args[tl::kMmaSunmmioArgWriteFinalOut];
+      ICHECK(write_final_out.dtype().is_bool() &&
+             write_final_out.dtype().is_scalar())
+          << "tl.mma_sunmmio write_final_out must have scalar bool dtype";
+      int64_t final_out_offset_byte = parse_byte_offset(
+          op->args[tl::kMmaSunmmioArgFinalOutOffset], "final_out_offset_byte");
+      MarkVisitedExprTree(write_final_out);
+      PrimExpr condition = analyzer.Simplify(write_final_out);
+      const auto *write_imm = condition.as<IntImmNode>();
+      if (write_imm && write_imm->value == 0) {
+        MarkVisitedExprTree(out_region);
+      } else {
+        DataType ret_dtype = CanonicalizeSuvmDType(op->dtype);
+        SunMMIOType ret_ty = MapType(ret_dtype);
+        auto emit_dispatch = [&](const std::vector<SunMMIOValue> &args) {
+          return builder_->Call(op->dtype.is_void() ? "" : NewValueName(),
+                                callee, args, attrs, CallBucketName(bucket),
+                                ret_dtype, ret_ty);
+        };
+        auto emit_final_dispatch = [&]() {
+          std::vector<SunMMIOValue> final_operands = operands;
+          final_operands[2] = EmitRegionCall(out_region, final_out_offset_byte,
+                                             /*copy_operand=*/nullptr,
+                                             /*use_layout_covered_shape=*/false,
+                                             /*preserve_region_rank=*/true);
+          const auto *accumulate_imm = accumulate.as<IntImmNode>();
+          if (!accumulate_imm || accumulate_imm->value != 0) {
+            final_operands.push_back(operands[2]);
+          }
+          return emit_dispatch(final_operands);
+        };
+        if (write_imm) {
+          return emit_final_dispatch();
+        }
+
+        // Keep one MMA visible to the TIR scheduler. The two SUVM branches
+        // can use different store tile types and merge their pending TC work.
+        SunMMIOValue cond =
+            EnsureType(EvalExpr(condition), bool_ty, DataType::Bool());
+        builder_->BeginIf(cond, {});
+        SunMMIOValue result = emit_final_dispatch();
+        builder_->BeginElse();
+        emit_dispatch(operands);
+        builder_->EndIf();
+        return result;
+      }
+    }
 
   } else {
     for (int i = 0, e = static_cast<int>(op->args.size()); i < e; ++i) {

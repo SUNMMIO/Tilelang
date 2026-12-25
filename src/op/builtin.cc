@@ -40,6 +40,9 @@ TVM_REGISTER_PASS_CONFIG_OPTION(kLayoutVisualizationFormats, String);
 TVM_REGISTER_PASS_CONFIG_OPTION(kSunmmioPipelineMode, String);
 TVM_REGISTER_PASS_CONFIG_OPTION(kSunmmioGemmTwoCommunications, Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION(kSunmmioFaster, Integer);
+TVM_REGISTER_PASS_CONFIG_OPTION(kSunmmioCostModel, String);
+TVM_REGISTER_PASS_CONFIG_OPTION(kSunmmioCostModelFallback, Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION(kSunmmioCostModelStrict, Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION(kSunmmioILPStageShrink, Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION(kSunmmioILPMultiversionLifetimePruning, Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION(kSunmmioILPModelVCBlockingIssue, Bool);
@@ -64,6 +67,11 @@ DataType cuTensorMapType() { return DataType::UInt(8, 128); }
 // Pointer access metadata op (frontend-only, lowered later).
 TIR_DEFINE_TL_BUILTIN(access_ptr)
     .set_num_inputs(3)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kPure));
+
+TIR_DEFINE_TL_BUILTIN(sunmmio_tile_integer_cast)
+    .set_num_inputs(1)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kPure));
 

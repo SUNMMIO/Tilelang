@@ -20,8 +20,11 @@
 #include "../target/sunmmio/hardware_types.h"
 #include "../target/sunmmio_utils.h"
 #include "common/mx_view.h"
+#include "sunmmio_pipeline_planning/final_out.h"
+#include "sunmmio_pipeline_planning/mx_pipeline.h"
 #include "sunmmio_pipeline_planning/pipeline_diagnostic.h"
 #include "sunmmio_pipeline_planning/resource_types_for_ilp.h"
+#include "sunmmio_pipeline_planning/scalar_pipeline.h"
 #include "sunmmio_pipeline_planning/stmt_read_write_collector.h"
 
 #include <algorithm>
@@ -132,18 +135,26 @@ public:
 
   // Pre-calculated delay (to be injected by CostModel)
   float delay{0.0f};
+  CostEstimate cost_estimate;
 
   PipelineInstruction(int id, int iter, Stmt stmt)
       : id(id), iter(iter), stmt(stmt),
         name(std::to_string(iter) + "-" + std::to_string(id)) {}
 
-  void ExtractRegions(StmtReadWriteCollector &stmt_rw_collector) {
+  void ExtractRegions(StmtReadWriteCollector &stmt_rw_collector,
+                      const MXPipelineAccesses &mx_accesses) {
     stmt_rw_collector.clear();
     stmt_rw_collector.traverse_stmt(stmt);
-    reads.assign(stmt_rw_collector.read_buffer_regions_.begin(),
-                 stmt_rw_collector.read_buffer_regions_.end());
-    writes.assign(stmt_rw_collector.write_buffer_regions_.begin(),
-                  stmt_rw_collector.write_buffer_regions_.end());
+    auto append = [&](const auto &source, auto *destination) {
+      for (const BufferRegion &region : source) {
+        if (!mx_accesses.Owns(region->buffer))
+          destination->push_back(region);
+      }
+    };
+    append(stmt_rw_collector.read_buffer_regions_, &reads);
+    append(stmt_rw_collector.write_buffer_regions_, &writes);
+    for (const auto &access : mx_accesses.Collect(stmt))
+      (access.write ? writes : reads).push_back(access.region);
   }
 
   bool operator==(const PipelineInstruction &other) const {
@@ -311,6 +322,7 @@ struct TemplateOrderEdge {
   int source_instruction_id{-1};
   int target_instruction_id{-1};
   int distance{0};
+  bool scalar_storage{false};
 };
 
 enum class SemanticDependencyKind { kRAW, kWAR, kWAW };
@@ -361,9 +373,7 @@ struct LocalDDG {
   std::vector<TemplateOrderEdge> ordering_edges;
   std::vector<SemanticDependencyEdge> semantic_edges;
   std::vector<std::vector<int>> forward_predecessors;
-  std::vector<std::vector<int>> forward_successors;
   std::vector<std::vector<int>> backward_predecessors;
-  std::vector<std::vector<int>> backward_successors;
   std::unordered_map<const BufferNode *, BufferAccessInfo> buffer_access_infos;
   std::vector<const BufferNode *> buffer_order;
 };
@@ -468,9 +478,7 @@ public:
     const int instruction_count =
         static_cast<int>(single_iteration_instructions.size());
     ddg.forward_predecessors.resize(instruction_count);
-    ddg.forward_successors.resize(instruction_count);
     ddg.backward_predecessors.resize(instruction_count);
-    ddg.backward_successors.resize(instruction_count);
 
     for (int instruction_index = 0; instruction_index < instruction_count;
          ++instruction_index) {
@@ -581,10 +589,8 @@ public:
         ddg.edges.push_back({producer_index, reader_index, buffer, distance});
         if (distance == 0) {
           ddg.forward_predecessors[reader_index].push_back(producer_index);
-          ddg.forward_successors[producer_index].push_back(reader_index);
         } else {
           ddg.backward_predecessors[reader_index].push_back(producer_index);
-          ddg.backward_successors[producer_index].push_back(reader_index);
         }
       }
     }
@@ -709,36 +715,162 @@ ValidateLocalDDG(const std::vector<PipelineInstruction> &instructions,
   return true;
 }
 
-static void MaybeWriteGreedyGraphJson(
+static void WriteGreedyGraphJson(
+    const std::string &path,
     const std::vector<PipelineInstruction> &instructions, const LocalDDG &ddg,
-    const std::unordered_set<const BufferNode *> &versioned_buffers) {
-  const char *path = std::getenv("TL_SUNMMIO_PIPELINE_GRAPH_JSON");
-  if (path == nullptr || path[0] == '\0') {
-    return;
-  }
+    const std::unordered_set<const BufferNode *> &versioned_buffers,
+    const CostModelContext &cost_context) {
   std::ofstream out(path);
   if (!out.is_open()) {
     LOG(WARNING) << "Cannot write pipeline graph JSON to " << path;
     return;
   }
-  out << "{\n  \"mode\": \"greedy\",\n  \"commands\": [\n";
+  bool fallback_used = false;
+  bool solver_scaled = false;
+  int64_t solver_scale_factor = 1;
+  for (const PipelineInstruction &instruction : instructions) {
+    fallback_used = fallback_used || instruction.cost_estimate.used_fallback;
+    solver_scaled = solver_scaled || instruction.cost_estimate.solver_scaled;
+    solver_scale_factor = std::max(
+        solver_scale_factor, instruction.cost_estimate.solver_scale_factor);
+  }
+  auto write_json_string = [&](const std::string &value) {
+    out << '"';
+    for (char c : value) {
+      switch (c) {
+      case '\\':
+        out << "\\\\";
+        break;
+      case '"':
+        out << "\\\"";
+        break;
+      case '\n':
+        out << "\\n";
+        break;
+      case '\r':
+        out << "\\r";
+        break;
+      case '\t':
+        out << "\\t";
+        break;
+      default:
+        out << c;
+        break;
+      }
+    }
+    out << '"';
+  };
+  auto write_cost_estimate = [&](const CostEstimate &estimate) {
+    out << "{";
+    out << "\"status\": ";
+    write_json_string(CostModel::StatusName(estimate.status));
+    out << ", \"profile\": ";
+    write_json_string(std::string(estimate.profile));
+    out << ", \"model_version\": ";
+    write_json_string(std::string(estimate.model_version));
+    out << ", \"latency_source\": ";
+    write_json_string(std::string(estimate.latency_source));
+    out << ", \"fallback_reason\": ";
+    write_json_string(std::string(estimate.fallback_reason));
+    out << ", \"op_kind\": ";
+    write_json_string(std::string(estimate.op_kind));
+    out << ", \"transfer_path\": ";
+    write_json_string(std::string(estimate.transfer_path));
+    out << ", \"src_scope\": ";
+    write_json_string(std::string(estimate.src_scope));
+    out << ", \"dst_scope\": ";
+    write_json_string(std::string(estimate.dst_scope));
+    out << ", \"input_dtype\": ";
+    write_json_string(std::string(estimate.input_dtype));
+    out << ", \"weight_dtype\": ";
+    write_json_string(std::string(estimate.weight_dtype));
+    out << ", \"output_dtype\": ";
+    write_json_string(std::string(estimate.output_dtype));
+    out << ", \"timing_origin\": ";
+    write_json_string(std::string(estimate.timing_origin));
+    out << ", \"timing_end\": ";
+    write_json_string(std::string(estimate.timing_end));
+    out << ", \"latency_cycles\": " << estimate.latency_cycles;
+    out << ", \"issue_start_cycles\": " << estimate.issue_start_cycles;
+    out << ", \"issue_finish_cycles\": " << estimate.issue_finish_cycles;
+    out << ", \"bytes\": " << estimate.bytes;
+    out << ", \"packet_count\": " << estimate.packet_count;
+    out << ", \"descriptor_count\": " << estimate.descriptor_count;
+    out << ", \"descriptor_fetch_cycles\": "
+        << estimate.descriptor_fetch_cycles;
+    out << ", \"command_frontend_cycles\": "
+        << estimate.command_frontend_cycles;
+    out << ", \"path_start_delay\": " << estimate.path_start_delay;
+    out << ", \"endpoint_completion_cycles\": "
+        << estimate.endpoint_completion_cycles;
+    out << ", \"link_completion_cycles\": " << estimate.link_completion_cycles;
+    out << ", \"issue_interval_cycles\": " << estimate.issue_interval_cycles;
+    out << ", \"odma_channel\": " << estimate.odma_channel;
+    out << ", \"odma_channel_mask\": " << estimate.odma_channel_mask;
+    out << ", \"row_size\": " << estimate.row_size;
+    out << ", \"col_size\": " << estimate.col_size;
+    out << ", \"reduction_size\": " << estimate.reduction_size;
+    out << ", \"vector_chunks\": " << estimate.vector_chunks;
+    out << ", \"load_ops\": " << estimate.load_ops;
+    out << ", \"store_ops\": " << estimate.store_ops;
+    out << ", \"arithmetic_ops\": " << estimate.arithmetic_ops;
+    out << ", \"compare_convert_ops\": " << estimate.compare_convert_ops;
+    out << ", \"nonlinear_ops\": " << estimate.nonlinear_ops;
+    out << ", \"reduce_ops\": " << estimate.reduce_ops;
+    out << ", \"galu_ops\": " << estimate.galu_ops;
+    out << ", \"exact_static_submodel\": " << estimate.exact_static_submodel;
+    out << ", \"used_fallback\": " << estimate.used_fallback;
+    out << ", \"solver_scale_factor\": " << estimate.solver_scale_factor;
+    out << ", \"solver_latency_cycles\": " << estimate.solver_latency_cycles;
+    out << ", \"solver_scaled\": " << estimate.solver_scaled;
+    out << ", \"endpoint_timing_modeled\": "
+        << estimate.endpoint_timing_modeled;
+    out << ", \"resource_overlap_modeled\": "
+        << estimate.resource_overlap_modeled;
+    out << ", \"command_frontend_modeled\": "
+        << estimate.command_frontend_modeled;
+    out << ", \"descriptor_plan_modeled\": "
+        << estimate.descriptor_plan_modeled;
+    out << ", \"link_completion_modeled\": "
+        << estimate.link_completion_modeled;
+    out << "}";
+  };
+
+  out << std::boolalpha;
+  out << "{\n  \"mode\": \"greedy\",\n";
+  out << "  \"cost_model\": {\"profile\": ";
+  write_json_string(CostModel::ProfileName(cost_context.options.profile));
+  out << ", \"strict_calibration\": "
+      << cost_context.options.strict_calibration;
+  out << ", \"solver_scale_factor\": " << solver_scale_factor;
+  out << ", \"solver_scaled\": " << solver_scaled;
+  out << ", \"latency_gcd\": 1";
+  out << ", \"auto_faster_selected\": false";
+  out << ", \"planner_fallback\": false";
+  out << ", \"fallback_used\": " << fallback_used;
+  out << "},\n  \"commands\": [\n";
   for (size_t i = 0; i < instructions.size(); ++i) {
     const PipelineInstruction &instruction = instructions[i];
     out << "    {\"id\": " << instruction.id
         << ", \"iteration_offset\": 0, \"hardware\": "
         << static_cast<int>(instruction.device_type)
         << ", \"resource\": " << instruction.execution_resource
-        << ", \"reads\": [";
+        << ", \"static_model_cycles\": "
+        << instruction.cost_estimate.latency_cycles
+        << ", \"planned_duration_cycles\": "
+        << instruction.cost_estimate.latency_cycles << ", \"cost_estimate\": ";
+    write_cost_estimate(instruction.cost_estimate);
+    out << ", \"reads\": [";
     for (size_t j = 0; j < instruction.reads.size(); ++j) {
       if (j != 0)
         out << ", ";
-      out << "\"" << instruction.reads[j]->buffer->name << "\"";
+      write_json_string(instruction.reads[j]->buffer->name);
     }
     out << "], \"writes\": [";
     for (size_t j = 0; j < instruction.writes.size(); ++j) {
       if (j != 0)
         out << ", ";
-      out << "\"" << instruction.writes[j]->buffer->name << "\"";
+      write_json_string(instruction.writes[j]->buffer->name);
     }
     out << "]}" << (i + 1 == instructions.size() ? "\n" : ",\n");
   }
@@ -756,8 +888,9 @@ static void MaybeWriteGreedyGraphJson(
     out << "    {\"source\": " << edge.source_instruction_id
         << ", \"target\": " << edge.target_instruction_id
         << ", \"buffer\": null, \"distance\": " << edge.distance
-        << ", \"kind\": \"collective_order\"}"
-        << (++edge_index == edge_count ? "\n" : ",\n");
+        << ", \"kind\": \""
+        << (edge.scalar_storage ? "scalar_storage" : "collective_order")
+        << "\"}" << (++edge_index == edge_count ? "\n" : ",\n");
   }
   out << "  ],\n  \"buffers\": [\n";
   for (size_t i = 0; i < ddg.buffer_order.size(); ++i) {
@@ -779,6 +912,18 @@ static void MaybeWriteGreedyGraphJson(
         << "\"}" << (i + 1 == ddg.buffer_order.size() ? "\n" : ",\n");
   }
   out << "  ]\n}\n";
+}
+
+static void MaybeWriteGreedyGraphJson(
+    const std::vector<PipelineInstruction> &instructions, const LocalDDG &ddg,
+    const std::unordered_set<const BufferNode *> &versioned_buffers,
+    const CostModelContext &cost_context) {
+  const char *path = std::getenv("TL_SUNMMIO_PIPELINE_GRAPH_JSON");
+  if (path == nullptr || path[0] == '\0') {
+    return;
+  }
+  WriteGreedyGraphJson(path, instructions, ddg, versioned_buffers,
+                       cost_context);
 }
 
 static bool
@@ -820,12 +965,40 @@ VerifyGreedySchedule(const std::vector<PipelineInstruction> &expected_prologue,
          VerifyScheduledWindow(expected_epilogue, epilogue, command_count);
 }
 
-static bool VerifyDynamicLogicalCoverage(
-    int extent, int iterations, int command_count,
-    const std::vector<PipelineInstruction> &prologue,
-    const std::vector<PipelineInstruction> &body,
-    const std::map<int, std::vector<PipelineInstruction>> &epilogues) {
+static std::vector<std::vector<int>>
+SameIterationStoragePredecessors(const LocalDDG &ddg,
+                                 const MXPipelineAccesses &mx_accesses) {
+  std::vector<std::vector<int>> predecessors(ddg.forward_predecessors.size());
+  for (const auto &edge : ddg.semantic_edges) {
+    if (edge.distance == 0 &&
+        mx_accesses.IsField(ffi::GetRef<Buffer>(edge.buffer))) {
+      predecessors[edge.target_instruction_id].push_back(
+          edge.source_instruction_id);
+    }
+  }
+  for (const auto &edge : ddg.ordering_edges) {
+    if (edge.scalar_storage && edge.distance == 0) {
+      predecessors[edge.target_instruction_id].push_back(
+          edge.source_instruction_id);
+    }
+  }
+  return predecessors;
+}
+
+static bool
+VerifyLogicalSchedule(int extent, int iterations, int command_count,
+                      const std::vector<PipelineInstruction> &prologue,
+                      const std::vector<PipelineInstruction> &body,
+                      const std::vector<PipelineInstruction> &epilogue,
+                      const std::vector<std::vector<int>> &storage_predecessors,
+                      const std::vector<TemplateOrderEdge> &ordering_edges) {
   std::map<std::pair<int, int>, int> counts;
+  std::vector<std::vector<TemplateOrderEdge>> carried_edges(command_count);
+  for (const auto &edge : ordering_edges) {
+    if (edge.scalar_storage && edge.distance > 0) {
+      carried_edges[edge.target_instruction_id].push_back(edge);
+    }
+  }
   auto record = [&](int base, const std::vector<PipelineInstruction> &window,
                     bool predicate_invalid) {
     for (const PipelineInstruction &instruction : window) {
@@ -838,6 +1011,17 @@ static bool VerifyDynamicLogicalCoverage(
           continue;
         return false;
       }
+      for (int predecessor : storage_predecessors[instruction.id]) {
+        if (counts[{logical_iter, predecessor}] != 1)
+          return false;
+      }
+      for (const auto &edge : carried_edges[instruction.id]) {
+        if (logical_iter >= edge.distance &&
+            counts[{logical_iter - edge.distance,
+                    edge.source_instruction_id}] != 1) {
+          return false;
+        }
+      }
       counts[{logical_iter, instruction.id}] += 1;
     }
     return true;
@@ -849,12 +1033,8 @@ static bool VerifyDynamicLogicalCoverage(
     if (!record(group * iterations, body, false))
       return false;
   }
-  int remainder = extent % iterations;
-  auto epilogue_it = epilogues.find(remainder);
-  if (epilogue_it == epilogues.end() ||
-      !record(steady_groups * iterations, epilogue_it->second, true)) {
+  if (!record(steady_groups * iterations, epilogue, true))
     return false;
-  }
   for (int logical_iter = 0; logical_iter < extent; ++logical_iter) {
     for (int command = 0; command < command_count; ++command) {
       if (counts[{logical_iter, command}] != 1)
@@ -871,95 +1051,45 @@ class PrefetchInstructionIdentifier {
 public:
   static std::vector<bool> Identify(
       const std::vector<PipelineInstruction> &single_iteration_instructions,
-      const LocalDDG &local_ddg) {
+      const LocalDDG &local_ddg,
+      const std::vector<std::vector<int>> &storage_predecessors) {
     const int instruction_count =
         static_cast<int>(single_iteration_instructions.size());
     std::vector<bool> is_prefetch_instruction(instruction_count, false);
-    std::deque<int> propagation_queue;
-
-    for (int instruction_index = 0; instruction_index < instruction_count;
-         ++instruction_index) {
-      if (!IsPrefetchSeed(single_iteration_instructions, local_ddg,
-                          instruction_index)) {
+    // Same-iteration dependencies always point forward in template order.
+    // MX views can expose additional WAR/WAW edges through their parent.
+    for (int index = 0; index < instruction_count; ++index) {
+      if (!IsPrefetchValidInstruction(single_iteration_instructions, local_ddg,
+                                      index) ||
+          !local_ddg.backward_predecessors[index].empty()) {
         continue;
       }
-      is_prefetch_instruction[instruction_index] = true;
-      propagation_queue.push_back(instruction_index);
-    }
-
-    while (!propagation_queue.empty()) {
-      const int producer_instruction_index = propagation_queue.front();
-      propagation_queue.pop_front();
-
-      for (int consumer_instruction_index :
-           local_ddg.forward_successors[producer_instruction_index]) {
-        if (is_prefetch_instruction[consumer_instruction_index]) {
-          continue;
-        }
-        if (!CanPropagatePrefetch(single_iteration_instructions, local_ddg,
-                                  is_prefetch_instruction,
-                                  consumer_instruction_index)) {
-          continue;
-        }
-        is_prefetch_instruction[consumer_instruction_index] = true;
-        propagation_queue.push_back(consumer_instruction_index);
+      const auto &raw = local_ddg.forward_predecessors[index];
+      const auto &storage = storage_predecessors[index];
+      auto already_prefetched = [&](int id) {
+        return is_prefetch_instruction[id];
+      };
+      if (!std::all_of(raw.begin(), raw.end(), already_prefetched) ||
+          !std::all_of(storage.begin(), storage.end(), already_prefetched)) {
+        continue;
       }
+      const auto &reads = single_iteration_instructions[index].reads;
+      is_prefetch_instruction[index] =
+          !raw.empty() || !storage.empty() ||
+          std::all_of(reads.begin(), reads.end(), [](const BufferRegion &read) {
+            return IsGlobalBuffer(read->buffer);
+          });
     }
-
     return is_prefetch_instruction;
   }
 
 private:
-  static bool IsPrefetchSeed(
-      const std::vector<PipelineInstruction> &single_iteration_instructions,
-      const LocalDDG &local_ddg, int instruction_index) {
-    const auto &instruction = single_iteration_instructions[instruction_index];
-    if (!IsPrefetchValidInstruction(single_iteration_instructions, local_ddg,
-                                    instruction_index)) {
-      return false;
-    }
-    if (!local_ddg.backward_predecessors[instruction_index].empty()) {
-      return false;
-    }
-    if (!local_ddg.forward_predecessors[instruction_index].empty()) {
-      return false;
-    }
-    for (const BufferRegion &read_region : instruction.reads) {
-      if (!IsGlobalBuffer(read_region->buffer)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  static bool CanPropagatePrefetch(
-      const std::vector<PipelineInstruction> &single_iteration_instructions,
-      const LocalDDG &local_ddg,
-      const std::vector<bool> &is_prefetch_instruction, int instruction_index) {
-    if (!IsPrefetchValidInstruction(single_iteration_instructions, local_ddg,
-                                    instruction_index)) {
-      return false;
-    }
-    if (!local_ddg.backward_predecessors[instruction_index].empty()) {
-      return false;
-    }
-    if (local_ddg.forward_predecessors[instruction_index].empty()) {
-      return false;
-    }
-    for (int producer_instruction_index :
-         local_ddg.forward_predecessors[instruction_index]) {
-      if (!is_prefetch_instruction[producer_instruction_index]) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   static bool IsPrefetchValidInstruction(
       const std::vector<PipelineInstruction> &single_iteration_instructions,
       const LocalDDG &local_ddg, int instruction_index) {
     const auto &instruction = single_iteration_instructions[instruction_index];
-    if (!IsPrefetchCompatibleStmtKind(instruction.stmt)) {
+    if (instruction.stmt.as<BufferStoreNode>() ||
+        !IsPrefetchCompatibleStmtKind(instruction.stmt)) {
       return false;
     }
     if (instruction.writes.empty()) {
@@ -1024,12 +1154,9 @@ private:
 
   static bool IsPrefetchEvaluate(const EvaluateNode &evaluate) {
     auto call = evaluate.value.as<CallNode>();
-    if (!call) {
-      return false;
-    }
-    return call->op.same_as(Op::Get("tl.dma_copy")) ||
-           call->op.same_as(Op::Get("tl.broadcast_")) ||
-           call->op.same_as(Op::Get("tl.sunmmio_layout_transform"));
+    return call &&
+           (call->op.same_as(dma_copy()) || call->op.same_as(broadcast_()) ||
+            call->op.same_as(sunmmio_layout_transform()));
   }
 
   static bool WasBufferReadBeforeInstruction(const LocalDDG &local_ddg,
@@ -1053,7 +1180,8 @@ class MultiversioningIdentifier {
 public:
   static std::unordered_set<const BufferNode *> Identify(
       const std::vector<PipelineInstruction> &single_iteration_instructions,
-      const LocalDDG &local_ddg) {
+      const LocalDDG &local_ddg,
+      const std::unordered_set<const VarNode *> &fixed_storage) {
     std::unordered_set<const BufferNode *> versioned_buffers;
 
     // Step 1: every output buffer of a prefetch instruction is a versioning
@@ -1063,7 +1191,8 @@ public:
         continue;
       }
       for (const BufferRegion &write_region : instruction.writes) {
-        if (IsGlobalBuffer(write_region->buffer)) {
+        if (IsGlobalBuffer(write_region->buffer) ||
+            fixed_storage.count(write_region->buffer->data.get())) {
           continue;
         }
         versioned_buffers.insert(write_region->buffer.get());
@@ -1080,7 +1209,7 @@ public:
           continue;
         }
         const BufferAccessInfo &access_info = access_info_it->second;
-        if (access_info.is_global ||
+        if (access_info.is_global || fixed_storage.count(buffer->data.get()) ||
             access_info.write_instruction_indices.empty()) {
           continue;
         }
@@ -1793,9 +1922,30 @@ public:
   }
 
   SunmmioPipelinePlanner(const PrimFunc &f, bool debug)
-      : stmt_rw_collector_(f), debug_(debug) {}
+      : func_body_(f->body), fixed_final_out_storage_(CollectFinalOutStorage(
+                                 CollectFinalOutMmas(f->body))),
+        scalar_pipeline_(f,
+                         [&](const Stmt &body) {
+                           StmtReadWriteCollector collector(f);
+                           collector.traverse_stmt(body);
+                           PipelineStorageRoots roots;
+                           for (const BufferRegion &write :
+                                collector.write_buffer_regions_) {
+                             roots.insert(write->buffer->data.get());
+                           }
+                           return roots;
+                         }),
+        storage_versioning_(f, /*ilp=*/false), stmt_rw_collector_(f),
+        mx_accesses_(f), cost_context_(CostModel::BuildContext(f)),
+        debug_(debug) {}
 
+  Stmt func_body_;
+  std::unordered_set<const VarNode *> fixed_final_out_storage_;
+  ScalarPipelineAnalysis scalar_pipeline_;
+  PipelineStorageVersioning storage_versioning_;
   StmtReadWriteCollector stmt_rw_collector_;
+  MXPipelineAccesses mx_accesses_;
+  CostModelContext cost_context_;
   bool debug_ = false;
 
   Stmt VisitStmt_(const ForNode *op) final {
@@ -1806,6 +1956,19 @@ public:
     }
     if (num_stages <= 0) {
       return StmtExprMutator::VisitStmt_(op);
+    }
+    if (storage_versioning_.HasUnsupportedAlias(op)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(fallback, "greedy", "planning",
+                                  "unsupported_pipeline_storage_alias");
+    }
+    const ScalarPipelineLoop *scalar = scalar_pipeline_.Find(op);
+    if (scalar && (scalar->error || scalar->single_command)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(fallback, "greedy", "planning",
+                                  scalar->error ? scalar->error
+                                                : "single_command",
+                                  scalar->error != nullptr);
     }
     arith::Analyzer analyzer;
     PrimExpr simplified_extent = analyzer.Simplify(op->extent);
@@ -1824,27 +1987,26 @@ public:
                              "dynamic Greedy currently requires num_stages=2"});
     }
 
-    // 2. Peel off the outer layers to find the true body sequence
-    auto inner_stmt = op->body;
-    while (true) {
-      if (const auto *block = inner_stmt.as<BlockRealizeNode>()) {
-        inner_stmt = block->block->body;
-      } else if (const auto *ite = inner_stmt.as<IfThenElseNode>()) {
-        ICHECK(!ite->else_case.defined()) << "Not supported";
-        inner_stmt = ite->then_case;
-      } else if (const auto *let = inner_stmt.as<LetStmtNode>()) {
-        inner_stmt = let->body;
-      } else {
-        break;
-      }
+    auto final_out_mmas = CollectFinalOutMmas(op->body);
+    auto fixed_storage = CollectFinalOutStorage(final_out_mmas);
+    if (const char *error = CheckFinalOutPipeline(
+            op, func_body_, final_out_mmas, fixed_storage)) {
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      return MakePipelineFallback(
+          fallback, PipelineDiagnostic{false, "greedy", "planning",
+                                       "unsupported_final_out", error});
     }
 
+    Stmt pipeline_body = scalar ? scalar->body : op->body;
+    Stmt inner_stmt = GetPipelineCommandBody(pipeline_body);
     const SeqStmtNode *pipeline_body_seq = inner_stmt.as<SeqStmtNode>();
     if (!pipeline_body_seq) {
-      For sequential = Downcast<For>(StmtExprMutator::VisitStmt_(op));
-      sequential.CopyOnWrite()->annotations.erase("num_stages");
-      return MakePipelineFallback(sequential, "greedy", "planning",
-                                  "non_sequence_body");
+      For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+      fallback.CopyOnWrite()->annotations.erase("num_stages");
+      bool mx = mx_accesses_.Touches(op->body);
+      return MakePipelineFallback(
+          fallback, "greedy", "planning",
+          mx ? "single_command" : "unsupported_statement", !mx);
     }
     ICHECK(op->kind == ForKind::kSerial) << "Pipeline loop must be serial";
     // 3. Stage 1: Build the PipelineInstruction containers
@@ -1852,11 +2014,11 @@ public:
 
     for (size_t i = 0; i < pipeline_body_seq->seq.size(); ++i) {
       const Stmt &stmt = pipeline_body_seq->seq[i];
-      if (!stmt.as<BlockRealizeNode>() && !stmt.as<EvaluateNode>() &&
-          !stmt.as<ForNode>()) {
-        // HardwareMapper intentionally handles hardware commands only. Scalar
-        // bookkeeping stores and conditional command groups must first be
-        // normalized before they can be scheduled safely.
+      bool scalar_store = scalar && stmt.as<BufferStoreNode>();
+      if (!scalar_store && !stmt.as<BlockRealizeNode>() &&
+          !stmt.as<EvaluateNode>() && !stmt.as<ForNode>()) {
+        if (stmt.as<IfThenElseNode>())
+          mx_accesses_.CheckCoverage(op);
         For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
         return MakePipelineFallback(fallback, "greedy", "planning",
                                     "unsupported_statement");
@@ -1867,11 +2029,14 @@ public:
                                     "unsupported_nested_hardware_loop");
       }
       PipelineInstruction instruction(static_cast<int>(i), 0, stmt);
-      instruction.device_type = HardwareMapper::Map(instruction.stmt);
-      instruction.ExtractRegions(stmt_rw_collector_);
+      instruction.device_type =
+          scalar_store ? DeviceType::VectorCore : HardwareMapper::Map(stmt);
+      instruction.ExtractRegions(stmt_rw_collector_, mx_accesses_);
       instruction.execution_resource = GetGreedyExecutionResource(instruction);
+      instruction.cost_estimate = CostModel::Estimate(
+          instruction.device_type, instruction.stmt, cost_context_);
       instruction.delay =
-          CostModel::EstimateDelay(instruction.device_type, instruction.stmt);
+          static_cast<float>(instruction.cost_estimate.latency_cycles);
       single_iteration_instructions.push_back(instruction);
     }
 
@@ -1892,6 +2057,21 @@ public:
 
     // 4. Stage 2.1: Build the local DDG for a single iteration.
     LocalDDG local_ddg = LocalDDGBuilder::Build(single_iteration_instructions);
+    auto single_slot_storage = storage_versioning_.FixedStorage();
+    const auto &scalar_storage = scalar_pipeline_.FixedStorage();
+    single_slot_storage.insert(scalar_storage.begin(), scalar_storage.end());
+    ScalarStorageDependencies scalar_dependencies(single_slot_storage);
+    for (const auto &instruction : single_iteration_instructions) {
+      for (const auto &read : instruction.reads) {
+        scalar_dependencies.Add(instruction.id, read->buffer, false);
+      }
+      for (const auto &write : instruction.writes) {
+        scalar_dependencies.Add(instruction.id, write->buffer, true);
+      }
+    }
+    for (const auto &[source, target, distance] : scalar_dependencies.Edges()) {
+      local_ddg.ordering_edges.push_back({source, target, distance, true});
+    }
     if (!ValidateLocalDDG(single_iteration_instructions, local_ddg)) {
       For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
       return MakePipelineFallback(fallback, "greedy", "graph_validation",
@@ -1915,9 +2095,11 @@ public:
     }
 
     // 5. Stage 2.2: Identify prefetch instructions on the local DDG.
+    auto storage_predecessors =
+        SameIterationStoragePredecessors(local_ddg, mx_accesses_);
     std::vector<bool> is_prefetch_instruction =
-        PrefetchInstructionIdentifier::Identify(single_iteration_instructions,
-                                                local_ddg);
+        PrefetchInstructionIdentifier::Identify(
+            single_iteration_instructions, local_ddg, storage_predecessors);
     for (size_t instruction_index = 0;
          instruction_index < single_iteration_instructions.size();
          ++instruction_index) {
@@ -1945,11 +2127,44 @@ public:
     }
 
     // 6. Stage 2.3: Identify multiversion buffers on the local DDG.
+    single_slot_storage.insert(fixed_final_out_storage_.begin(),
+                               fixed_final_out_storage_.end());
     std::unordered_set<const BufferNode *> versioned_buffers =
         MultiversioningIdentifier::Identify(single_iteration_instructions,
-                                            local_ddg);
+                                            local_ddg, single_slot_storage);
+    for (const BufferNode *buffer : local_ddg.buffer_order) {
+      if (mx_accesses_.IsField(ffi::GetRef<Buffer>(buffer)))
+        versioned_buffers.erase(buffer);
+    }
+    for (const Buffer &field : mx_accesses_.VersionedFields(op))
+      versioned_buffers.insert(field.get());
+    // The expanded windows also need an explicit reuse constraint when the
+    // previous access to the same physical MX field is in another window.
+    for (const BufferNode *buffer : local_ddg.buffer_order) {
+      if (!mx_accesses_.IsField(ffi::GetRef<Buffer>(buffer)))
+        continue;
+      int distance = versioned_buffers.count(buffer) ? 2 : 1;
+      for (auto &edge : local_ddg.semantic_edges) {
+        if (edge.buffer == buffer && edge.distance > 0 &&
+            edge.kind != SemanticDependencyKind::kRAW)
+          edge.distance = distance;
+      }
+      const auto &info = local_ddg.buffer_access_infos.at(buffer);
+      if (info.write_instruction_indices.empty())
+        continue;
+      int first_write = info.write_instruction_indices.front();
+      int last_write = info.write_instruction_indices.back();
+      local_ddg.ordering_edges.push_back({last_write, first_write, distance});
+      if (last_write == first_write)
+        local_ddg.semantic_edges.push_back({last_write, first_write, buffer,
+                                            distance,
+                                            SemanticDependencyKind::kWAW});
+      for (int reader : info.read_instruction_indices) {
+        local_ddg.ordering_edges.push_back({reader, first_write, distance});
+      }
+    }
     MaybeWriteGreedyGraphJson(single_iteration_instructions, local_ddg,
-                              versioned_buffers);
+                              versioned_buffers, cost_context_);
 
     if (debug_) {
       std::cout << "[Pipeline Planner] Identified " << versioned_buffers.size()
@@ -2116,18 +2331,48 @@ public:
       int verification_extent = std::max(4, stage_assembly.iterations * 2 + 2);
       for (int extent_value = 1; extent_value <= verification_extent;
            ++extent_value) {
-        if (!VerifyDynamicLogicalCoverage(
+        const auto &tail = dynamic_epilogue_schedules.at(
+            extent_value % stage_assembly.iterations);
+        if (!VerifyLogicalSchedule(
                 extent_value, stage_assembly.iterations,
                 static_cast<int>(single_iteration_instructions.size()),
-                prologue_schedule, body_schedule, dynamic_epilogue_schedules)) {
+                prologue_schedule, body_schedule, tail, storage_predecessors,
+                local_ddg.ordering_edges)) {
           For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
           return MakePipelineFallback(
-              fallback,
-              PipelineDiagnostic{false, "greedy", "schedule_validation",
-                                 "logical_iteration_out_of_bounds",
-                                 "coverage failed for representative extent " +
-                                     std::to_string(extent_value)});
+              fallback, PipelineDiagnostic{
+                            false, "greedy", "schedule_validation",
+                            "logical_iteration_out_of_bounds",
+                            "coverage or storage dependency check failed for "
+                            "representative extent " +
+                                std::to_string(extent_value)});
         }
+      }
+    }
+
+    if (stage_assembly.epilogue_iterations != -1 &&
+        (std::any_of(storage_predecessors.begin(), storage_predecessors.end(),
+                     [](const auto &preds) { return !preds.empty(); }) ||
+         std::any_of(local_ddg.ordering_edges.begin(),
+                     local_ddg.ordering_edges.end(),
+                     [](const auto &edge) { return edge.scalar_storage; }))) {
+      // For long loops, check both window boundaries and consecutive steady
+      // windows at a representative extent with the same epilogue.
+      int check_extent =
+          2 * stage_assembly.iterations + stage_assembly.epilogue_iterations;
+      if (extent != nullptr && extent->value < check_extent)
+        check_extent = extent->value;
+      if (!VerifyLogicalSchedule(
+              check_extent, stage_assembly.iterations,
+              static_cast<int>(single_iteration_instructions.size()),
+              prologue_schedule, body_schedule, epilogue_schedule,
+              storage_predecessors, local_ddg.ordering_edges)) {
+        For fallback = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+        return MakePipelineFallback(
+            fallback,
+            PipelineDiagnostic{false, "greedy", "schedule_validation",
+                               "invalid_schedule_order",
+                               "storage dependency order across windows"});
       }
     }
 
@@ -2145,6 +2390,7 @@ public:
         annotations.Set(key, value);
       }
     }
+    mx_accesses_.Annotate(op, &annotations);
     annotations.Set("iterations", stage_assembly.iterations);
     SetPipelineAppliedAnnotations(&annotations, "greedy");
     annotations.Set("coloring_total_candidates",
@@ -2206,20 +2452,22 @@ public:
 
     Array<Buffer> used_buffers;
     for (const BufferNode *buffer : local_ddg.buffer_order) {
-      used_buffers.push_back(tvm::ffi::GetRef<Buffer>(buffer));
+      if (!mx_accesses_.IsField(ffi::GetRef<Buffer>(buffer)))
+        used_buffers.push_back(ffi::GetRef<Buffer>(buffer));
     }
     annotations.Set("used_buffers", used_buffers);
 
     Array<Buffer> versioned_buffer_array;
     for (const BufferNode *buffer : local_ddg.buffer_order) {
-      if (versioned_buffers.count(buffer) == 0) {
+      if (versioned_buffers.count(buffer) == 0 ||
+          mx_accesses_.IsField(ffi::GetRef<Buffer>(buffer))) {
         continue;
       }
       versioned_buffer_array.push_back(tvm::ffi::GetRef<Buffer>(buffer));
     }
     annotations.Set("versioned_buffers", versioned_buffer_array);
 
-    return For(op->loop_var, op->min, op->extent, op->kind, op->body,
+    return For(op->loop_var, op->min, op->extent, op->kind, pipeline_body,
                op->thread_binding, annotations);
   }
 };
@@ -2228,6 +2476,7 @@ tvm::transform::Pass SunmmioPipelinePlanning(bool debug = false) {
   using namespace tir::transform;
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
     CheckMXViewPipeline(f);
+    f = PrepareMXPipelineBindings(std::move(f));
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = SunmmioPipelinePlanner::Substitute(f, debug);
     return f;

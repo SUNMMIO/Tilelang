@@ -33,6 +33,10 @@ constexpr const char *kCommPutBroadcastAttr = "tl.comm_put_broadcast";
 constexpr const char *kAttrAllowRank3Multicast =
     "tl.allow_rank3_allreduce_multicast";
 
+// Dist routing has already resolved the endpoints for this on-chip hop.
+inline constexpr const char *kCommDistLocalRouteAttr =
+    "tl.dist.local_put_route";
+
 // Positional argument layout of the broadcast_() leaf intrinsic. Producers
 // (comm.cc, via AppendBroadcastArgs) and consumers (the broadcast-barrier
 // analysis in InjectSunmmioSync) must index it through these constants.
@@ -100,8 +104,10 @@ public:
   PrimExpr src_core, dst_core;
   PrimExpr validated_barrier_mask;
   PrimExpr validated_recv_mask;
+  PrimExpr send_enable, recv_enable;
   IntImm size;
   int validated_direction = -1;
+  bool dist_local_route = false;
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.comm_put", PutOpNode, TileOperatorNode);
 
@@ -116,8 +122,11 @@ public:
         .def_ro("dst_core", &PutOpNode::dst_core)
         .def_ro("validated_barrier_mask", &PutOpNode::validated_barrier_mask)
         .def_ro("validated_recv_mask", &PutOpNode::validated_recv_mask)
+        .def_ro("send_enable", &PutOpNode::send_enable)
+        .def_ro("recv_enable", &PutOpNode::recv_enable)
         .def_ro("size", &PutOpNode::size)
-        .def_ro("validated_direction", &PutOpNode::validated_direction);
+        .def_ro("validated_direction", &PutOpNode::validated_direction)
+        .def_ro("dist_local_route", &PutOpNode::dist_local_route);
   }
 
   TileOperator Clone() const override;

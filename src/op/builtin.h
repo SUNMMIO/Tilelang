@@ -129,6 +129,11 @@ static constexpr const char *kSunmmioGemmTwoCommunications =
     "tl.sunmmio_gemm_two_communications";
 
 static constexpr const char *kSunmmioFaster = "tl.sunmmio_faster";
+static constexpr const char *kSunmmioCostModel = "tl.sunmmio_cost_model";
+static constexpr const char *kSunmmioCostModelFallback =
+    "tl.sunmmio_cost_model_fallback";
+static constexpr const char *kSunmmioCostModelStrict =
+    "tl.sunmmio_cost_model_strict";
 
 static constexpr const char *kSunmmioILPStageShrink =
     "tl.sunmmio_ilp_stage_shrink";
@@ -176,6 +181,10 @@ DataType cuTensorMapType();
  * - rw_mask: 1=read, 2=write, 3=read-write.
  */
 TVM_DLL const Op &access_ptr();
+
+// A finite-width conversion in a T.Tiles value. The backend selects the
+// scalar or tile instruction after the actual operand shape is known.
+TVM_DLL const Op &sunmmio_tile_integer_cast();
 
 // fast math related op
 // __exp(x) - fast exponential
