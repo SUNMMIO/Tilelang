@@ -58,7 +58,7 @@ struct ExecutionTileRequest {
   int64_t max_elements;
   int register_bits;
   // Empty for inference. A user shape is indexed by logical domain axis.
-  Array<PrimExpr> shape;
+  Array<PrimExpr> tile_size;
 };
 
 class BufferAccessCollector : public StmtExprVisitor {
@@ -891,14 +891,14 @@ TrySelectPlan(const Array<PrimExpr> &domain,
     Array<PrimExpr> tiled_dims;
     for (size_t axis = 0; axis < tile_shape.size(); ++axis) {
       int domain_axis = execution_axes[axis];
-      if (!request.shape.empty() &&
-          GetStaticIntValue(request.shape[domain_axis]) !=
+      if (!request.tile_size.empty() &&
+          GetStaticIntValue(request.tile_size[domain_axis]) !=
               GetStaticIntValue(tile_shape[axis]))
         return std::nullopt;
       tiled_dims.push_back(Integer(domain_axis - domain_rank));
     }
 
-    if (!request.shape.empty()) {
+    if (!request.tile_size.empty()) {
       // Any remaining serial axes must have been requested with extent 1.
       if (TileElements(tile_shape) != request.max_elements)
         return std::nullopt;
@@ -906,7 +906,7 @@ TrySelectPlan(const Array<PrimExpr> &domain,
         // A projected operand (e.g. bias[j] in a matrix loop) uses a slice.
         if (!std::all_of(execution_axes.begin(), execution_axes.end(),
                          [&](int axis) {
-                           return is_one(request.shape[axis]) ||
+                           return is_one(request.tile_size[axis]) ||
                                   access.used_domain_axes.count(axis);
                          }))
           continue;
@@ -914,7 +914,7 @@ TrySelectPlan(const Array<PrimExpr> &domain,
         int group =
             request.register_bits / std::gcd(request.register_bits, bits);
         ICHECK_EQ(request.max_elements % group, 0)
-            << "T.Tiles tile_shape " << request.shape << " for "
+            << "T.Tiles tile_size " << request.tile_size << " for "
             << access.buffer->name << " (" << access.buffer->dtype
             << ") must span whole " << request.register_bits
             << "-bit vector registers (" << group << " elements per group).";
@@ -1075,10 +1075,10 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
                                tile_processor_config.register_bits,
                                {}};
   const auto &annotations = scope_loops.front()->annotations;
-  if (auto shape = annotations.Get(attr::kTileRequestedShape)) {
-    request.shape = Downcast<Array<PrimExpr>>(shape.value());
-    ICHECK_EQ(request.shape.size(), domain.size());
-    request.max_elements = TileElements(request.shape);
+  if (auto size = annotations.Get(attr::tile_tile_size)) {
+    request.tile_size = Downcast<Array<PrimExpr>>(size.value());
+    ICHECK_EQ(request.tile_size.size(), domain.size());
+    request.max_elements = TileElements(request.tile_size);
   } else {
     // Existing per-buffer views may deliberately span padding or many
     // registers.
@@ -1108,7 +1108,7 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
   }
 
   std::optional<TileViewPlan> small_2d_plan;
-  if (request.shape.empty()) {
+  if (request.tile_size.empty()) {
     small_2d_plan =
         TryPlanDomainSizedSmall2D(domain, loop_vars, accesses, manual_tileviews,
                                   layout_map, tile_processor_config, &analyzer);

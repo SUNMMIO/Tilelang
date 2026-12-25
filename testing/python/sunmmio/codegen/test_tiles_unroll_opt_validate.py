@@ -19,12 +19,12 @@ SUPPORTED_UNROLL_FACTORS = (1, 2, 4, 8, 16)
 SUVM_PIPELINE_OPT_ARGS = ("--verify-each", "--suvm-to-llvm-pipeline")
 
 
-def _make_frontend_kernel(unroll, unroll_and_jam=None, tile_shape=None):
+def _make_frontend_kernel(unroll, unroll_and_jam=None, tile_size=None):
     @T.prim_func
     def main(A_ptr: T.handle):
         A = T.match_buffer(A_ptr, (64, 64), dtype=T.float32)
 
-        for i, j in T.Tiles((64, 64), parallel=True, unroll=unroll, unroll_and_jam=unroll_and_jam, tile_shape=tile_shape):
+        for i, j in T.Tiles((64, 64), parallel=True, unroll=unroll, unroll_and_jam=unroll_and_jam, tile_size=tile_size):
             A[i, j] = A[i, j] + T.float32(1)
 
     return main
@@ -62,10 +62,15 @@ def test_tiles_frontend_attaches_unroll_to_scope_root_only(factor):
     assert all("tile.loop_unroll" not in loop.annotations for loop in loops if loop is not roots[0])
 
 
+def test_tiles_frontend_leaves_tile_size_unset_for_inference():
+    for loop in _collect_tiles_loops(_make_frontend_kernel_without_unroll()):
+        assert "tile.tile_size" not in loop.annotations
+
+
 def test_tiles_per_axis_hints_follow_logical_axes():
     inner, outer = _collect_tiles_loops(_make_frontend_kernel((None, 4), (2, None), [16, 32]))
-    assert list(outer.annotations["tile.requested_shape"]) == [16, 32]
-    assert "tile.requested_shape" not in inner.annotations
+    assert list(outer.annotations["tile.tile_size"]) == [16, 32]
+    assert "tile.tile_size" not in inner.annotations
     assert int(outer.annotations["tile.loop_unroll_and_jam"]) == 2
     assert "tile.loop_unroll" not in outer.annotations
     assert int(inner.annotations["tile.loop_unroll"]) == 4
@@ -91,8 +96,8 @@ def test_tiles_rejects_invalid_axis_hints(hint):
 
 
 @pytest.mark.parametrize("shape", [128, (), (8,), (1, 8, 32), (True, 32), (None, 32), (8.0, 32), (0, 32), (8, -1), (2**31, 32)])
-def test_tiles_rejects_invalid_tile_shape(shape):
-    with pytest.raises(ValueError, match="tile_shape"):
+def test_tiles_rejects_invalid_tile_size(shape):
+    with pytest.raises(ValueError, match="tile_size"):
         _make_frontend_kernel(None, None, shape)
 
 
@@ -110,7 +115,7 @@ def test_tiles_frontend_rejects_unsupported_unroll_factors(factor):
 
 
 @target("Sunmmio")
-def _tiles_unroll_kernel(unroll=None, unroll_and_jam=None, tile_shape=None):
+def _tiles_unroll_kernel(unroll=None, unroll_and_jam=None, tile_size=None):
     shape = (64, 64)
     domain = (63, 63)
     layout = make_zz_layout(shape, [0, 1], (32, 32))
@@ -126,7 +131,7 @@ def _tiles_unroll_kernel(unroll=None, unroll_and_jam=None, tile_shape=None):
 
             T.copy(A, A_shared)
             T.clear(B_shared)
-            for i, j in T.Tiles(domain, parallel=True, unroll=unroll, unroll_and_jam=unroll_and_jam, tile_shape=tile_shape):
+            for i, j in T.Tiles(domain, parallel=True, unroll=unroll, unroll_and_jam=unroll_and_jam, tile_size=tile_size):
                 B_shared[i, j] = A_shared[i, j] + T.float32(1)
             T.copy(B_shared, B)
 
@@ -207,9 +212,9 @@ def test_tiles_per_axis_hints_reach_separate_scf_loops(tmp_path):
 
 
 @pytest.mark.parametrize("rows", [4, 8, 16, 32])
-def test_tiles_tuning_shape_reaches_codegen_with_tail_and_hints(rows, tmp_path):
+def test_tiles_tuning_size_reaches_codegen_with_tail_and_hints(rows, tmp_path):
     src = validate_sunmmio_codegen_with_npuir_opt(
-        _tiles_unroll_kernel((None, 4), (2, None), tile_shape=(rows, 32)),
+        _tiles_unroll_kernel((None, 4), (2, None), tile_size=(rows, 32)),
         tmp_path,
         mlir_filename=f"tiles_shape_{rows}.mlir",
         opt_args=SUVM_PIPELINE_OPT_ARGS,

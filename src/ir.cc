@@ -131,7 +131,7 @@ ForFrame TilesFor(const Array<PrimExpr> &extents,
             axes[i].Set(key, factor.value());
         }
       } else if (hint || key == attr::kTileDomain ||
-                 key == attr::kTileRequestedShape) {
+                 key == attr::tile_tile_size) {
         ICHECK_GT(n, 0);
         axes[0].Set(key, value);
       } else {

@@ -776,7 +776,7 @@ ODMA 转置是异步操作，编译器会在后续依赖访问之前插入同步
 **`T.Tiles`**
 
 ```python
-for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, tile_shape=None):
+for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, tile_size=None):
     ...
 ```
 
@@ -786,19 +786,19 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 - `parallel`：是否声明不同 tile 迭代之间无跨迭代依赖，默认 `False`。
 - `unroll` 指定循环展开因子，可选 `1`、`2`、`4`、`8`、`16`。单个整数只作用于最外层循环。使用元组时，每个逻辑轴对应一个因子。例如，`unroll=(None, 4)` 表示第一轴不指定展开因子，第二轴请求展开 4 次。
 - `unroll_and_jam` 请求展开循环并融合内层循环。取值与元组形式和 `unroll` 相同。多个作用域融合时，每个共享循环的两种提示分别取显式指定的最小因子。回退为标量循环时，两种提示都会被移除。
-- `tile_shape` 只指定当前循环的执行 tile 形状，按 `domain` 的逻辑轴顺序填写，每轴一个正整数。省略时保留自动规划，默认按一个向量寄存器能容纳的 BF16 元素数（A4E 上为 256）选择候选。
+- `tile_size` 只指定当前循环的执行 tile 形状，按 `domain` 的逻辑轴顺序填写，每轴一个正整数。一维循环可写成 `T.Tiles([N], tile_size=(512,))`，对应每个完整的 BF16 操作数占用两个向量寄存器。省略时保留自动规划，默认按一个向量寄存器能容纳的 BF16 元素数（A4E 上为 256）选择候选。
 - 返回值：tile loop 迭代变量，变量个数由 `domain` rank 决定。
 
-同一个 buffer 可以在不同循环中使用不同的 `tile_shape`。例如，对内块为 `32×32` 的 BF16 ZZ 矩阵，可在调优时分别编译 `tile_m=8`、`16`、`32`，对应每个完整 tile 占用 1、2、4 个向量寄存器。
+同一个 buffer 可以在不同循环中使用不同的 `tile_size`。例如，对内块为 `32×32` 的 BF16 ZZ 矩阵，可在调优时分别编译 `tile_m=8`、`16`、`32`，对应每个完整 tile 占用 1、2、4 个向量寄存器。
 
 ```python
-for i, j in T.Tiles([M, N], parallel=True, tile_shape=(tile_m, 32)):
+for i, j in T.Tiles([M, N], parallel=True, tile_size=(tile_m, 32)):
     B_shared[i, j] = A_shared[i, j] + A_shared[i, j]
 ```
 
-显式形状必须满足布局、访问偏移和已有的 `T.annotate_tileview` 约束。编译器会检查每个覆盖完整 tile 的读写操作数，要求 `prod(tile_shape) × dtype.bits` 是 A4E 向量寄存器位宽 4096 的整数倍。例如，`(4, 32)` 适用于纯 FP32，混用完整的 BF16 输入时则不满足要求。广播向量沿用自身的访问宽度。寄存器数按单个操作数计算，实际峰值还取决于临时值和活跃区间。
+显式形状必须满足布局、访问偏移和已有的 `T.annotate_tileview` 约束。编译器会检查每个覆盖完整 tile 的读写操作数，要求 `prod(tile_size) × dtype.bits` 是 A4E 向量寄存器位宽 4096 的整数倍。例如，`(4, 32)` 适用于纯 FP32，混用完整的 BF16 输入时则不满足要求。广播向量沿用自身的访问宽度。寄存器数按单个操作数计算，实际峰值还取决于临时值和活跃区间。
 
-若写成 `for j, i in T.Tiles([N, M], tile_shape=(32, 16))` 并访问 `A_shared[i, j]`，对应的矩阵 tile 为 `16×32`。串行轴的分块大小填 1。尾块沿用原有的谓词保护。无法精确实现的形状会产生编译错误，调优时可据此排除该候选。
+若写成 `for j, i in T.Tiles([N, M], tile_size=(32, 16))` 并访问 `A_shared[i, j]`，对应的矩阵 tile 为 `16×32`。串行轴的分块大小填 1。尾块沿用原有的谓词保护。无法精确实现的形状会产生编译错误，调优时可据此排除该候选。
 
 当循环体中存在累加、归约或跨迭代依赖时，不要把 `parallel` 设为 `True`。
 `unroll` 不会启用 fast-math，也不保证最终后端一定展开循环。后续优化可以保留、修改或忽略该提示，因此优化后的 LLVM IR 和最终 ELF 可能完全不变。应把它作为 kernel 调优参数，并针对目标 workload 检查正确性、代码尺寸、寄存器/栈使用量和 cycle 数。

@@ -434,7 +434,6 @@ private:
         auto *n = rewritten.CopyOnWrite();
         n->annotations.erase(attr::tile_level_loop);
         n->annotations.erase(attr::kTileDomain);
-        n->annotations.erase(attr::kTileRequestedShape);
         n->annotations.erase(attr::kTileLoopStage);
         n->annotations.erase(attr::kTileLoopUnroll);
         n->annotations.erase(attr::kTileLoopUnrollAndJam);
@@ -553,8 +552,8 @@ private:
         TilesParallelWriteChecker::Check(ffi::GetRef<For>(loop));
       }
       // The pack rewrite chooses its own lane count and bypasses planning.
-      auto requested_shape = loop->annotations.Get(attr::kTileRequestedShape);
-      if (domain.size() == 1 && !requested_shape) {
+      auto requested_size = loop->annotations.Get(attr::tile_tile_size);
+      if (domain.size() == 1 && !requested_size) {
         if (auto packed = TryPackLanes(loop, layout_map_,
                                        tile_processor_config_, allocated_))
           return packed.value();
@@ -568,8 +567,8 @@ private:
                                                 tileviews_, layout_map_,
                                                 tile_processor_config_);
       if (!plan.has_value()) {
-        ICHECK(!requested_shape)
-            << "Cannot realize T.Tiles tile_shape " << requested_shape.value()
+        ICHECK(!requested_size)
+            << "Cannot realize T.Tiles tile_size " << requested_size.value()
             << " for domain " << domain
             << ". Check buffer layouts, access offsets and "
                "T.annotate_tileview.";
@@ -636,7 +635,6 @@ private:
     n->body = new_body;
 
     // Attach normalized loop annotations
-    n->annotations.erase(attr::kTileRequestedShape);
     n->annotations.Set(attr::tile_tile_size, tv->TileShape());
     n->annotations.Set(attr::kTileLoopStage,
                        Integer(static_cast<int>(TileLoopStage::kLegalized)));

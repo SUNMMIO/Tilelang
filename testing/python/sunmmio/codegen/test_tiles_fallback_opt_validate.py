@@ -136,7 +136,7 @@ def packed_2d_to_1d_rank1_fallback_kernel(h=4, base=8, vector_size=128, matrix_s
 
 
 @target("Sunmmio")
-def mixed_rank_unit_side_load_kernel(rows=64, cols=128, dtype=T.float32, tile_shape=None):
+def mixed_rank_unit_side_load_kernel(rows=64, cols=128, dtype=T.float32, tile_size=None):
     matrix_layout = make_aligned_row_major((rows, cols), dtype, align_bytes=64)
     vector_layout = make_aligned_row_major((rows,), dtype, align_bytes=64)
 
@@ -149,7 +149,7 @@ def mixed_rank_unit_side_load_kernel(rows=64, cols=128, dtype=T.float32, tile_sh
 
             T.fill(A_shared, 1)
             T.fill(B_shared, 2)
-            for i, j in T.Tiles([rows, cols], parallel=True, tile_shape=tile_shape):
+            for i, j in T.Tiles([rows, cols], parallel=True, tile_size=tile_size):
                 A_shared[i, j] = A_shared[i, j] + B_shared[i]
 
     return main
@@ -310,7 +310,7 @@ def test_packed_2d_to_1d_falls_back_to_rank1_carriers(tmp_path):
 
 def test_mixed_rank_unit_side_load_broadcasts_rank1_tile(tmp_path):
     src = validate_sunmmio_codegen_with_npuir_opt(
-        mixed_rank_unit_side_load_kernel(tile_shape=(64, 128)),
+        mixed_rank_unit_side_load_kernel(tile_size=(64, 128)),
         tmp_path,
         mlir_filename="mixed_rank_unit_side_load_suvm.mlir",
         expected_tokens=("!suvm.tile<64x128xf32>", "!suvm.tile_view<64xf32>", "suvm.tile.unsqueeze"),
