@@ -6,8 +6,10 @@ import pytest
 import tilelang
 import tilelang.language as T
 from tilelang import tvm
+from tilelang.layout import CuteLayout
 from testing.python.sunmmio.codegen.test_dist_semantics_opt_validate import generate
 from testing.python.sunmmio.common.codegen_validation import simplify_suvm_mlir
+from testing.python.sunmmio.inter_rank.tir_test_utils import collect_nodes
 
 
 @tilelang.jit(target="sunmmio")
@@ -140,6 +142,119 @@ def test_cross_iteration_copy_protects_previous_sends(tmp_path, period, partial,
     before_submit, after_submit = after_copy.split("suvm.dist.batch_submit")
     assert "suvm.dist.flush" not in before_submit
     assert after_submit.count("suvm.dist.flush") == 1
+
+
+@tilelang.jit(target="sunmmio")
+def dram_slice_kernel(submitted, overlap, dynamic=False, world_size: int = 2):
+    n = T.dynamic("n") if dynamic else 512
+    start = 0 if overlap else 256
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor((n,), T.placement.replicated(), T.int32),
+        B: T.MeshTensor((256,), T.placement.replicated(), T.int32),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            if dynamic:
+                T.assume(n >= 512)
+            ready = T.dist.signal()
+            scratch = T.alloc_shared((256,), T.int32)
+            T.fill(scratch, 23)
+            T.dist.put(A[:256], B, (rank + 1) % world_size, signal=ready)
+            if submitted:
+                T.dist.submit()
+            T.copy(scratch, A[start : start + 256])
+            if not submitted:
+                T.dist.submit()
+            T.dist.wait_signal(ready)
+
+    return main
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+@pytest.mark.parametrize("submitted", [False, True], ids=["queued", "submitted"])
+@pytest.mark.parametrize("overlap", [False, True], ids=["disjoint", "overlap"])
+def test_compact_dram_slices(tmp_path, submitted, overlap, dynamic):
+    opts = dict(submitted=submitted, overlap=overlap, dynamic=dynamic)
+    if overlap and not submitted:
+        with pytest.raises(tvm.error.InternalError, match="source is modified"):
+            generate(dram_slice_kernel, tmp_path, **opts)
+        return
+    result, source = generate(dram_slice_kernel, tmp_path, **opts)
+    tir = result.device_mod.script()
+    assert (tir.index("T.dist_wait_send()") < tir.index("T.dma_copy")) == overlap
+    assert (source.index("suvm.dist.flush") < source.index("suvm.copy_async")) == overlap
+
+
+@tilelang.jit(target="sunmmio")
+def dram_slot_kernel(reuse, world_size: int = 2):
+    @T.prim_func
+    def main(
+        A: T.MeshTensor((1024,), T.placement.replicated(), T.int32),
+        B: T.MeshTensor((1024,), T.placement.replicated(), T.int32),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            scratch = T.alloc_shared((256,), T.int32)
+            T.fill(scratch, 23)
+            ready = T.dist.signal(expect="manual")
+            for i in T.serial(4):
+                start = 0 if reuse else i * 256
+                T.copy(scratch, A[start : start + 256])
+                T.dist.put(A[start : start + 256], B[i * 256 : i * 256 + 256], (rank + 1) % world_size, signal=ready, submit=True)
+
+    return main
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_cross_iteration_dram_slots(tmp_path, reuse):
+    _, source = generate(dram_slot_kernel, tmp_path, reuse=reuse)
+    before, after = source.split("suvm.copy_async")
+    assert before.count("suvm.dist.flush") == int(reuse)
+    assert after.index("suvm.dist.batch_submit") < after.index("suvm.dist.flush")
+    assert after.count("suvm.dist.flush") == 1
+
+
+@tilelang.jit(target="sunmmio")
+def strided_source_kernel(stride, tiled, world_size: int = 2):
+    src_layout = CuteLayout([5, 4096], [5, 4096], [stride, 1], [1, 1])._inner
+    dst_layout = CuteLayout([4, 4096], [4, 4096], [4096, 1], [1, 1])._inner
+
+    @T.prim_func
+    def main(rank: T.dist.RankId):
+        with T.Kernel():
+            src = T.alloc_shared((5, 4096), T.int32)
+            dst = T.alloc_shared((4, 4096), T.int32)
+            T.annotate_layout({src: src_layout, dst: dst_layout})
+            ready = T.dist.signal(expect="manual")
+            for i in T.serial(4):
+                if tiled:
+                    for j in T.serial(32):
+                        for lane in T.Tiles((128,)):
+                            src[i, j * 128 + lane] = i + 1
+                else:
+                    src[i, 0] = i + 1
+                T.dist.put(src[i, :], dst[i, :], (rank + 1) % world_size, signal=ready, submit=True)
+
+    return main
+
+
+@pytest.mark.parametrize("stride", [3968, 4096])
+@pytest.mark.parametrize("tiled", [False, True], ids=["scalar", "nested-tile"])
+def test_strided_source_waits_before_overlapping_row_store(tmp_path, stride, tiled):
+    result, source = generate(strided_source_kernel, tmp_path, stride=stride, tiled=tiled)
+    # Check the row loop itself, since a wait before entering it cannot
+    # protect one iteration's send from the next iteration's write.
+    (rows,) = collect_nodes(result.device_mod, tvm.tir.For, lambda loop: int(loop.extent) == 4)
+    row_loop = rows.body.script()
+    assert row_loop.count("T.dist_wait_send()") == int(stride < 4096)
+    before, after = source.split("suvm.dist.batch_submit")
+    assert before.count("suvm.dist.flush") == int(stride < 4096)
+    if stride < 4096:
+        assert row_loop.index("T.dist_wait_send()") < row_loop.index("src[")
+        assert before.index("scf.for") < before.index("suvm.dist.flush") < before.index("suvm.tile.store")
+    assert after.count("suvm.dist.flush") == 1
 
 
 @tilelang.jit(target="sunmmio")

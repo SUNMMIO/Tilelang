@@ -142,9 +142,8 @@ Sources JoinSources(Sources lhs, const Sources &rhs) {
 
 class PhysicalWrites : public StmtExprVisitor {
 public:
-  PhysicalWrites(const PrimFunc &func, const Map<Buffer, Layout> &layouts,
-                 const SunmmioTileProcessorConfig &config)
-      : layouts_(layouts), config_(config) {
+  PhysicalWrites(const PrimFunc &func, const SunmmioTileProcessorConfig &config)
+      : config_(config) {
     PostOrderVisit(func->body, [&](const ObjectRef &node) {
       if (const auto *c = node.as<CallNode>(); c && c->op.same_as(dist_put_()))
         payload_.insert(
@@ -152,6 +151,23 @@ public:
     });
     if (payload_.empty())
       return;
+    // Logical separation implies physical separation only for a common
+    // injective view. Unannotated compact TIR is row-major.
+    std::unordered_map<const VarNode *, const LayoutNode *> by_data;
+    for (auto key : {attr::kLayoutMap, attr::kGlobalLayoutMap}) {
+      if (auto map = func->GetAttr<Map<Buffer, Layout>>(key)) {
+        for (const auto &[buffer, layout] : map.value()) {
+          auto *data = buffer->data.get();
+          if (!payload_.count(data))
+            continue;
+          layouts_.Set(buffer, layout);
+          auto [it, fresh] = by_data.emplace(data, layout.get());
+          if ((fresh && !HasInjectiveSunmmioLayout(layout)) ||
+              (!fresh && it->second != layout.get()))
+            may_alias_.insert(data);
+        }
+      }
+    }
     for (const auto &param : func->params) {
       escaped_.insert(param.get());
       binding_depth_[param.get()] = 0;
@@ -167,6 +183,13 @@ public:
     // Only substitute a private, non-escaping scalar with a single store.
     // Its initialization must also dominate the use (see VisitStmt below).
     PostOrderVisit(func->body, [&](const ObjectRef &node) {
+      // A block-local override need not apply at both access sites.
+      if (const auto *block = node.as<BlockNode>()) {
+        for (auto key : {attr::kLayoutMap, attr::kGlobalLayoutMap})
+          if (auto map = block->annotations.Get(key))
+            for (const auto &entry : Downcast<Map<Buffer, Layout>>(map.value()))
+              may_alias_.insert(entry.first->data.get());
+      }
       if (const auto *s = node.as<BufferStoreNode>())
         ++store_count_[s->buffer->data.get()];
       if (const auto *v = node.as<VarNode>(); v && v->dtype.is_handle())
@@ -246,8 +269,14 @@ public:
     for (const auto &[call, state] : sources) {
       const auto &src = reads_.at(call);
       for (const auto &w : writes) {
-        if (!BufferRegionsMayOverlap(src->buffer, src->region, w->buffer,
-                                     w->region))
+        if (!src->buffer->data.same_as(w->buffer->data))
+          continue;
+        // Gate all three proofs, including the numeric envelope below.
+        if (may_alias_.count(src->buffer->data.get()) ||
+            !HasCompactSunmmioStrides(src->buffer) ||
+            !StructuralEqual()(src->buffer, w->buffer))
+          return true;
+        if (!RegionsMayOverlap(src->region, w->region))
           continue;
         auto exact = exact_reads_.find(call);
         if (exact == exact_reads_.end())
@@ -261,7 +290,7 @@ public:
           for (size_t i = 0; i < read.size(); ++i)
             if (state.current & (uint64_t{1} << i))
               read.Set(i, exact->second[i]);
-          if (!BufferRegionsMayOverlap(src->buffer, read, w->buffer, write))
+          if (!RegionsMayOverlap(read, write))
             continue;
         }
         // The original index is only meaningful under separate bindings
@@ -308,10 +337,16 @@ private:
       if (kv.first.same_as(r->buffer) ||
           (!layouts_.count(r->buffer) &&
            kv.first->data.same_as(r->buffer->data))) {
-        if (auto *layout = kv.second.as<CuteLayoutNode>())
+        if (!StructuralEqual()(kv.first, r->buffer))
+          may_alias_.insert(r->buffer->data.get());
+        else if (auto *layout = kv.second.as<CuteLayoutNode>())
           shape = layout->GetCoveredShape();
         break;
       }
+    if (shape.size() != r->region.size()) {
+      may_alias_.insert(r->buffer->data.get());
+      return r;
+    }
     FiniteWidthInteger facts(&context_.analyzer, 1, &context_.definitions);
     for (size_t i = 0; i < r->region.size(); ++i) {
       auto range =
@@ -455,14 +490,14 @@ private:
         &context_.definitions, logical, &exact);
     RecordWrite(op, BufferRegion(op->buffer, region), exact);
   }
-  const Map<Buffer, Layout> &layouts_;
+  Map<Buffer, Layout> layouts_;
   const SunmmioTileProcessorConfig &config_;
   int depth_{0};
   SunmmioAccessContext context_;
   Map<Var, Range> invariants_;
   Map<Var, arith::ConstIntBound> index_bounds_;
   std::unordered_map<const ForNode *, Map<Var, Range>> outer_bounds_;
-  std::unordered_set<const VarNode *> payload_, escaped_;
+  std::unordered_set<const VarNode *> payload_, escaped_, may_alias_;
   std::unordered_map<const VarNode *, int> store_count_;
   std::unordered_map<const StmtNode *, BufferRegions> leaves_, loops_;
   std::unordered_map<const CallNode *, BufferRegion> reads_;
@@ -579,13 +614,10 @@ public:
 
 private:
   explicit DistQueueValidator(const PrimFunc &func)
-      : layouts_(func->GetAttr<Map<Buffer, Layout>>(attr::kLayoutMap)
-                     .value_or(Map<Buffer, Layout>())),
-        config_(GetSunmmioTileProcessorConfig(
+      : config_(GetSunmmioTileProcessorConfig(
             func->GetAttr<Target>(tvm::attr::kTarget))),
-        writes_(func, layouts_, config_) {}
+        writes_(func, config_) {}
 
-  Map<Buffer, Layout> layouts_;
   SunmmioTileProcessorConfig config_;
   PhysicalWrites writes_;
   // Empty batches do not drain the previous send. Track whether every

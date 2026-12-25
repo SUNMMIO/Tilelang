@@ -96,6 +96,12 @@ struct SunmmioMeshConfig {
   int ncol;
 };
 
+// Sufficient proof that distinct covered coordinates cannot alias.
+bool HasInjectiveSunmmioLayout(const Layout &layout);
+
+// TIR's logical strides are independent of the physical CuteLayout.
+bool HasCompactSunmmioStrides(const tir::Buffer &buffer);
+
 struct SunmmioScalarTileAccessPlan {
   std::vector<int64_t> tile_shape;
   std::vector<int64_t> tiled_dims;

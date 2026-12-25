@@ -56,10 +56,15 @@ int64_t StaticIntOrNegative(const PrimExpr &expr, arith::Analyzer *analyzer) {
 // mode must step over the entire span of the lower-stride modes.
 bool HasDisjointModes(const std::vector<int64_t> &shape,
                       const std::vector<int64_t> &strides) {
+  if (shape.size() != strides.size())
+    return false;
   std::vector<std::pair<int64_t, int64_t>> axes;
-  for (size_t i = 0; i < shape.size(); ++i)
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (shape[i] <= 0)
+      return false;
     if (shape[i] > 1)
       axes.emplace_back(strides[i], shape[i]);
+  }
   std::sort(axes.begin(), axes.end());
   FiniteWidthInteger::Wide span = 1;
   for (auto [stride, extent] : axes) {
@@ -233,6 +238,44 @@ SelectScalarTilePattern(const tir::Buffer &buffer, int tile_rank,
 }
 
 } // namespace
+
+bool HasInjectiveSunmmioLayout(const Layout &layout) {
+  auto *cute = layout.as<CuteLayoutNode>();
+  if (!cute)
+    return false;
+  const auto modes = cute->GetModeShape();
+  // A single unit-stride mode maps i to i for any runtime extent.
+  if (cute->GetDimLevels().size() == 1 && modes.size() == 1 &&
+      !modes[0].as<IntImmNode>())
+    return is_one(cute->GetModeStride()[0]);
+  std::vector<int64_t> shape, strides;
+  for (const auto &extent : modes)
+    shape.push_back(GetStaticIntValue(extent));
+  for (const auto &stride : cute->GetModeStride())
+    strides.push_back(GetStaticIntValue(stride));
+  return HasDisjointModes(shape, strides);
+}
+
+bool HasCompactSunmmioStrides(const tir::Buffer &buffer) {
+  if (buffer->strides.empty())
+    return true;
+  if (buffer->strides.size() != buffer->shape.size())
+    return false;
+  // MeshTensor can spell out the row-major strides, including (1,) for
+  // vectors. Only the dimensions inside an axis determine its stride.
+  int64_t expected = 1;
+  for (size_t i = buffer->shape.size(); i > 0; --i) {
+    if (GetStaticIntValue(buffer->strides[i - 1]) != expected)
+      return false;
+    if (i > 1) {
+      int64_t extent = GetStaticIntValue(buffer->shape[i - 1]);
+      if (extent <= 0 || expected > INT64_MAX / extent)
+        return false;
+      expected *= extent;
+    }
+  }
+  return true;
+}
 
 std::optional<SunmmioScalarTileAccessPlan> PlanSunmmioScalarTileAccess(
     const tir::Buffer &buffer, const ffi::Array<PrimExpr> &indices,
@@ -455,7 +498,7 @@ tir::Region GetSunmmioScalarTileAccessRegion(
     // carrier or overlapping layout may reach another logical slot.
     preserve_outer = same_iteration && logical.size() < indices.size() &&
                      layouts.count(buffer) && *carrier == logical &&
-                     buffer->strides.empty() &&
+                     HasCompactSunmmioStrides(buffer) &&
                      HasDisjointModes(modes, strides);
     size_t axis = 0;
     for (size_t d = 0; d < widths.size(); ++d)

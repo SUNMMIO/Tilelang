@@ -5,7 +5,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 from tilelang import tvm
-from tilelang.layout import make_row_major
+from tilelang.layout import CuteLayout, make_row_major
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import (
     collect_nodes,
@@ -663,7 +663,7 @@ def _local_source_loop(jump, submitted):
     return tvm.tir.Allocate(dst.data, dst.dtype, dst.shape, True, loop)
 
 
-def _inject_queue_body(body, params=()):
+def _inject_queue_body(body, params=(), **attrs):
     core = tvm.te.thread_axis((0, 4), "blockIdx.x")
     body = tvm.tir.SeqStmt(
         [
@@ -672,8 +672,41 @@ def _inject_queue_body(body, params=()):
         ]
     )
     func = tvm.tir.PrimFunc(params, body).with_attr("tl.dist.world_size", 4)
+    for key, value in attrs.items():
+        func = func.with_attr(key, value)
     mod = tilelang.transform.LowerDistSync()(tvm.IRModule({"main": func}))
     return mod["main"]
+
+
+@pytest.mark.parametrize("stride", [3968, 4096])
+@pytest.mark.parametrize("submitted", [False, True])
+@pytest.mark.parametrize("scope,layout_key", [("shared.rsram", "layout_map"), ("global", "global_layout_map")])
+def test_sender_checks_layout_before_excluding_disjoint_rows(stride, submitted, scope, layout_key):
+    # The numeric envelopes are disjoint in logical coordinates. A DMA
+    # write to row 1 may nevertheless overwrite the tail of row 0.
+    src = tvm.tir.decl_buffer((5, 4096), "int32", name="src", scope=scope)
+    dst = tvm.tir.decl_buffer((1, 4096), "int32", name="dst", scope="shared.rsram")
+    layout = CuteLayout([5, 4096], [5, 4096], [stride, 1], [1, 1])._inner
+
+    def row(buf, access, index):
+        return tvm.tir.Call("handle", tvm.ir.Op.get("tl.tileop.region"), [buf[index, 0], access, 1, 4096])
+
+    put = _dist_leaf("dist_put_", row(src, 1, 0), row(dst, 2, 0), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+    submit = _dist_leaf("dist_submit_")
+    unit = tvm.tir.Call("handle", tvm.ir.Op.get("tl.odma_unit"), [tvm.tir.StringImm("odma0")])
+    copy = _dist_leaf("dma_copy", row(dst, 1, 0), row(src, 2, 1), 0, unit)
+    body = tvm.tir.SeqStmt([put, submit, copy] if submitted else [put, copy, submit])
+
+    def lower():
+        return _inject_queue_body(body, [src.data, dst.data], **{layout_key: {src: layout}})
+
+    if stride == 3968 and not submitted:
+        with pytest.raises(tvm.error.InternalError, match="source is modified"):
+            lower()
+        return
+    events = _source_write_events(lower())
+    assert events.count("tl.dist_wait_send") == 1
+    assert (events.index("tl.dist_wait_send") < events.index("tl.dma_copy")) == (stride == 3968)
 
 
 @pytest.mark.parametrize("control_flow", ["if", "for", "while"])

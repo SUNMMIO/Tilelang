@@ -879,3 +879,47 @@ def test_dram_ring_at_distinct_heap_bases(tmp_path, monkeypatch):
         np.testing.assert_array_equal(observed.result, expected)
         np.testing.assert_array_equal(inbox.result.reshape(16, 256), expected.reshape(16, 512)[:, 256:])
         np.testing.assert_array_equal(guards[rank].result, -7)
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def send_strided_rows(stride, world_size: int = 2):
+    n = 4096
+    src_layout = tilelang.layout.CuteLayout([5, n], [5, n], [stride, 1], [1, 1])._inner
+    dst_layout = tilelang.layout.CuteLayout([4, n], [4, n], [n, 1], [1, 1])._inner
+
+    @T.prim_func
+    def main(rank: T.dist.RankId, out: T.MeshTensor((16 * 4 * n,), T.placement.mesh_as_line(0), T.int32)):
+        with T.Kernel() as core:
+            src = T.alloc_shared((5, n), T.int32)
+            dst = T.alloc_shared((4, n), T.int32)
+            T.annotate_layout({src: src_layout, dst: dst_layout})
+            ready = T.dist.signal(kind=T.dist.SignalKind.SRAM_FLAGREG_INC, expect="manual")
+            for row in T.serial(4):
+                for j in T.serial(n // 128):
+                    for lane in T.Tiles((128,)):
+                        src[row, j * 128 + lane] = T.int32(0)
+            for i in T.serial(4):
+                # For stride 3968 this overwrites column 3968 of the previous row.
+                src[i, 0] = rank * 1000 + core * 10 + i + 1
+                T.dist.put(src[i, :], dst[i, :], (rank + 1) % world_size, signal=ready, submit=True)
+            T.dist.wait_signal(ready, expected_delta=4)
+            for i in T.serial(4):
+                T.copy(dst[i, :], out[i * n : (i + 1) * n])
+
+    return main
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("stride", [3968, 4096])
+def test_strided_rows_preserve_inflight_source(sunsim_runtime, tmp_path, stride):
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(send_strided_rows, stride=stride)
+    group = sunsim.CommGroup(devices=2)
+    outputs = [group[r].global_tensor(data=np.full(16 * 4 * 4096, -1, np.int32), placement=sunsim.S16(0)) for r in range(2)]
+    result = kernel(group=group, rank_args=[(out,) for out in outputs], timeout=120, working_dir=tmp_path)
+    assert result.exit_code == 0
+    for rank, out in enumerate(outputs):
+        expected = np.zeros((16, 4, 4096), np.int32)
+        expected[:, :, 0] = (1 - rank) * 1000 + np.arange(16)[:, None] * 10 + np.arange(4)[None, :] + 1
+        np.testing.assert_array_equal(out.result.reshape(expected.shape), expected)

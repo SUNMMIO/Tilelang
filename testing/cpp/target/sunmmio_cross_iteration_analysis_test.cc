@@ -142,6 +142,20 @@ TEST_F(CrossIterationTest, PhysicalViewsAndMultipleDimensions) {
       CanProveDisjointAcrossIterations(strided, strided, {*loop.get(), {}}));
 }
 
+TEST_F(CrossIterationTest, ExplicitStridesMustBeProvablyCompact) {
+  auto prove = [&](PrimExpr stride) {
+    Buffer matrix = decl_buffer({8, 32}, DataType::Int(32), "matrix");
+    matrix.CopyOnWrite()->strides = {stride, 1};
+    BufferRegion row(matrix,
+                     {Range::FromMinExtent(i, 1), Range::FromMinExtent(0, 32)});
+    return CanProveDisjointAcrossIterations(row, row, {*loop.get(), {}});
+  };
+  EXPECT_TRUE(prove(32));
+  EXPECT_FALSE(prove(16));
+  EXPECT_FALSE(prove(64));
+  EXPECT_FALSE(prove(Var("stride")));
+}
+
 TEST_F(CrossIterationTest, OpaqueOrWrappingIndex) {
   EXPECT_FALSE(Prove(BufferLoad(buf, {i})));
   EXPECT_FALSE(Prove(Cast(DataType::UInt(8), i * 128)));

@@ -8,6 +8,7 @@
 #include <tvm/tir/stmt.h>
 
 #include "../support/finite_width_integer.h"
+#include "sunmmio_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -141,7 +142,8 @@ inline bool CanProveDisjointAcrossIterations(const tir::BufferRegion &earlier,
   const auto &loop = domain.loop;
   const auto &buffer = earlier->buffer;
   if (loop.kind != ForKind::kSerial || loop.thread_binding.defined() ||
-      (loop.step && !is_one(loop.step.value())) || !buffer->strides.empty() ||
+      (loop.step && !is_one(loop.step.value())) ||
+      !HasCompactSunmmioStrides(buffer) ||
       !buffer->data.same_as(later->buffer->data) ||
       !StructuralEqual()(buffer, later->buffer) ||
       earlier->region.size() != buffer->shape.size() ||
