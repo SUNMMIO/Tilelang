@@ -119,12 +119,26 @@ def Tiles(
         Optional unroll-and-jam factor, with the same scalar and tuple forms.
 
     tile_size:
-        Exact tile extents in logical domain order, local to this loop.
-        Omit to infer a tile. Explicit sizes use the same layout, offset and
-        access checks, including support for tiles smaller than a register.
-        For example, (128,) holds 128 BF16 elements. Narrow 2D slices must
-        cover the domain with complete tiles. Infeasible requests fail at
-        compile time.
+        Exact execution tile for this loop only. Pass a tuple or list of
+        positive static integers in logical domain order, one per axis.
+        Omit it to let TileView inference choose an efficient legal tile.
+
+        The primary use on A4E is to improve Vector Core register utilization.
+        Keep the inferred baseline and try large legal tiles first. For a
+        32×32 ZZ block, try (32, 32), (16, 32), then (8, 32). Each full BF16
+        operand then carries 4, 2, or 1 register widths of data, respectively.
+
+        A 4096-bit register holds 256 BF16 or 128 FP32 elements. An older
+        planner limited each operand to one register. Adding a full FP32
+        operand could shrink a shared (8, 32) tile to (4, 32), leaving each
+        BF16 tile half full. The current default uses a shared 256-element
+        budget, so (8, 32) can span two register widths for FP32. Check the
+        lowered tile, spills, numerical results and cycles for each candidate.
+
+        Smaller sizes such as (128,) are also valid when the access pattern
+        permits them. Layouts, offsets and explicit buffer TileViews still
+        apply. Narrow 2D slices require complete tiles. An infeasible request
+        fails at compile time.
     """
     extents = tuple(domain.shape if isinstance(domain, tir.Buffer) else domain)
     annotations: dict[str, Any] = {

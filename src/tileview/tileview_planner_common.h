@@ -103,7 +103,12 @@ int GetElementBits(const Buffer &buffer);
 /*!
  * \brief Return the modeled Sunmmio tile capacity in BF16 elements.
  *
- * This is a logical planning budget. Physical register usage depends on dtype.
+ * Share one logical budget across dtypes. With a per-buffer one-register
+ * limit, a full FP32 operand reduced an 8x32 BF16 tile to 4x32 and left
+ * half the BF16 lanes unused. A4E now budgets 256 elements for both, so
+ * one 8x32 FP32 operand can span two 4096-bit registers. The budget guides
+ * inference only. Smaller aligned tiles and wider explicit tiles are legal
+ * when the access pattern supports them.
  */
 int GetDefaultTileElements(const SunmmioTileProcessorConfig &config);
 

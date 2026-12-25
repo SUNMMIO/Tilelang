@@ -40,6 +40,14 @@ def _elementwise_add_prim_func(M, N, block_M, block_N, in_dtype, out_dtype, tile
 
 @tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
 def elementwise_add(M, N, block_M, block_N, in_dtype, out_dtype, tile_size=None):
+    """Tune the Vector Core tile independently of the SRAM block.
+
+    Keep tile_size=None as the baseline. For the 32×32 ZZ block in main,
+    try (32, 32), (16, 32), then (8, 32). At (8, 32) each BF16 input fills
+    one 4096-bit register and the FP32 output spans two register widths.
+    Smaller tiles can relieve register pressure. Compare correct runs on
+    the same inputs before selecting a size.
+    """
     return _elementwise_add_prim_func(M, N, block_M, block_N, in_dtype, out_dtype, tile_size=tile_size)
 
 

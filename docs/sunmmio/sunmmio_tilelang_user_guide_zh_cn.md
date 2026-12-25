@@ -356,6 +356,8 @@ for i, j in T.Tiles(C_shared, parallel=True):
 
 `parallel=True` 表示不同 tile 迭代之间没有 loop-carried dependency。若循环内存在累加、归约或跨迭代依赖，应使用更明确的 reduce 写法，或避免把该循环标成并行。复杂访问模式建议配合 `T.annotate_tileview` 使用。
 
+调优时先记录推断结果，再优先尝试较大的合法 tile，提高 Vector Core 寄存器利用率。混合精度示例和小尺寸限制见 [Tile Loop 调优](#35-tile-loop)。
+
 使用约束：
 
 - 不支持嵌套 `T.Tiles`。
@@ -786,24 +788,58 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 - `parallel`：是否声明不同 tile 迭代之间无跨迭代依赖，默认 `False`。
 - `unroll` 指定循环展开因子，可选 `1`、`2`、`4`、`8`、`16`。单个整数只作用于最外层循环。使用元组时，每个逻辑轴对应一个因子。例如，`unroll=(None, 4)` 表示第一轴不指定展开因子，第二轴请求展开 4 次。
 - `unroll_and_jam` 请求展开循环并融合内层循环。取值与元组形式和 `unroll` 相同。多个作用域融合时，每个共享循环的两种提示分别取显式指定的最小因子。回退为标量循环时，两种提示都会被移除。
-- `tile_size` 只指定当前循环的执行 tile 形状，按 `domain` 的逻辑轴顺序填写，每轴一个正整数。一维循环可写成 `T.Tiles([N], tile_size=(512,))`，对应每个完整的 BF16 操作数占用两个向量寄存器。省略时保留自动规划，默认按一个向量寄存器能容纳的 BF16 元素数（A4E 上为 256）选择候选。
-- 返回值：tile loop 迭代变量，变量个数由 `domain` rank 决定。
-
-同一个 buffer 可以在不同循环中使用不同的 `tile_size`。例如，对内块为 `32×32` 的 BF16 ZZ 矩阵，可在调优时分别编译 `tile_m=8`、`16`、`32`，对应每个完整 tile 占用 1、2、4 个向量寄存器。
-
-```python
-for i, j in T.Tiles([M, N], parallel=True, tile_size=(tile_m, 32)):
-    B_shared[i, j] = A_shared[i, j] + A_shared[i, j]
-```
-
-显式指定的 `tile_size` 与自动推断共用布局、偏移和访存检查，并须满足已有的 `T.annotate_tileview` 约束。4096 bit 是 A4E 的寄存器位宽，逻辑 tile 可以更小。例如，连续的 BF16 向量可直接读写 `(128,)`。对 `(16,)`，编译器可以从 64 字节对齐的 32 元素块中提取 16 个元素，写回时保留其余元素。
-
-对 BF16 ZZ 矩阵，`tile_size=(4, 4)` 可以在 `8×32` 的物理块中切片。这类窄二维切片需要每个逻辑 tile 完整落在物理块内，且循环域的两轴均可被指定尺寸整除。例如，`[64, 64]` 可使用 `(4, 4)`，`[55, 55]` 可改用支持尾块的 `(4, 32)`。
-
-若写成 `for j, i in T.Tiles([N, M], tile_size=(32, 16))` 并访问 `A_shared[i, j]`，对应的矩阵 tile 为 `16×32`。串行轴的分块大小填 1。无法精确实现的形状会产生编译错误，调优时可据此排除该候选。
+- `tile_size` 是仅限关键字的参数，精确指定当前循环的执行 tile 尺寸。按 `domain` 的逻辑轴顺序传入元组或列表，每轴一个静态正整数。同一个 buffer 在不同循环中可以使用不同尺寸。
+- 返回的迭代变量个数与 `domain` 的秩相同。
 
 当循环体中存在累加、归约或跨迭代依赖时，不要把 `parallel` 设为 `True`。
 `unroll` 不会启用 fast-math，也不保证最终后端一定展开循环。后续优化可以保留、修改或忽略该提示，因此优化后的 LLVM IR 和最终 ELF 可能完全不变。应把它作为 kernel 调优参数，并针对目标 workload 检查正确性、代码尺寸、寄存器/栈使用量和 cycle 数。
+
+#### 调优目标与 Vector Core 寄存器利用率
+
+**保留自动推断作为基线，优先试较大的合法 tile。** `tile_size` 的首要用途是提高 Vector Core 寄存器利用率。增大 tile 可以让更多向量通道参与有效计算，减少循环迭代次数。即使一个寄存器已经填满，继续增大 tile 也可能让编译器一起调度更多独立计算，但同时存活的数据也会增多。
+
+**为什么一个 FP32 操作数会影响整个循环？** A4E 的一个向量寄存器为 4096 bit，能容纳 256 个 BF16 元素或 128 个 FP32 元素。[早期的规划器](https://github.com/SUNMMIO/Tilelang/blob/163a5e02cefc705b29b039adf5e812d78c8d704d/src/tileview/tileview_planner_common.cc#L114-L125) 按每个 buffer 的 dtype 分别限制单个操作数只能占用一个寄存器。固定列宽为 32 时，BF16 每个寄存器能放 `256 ÷ 32 = 8` 行，FP32 只能放 `128 ÷ 32 = 4` 行。全 BF16 的循环可以使用 `(8, 32)`。一旦加入一个覆盖整个计算块的 FP32 输入或输出，所有操作数共用的执行 tile 就可能被迫缩到 `(4, 32)`。此时每个 BF16 tile 的有效数据只有 `4 × 32 × 16 = 2048` bit，占寄存器位宽的一半。这里说的是完整的 FP32 计算块，标量和仅沿一轴广播的向量要按各自的访问范围分析。
+
+[当前 TileView 推断](../../src/tileview/tileview_planner.cc) 在 A4E 上默认使用 256 个逻辑元素的共享预算，在布局、访问偏移和手工 TileView 等约束下优先选择较大的兼容 tile。显式指定尺寸时可以超出这个默认预算。即使有完整的 FP32 操作数，仍可选用 `(8, 32)`，该操作数的数据量相当于两个寄存器。自动推断会尽量选出高效的合法尺寸，具体工作负载上哪种尺寸最快还需实测。
+
+[逐元素加法示例](../../examples/sunmmio/elementwise/elementwise_add.py) 将 `tile_size` 暴露为 kernel 参数。下面摘录计算循环，省略分配、DMA 和外层循环。
+
+```python
+# --m 256 --n 256，4×4 网格。每核负责独立的 64×64 分片。
+# 外层循环每次把一个 32×32 的 ZZ 块搬入 RSRAM。
+# A_shared 和 B_shared 为 BF16，C_shared 为 FP32。
+for i, j in T.Tiles([block_M, block_N], tile_size=tile_size):
+    C_shared[i, j] = A_shared[i, j] + B_shared[i, j]
+```
+
+| `tile_size` | 元素数 | 每个 BF16 输入的数据量（寄存器位宽） | FP32 输出的数据量（寄存器位宽） | 每个 32×32 块的逻辑 tile 数 |
+|---|---:|---:|---:|---:|
+| `(32, 32)` | 1024 | 4 | 8 | 1 |
+| `(16, 32)` | 512 | 2 | 4 | 2 |
+| `(8, 32)` | 256 | 1 | 2 | 4 |
+| `(4, 32)` | 128 | ½ | 1 | 8 |
+
+表中按单个操作数的有效位数除以 4096 计算。峰值寄存器用量还取决于临时值、物理分块和变量活跃区间。查看本例的 `kernel.mlir` 可以看到，`(4, 32)` 会先加载 `8×32` 的 BF16 tile，再通过 `suvm.tile.extract_slice` 取出 `4×32`。逻辑尺寸减半，单次加载的数据量仍可能相同。
+
+**用户和 agent 的 autotune 顺序**
+
+1. 省略 `tile_size`，在合法化和融合后的 TIR 中记录 `tile.tile_size` 与 `tile.execution_domain_axes`。回填时先把执行轴映射回逻辑轴。例如，`for j, i in T.Tiles([N, M], tile_size=(32, 16))` 中的 `A_shared[i, j]` 对应 `16×32` 的矩阵 tile。串行轴填 1。
+2. 固定输入、dtype、布局、并行语义和展开参数，一次只调一个循环。上例依次试 `(32, 32)`、`(16, 32)`、`(8, 32)`。下面的命令从仓库根目录运行，最后加测较小的 `(4, 32)` 作为对照。
+3. 排除编译失败的候选，对同一调用产生的相同 ELF 去重。校验数值和尾块，检查寄存器溢出引起的额外访存，在相同条件下比较完整 kernel 的周期数。把自动基线也纳入比较，保留最快的正确配置。改变尺寸会改变剩余迭代次数，随后再调 `unroll` 和 `unroll_and_jam`。
+
+```bash
+python examples/sunmmio/elementwise/elementwise_add.py --m 256 --n 256
+for rows in 32 16 8 4; do
+    python examples/sunmmio/elementwise/elementwise_add.py --m 256 --n 256 --tile-size "$rows" 32
+done
+```
+
+#### 什么时候指定小 tile
+
+小逻辑域、偏移限制较强，或大 tile 引起寄存器溢出、实测变慢时，可以直接指定较小尺寸。显式尺寸与自动推断共用布局、偏移和访存检查，并须满足已有的 `T.annotate_tileview` 约束。无法精确实现时编译器会报错。
+
+- **一维向量**。连续 BF16 向量的 `tile_size=(512,)` 对应两个寄存器宽度。也可指定 `(128,)` 直接读写，或用 `(16,)` 从 64 字节对齐的 32 元素块中提取 16 个元素。切片写回时还要保留其他元素，可能增加一次读取。
+- **二维矩阵**。BF16 ZZ 矩阵可以从 `8×32` 的物理 tile 中提取 `(4, 4)`。这类窄切片需要完整落在一个物理 tile 内，并能整除循环域的两轴。例如，`[64, 64]` 可使用 `(4, 4)`，`[55, 55]` 可改用支持尾块谓词的全宽 tile，如 `(4, 32)`。
 
 ### 3.6 核间通讯
 
