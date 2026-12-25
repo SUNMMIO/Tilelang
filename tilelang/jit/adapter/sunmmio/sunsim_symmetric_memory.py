@@ -15,7 +15,24 @@ from .symmetric_memory import SymmetricMemory, SymmetricTensorSpec
 
 
 def _allocate_slots(device, specs):
-    return tuple(device.global_tensor(s.shape, s.dtype, placement=s.placement, layout=s.layout) for s in specs)
+    return tuple(device.global_tensor(s.shape_for_rank(device.index), s.dtype, placement=s.placement, layout=s.layout) for s in specs)
+
+
+def _check_existing_slots(group):
+    # A failed global_tensor can advance the rank cursor without recording a
+    # tensor. A later declaration would then skip or collide with a slot.
+    slots = group._tensor_slots
+    counts = [0] * len(group)
+    error = "Inconsistent SunSim tensor slots. Recreate the CommGroup before declaring symmetric memory."
+    for tensor in group._tensors:
+        rank, slot = tensor.device, tensor.slot
+        if not 0 <= rank < len(group) or slot != counts[rank] or slot >= len(slots) or slots[slot] != (tensor.addr, tensor.local_bytes):
+            raise ValueError(error)
+        counts[rank] += 1
+    if max(counts) != len(slots) or any(group._declared.get(rank, 0) != count for rank, count in enumerate(counts)):
+        raise ValueError(error)
+    if len(set(counts)) != 1:
+        raise ValueError("Declare symmetric memory before unmatched ordinary tensor slots.")
 
 
 class SunsimSymmetricMemory(SymmetricMemory):
@@ -32,13 +49,7 @@ class SunsimSymmetricMemory(SymmetricMemory):
         if getattr(group, "_tilelang_symmetric_memory", None) is not None:
             raise ValueError("This CommGroup already has symmetric memory. Declare all tensors and kernels together.")
 
-        # All devices must start a fresh slot together. Otherwise global_tensor
-        # can collide with a previously declared ordinary tensor on a peer.
-        counts = [0] * len(group)
-        for tensor in group._tensors:
-            counts[tensor.device] += 1
-        if len(set(counts)) != 1:
-            raise ValueError("Declare symmetric memory before unmatched ordinary tensor slots.")
+        _check_existing_slots(group)
 
         cores = sunsim.commgroup.MESH_CORES
         prefix, alignment = map(int, tvm.ffi.get_global_func("tl.SuCommHeapLayout")())
@@ -50,11 +61,13 @@ class SunsimSymmetricMemory(SymmetricMemory):
             specs.append(SymmetricTensorSpec((cores, pool_bytes), np.uint8, sunsim.S16(0)))
         specs.extend(tensors.values())
 
-        # SunSim advances slot counters even on allocation failure. Probe a
-        # copy of the live allocator, including its capacity and prior usage.
-        probe_group = sunsim.CommGroup(devices=1)
+        # Replay every rank on a copy of the live allocator. SunSim checks
+        # equal per-core sizes when later ranks declare the same slot.
+        probe_group = sunsim.CommGroup(devices=len(group))
         probe_group._dram = copy(group._dram)
         probe = _allocate_slots(probe_group[0], specs)
+        for rank in range(1, len(group)):
+            _allocate_slots(probe_group[rank], specs)
         required = probe[-1].addr + probe[-1].local_bytes - probe[0].addr - prefix
         if heap_bytes is not None and required > heap_bytes:
             raise MemoryError(f"Symmetric allocations require {required} bytes per core, exceeding heap_bytes={heap_bytes}.")

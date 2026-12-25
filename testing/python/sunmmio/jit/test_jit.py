@@ -171,6 +171,7 @@ def test_remote_dram_abi_preserves_strided_footprint(dynamic):
     assert restored == abi
     requirement = restored.peer_writable_dram[0]
     assert requirement.required_bytes({"m": 3}) == (3 + 2 * 256 + 4) * 4
+    assert requirement.required_peer_bytes([{"m": 3}, {"m": 7}], "dst") == requirement.required_bytes({"m": 7})
     if dynamic:
         assert requirement.required_bytes({"m": 7}) == (3 + 6 * 256 + 4) * 4
         with pytest.raises(ValueError, match="missing scalar"):
@@ -179,6 +180,15 @@ def test_remote_dram_abi_preserves_strided_footprint(dynamic):
     del metadata["peer_writable_dram"]
     with pytest.raises(ValueError, match="missing required field.*peer_writable_dram"):
         SunmmioKernelABI.from_json_dict(metadata)
+
+
+def test_remote_dram_checks_bound_element_offset():
+    origin = tvm.tir.Var("origin", "int32")
+    buffer = tvm.tir.decl_buffer((32,), "float32", elem_offset=origin)
+    layout = CuteLayout([32], [32], [1], [1])
+    target = SunmmioDramRequirement.from_buffer(0, buffer, layout._inner)
+    with pytest.raises(ValueError, match="rank 1 .*'dst'.*element offset"):
+        target.required_peer_bytes([{"origin": 0}, {"origin": 32}], "dst")
 
 
 def test_sunmmio_abi_reorders_public_args_to_device_order():

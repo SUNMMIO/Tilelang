@@ -86,11 +86,29 @@ for rank, (_, inbox, observed) in enumerate(args):
     np.testing.assert_array_equal(inbox.result.reshape(16, 256), expected.reshape(16, 512)[:, 256:])
 ```
 
-- 每个 `CommGroup` 只构建一次。建议先声明对称资源，再申请普通 Tensor。构建时各 Rank 已声明的 SunSim slot 数量必须一致。
+- 每个 `CommGroup` 只构建一次。建议先声明对称资源，再申请普通 Tensor。构建时各 Rank 已声明的 SunSim slot 数量必须一致。如果普通分配失败导致 slot 游标与成功记录不符，请重新创建 `CommGroup`。对称分配自身的容量预检失败时，可以在同一组内调整规格后重试。
 - `shape` 描述单个 Rank 的逻辑形状，`placement` 和 `layout` 沿用 SunSim 规则。每个条目返回按 Rank 排列的原生 `GlobalTensor`。跨次仿真如需沿用上次输出，请显式设置 `tensor.array = tensor.result`。
 - 可选的 `heap_bytes` 限制每核控制块之后的地址跨度，包括信号池和分配间隙。SunSim 只分配实际需要的 slot。
 - `kernels` 传入共享这组资源的已编译 kernel。Host 取各 kernel 的 `dram_memory_signal_count` 最大值，按 ODMA 粒度对齐后分配独立信号池。每个信号占 8 字节，使用前清零。信号数为零的 kernel 不接收信号池指针。
 - 没有远端 DRAM 目标时，adapter 可以在第一次通信时自动构建控制块和所需信号池。后续启动不可扩容。若多个 kernel 的需求不同，请在首次启动前用 `SymmetricMemory.create(group=group, kernels=[...])` 统一声明。
+
+各 Rank 的逻辑形状不同时，可用 `SymmetricTensorSpec.per_rank` 按 Rank 顺序声明，所有 Rank 共用 dtype、placement 和 layout。
+例如，下面的双 Rank 规格可作为 `tensors={"B": spec}` 传给 `SymmetricMemory.create`。
+两个 Rank 的逻辑长度分别为 257 和 129，每核都预留 512 个 float32 元素，即 2048 字节。
+
+```python
+spec = SymmetricTensorSpec.per_rank(
+    shapes=[(257,), (129,)],
+    dtype=np.float32,
+    layout=sunsim.layout.HLayout(((512,),), ((1,),)),
+)
+```
+
+各 Rank 的每核物理容量必须相同，且足以覆盖所有发送方所需的最大范围。同一 Rank 内共享的动态维度仍需一致。
+发送端用本端的设备布局计算远端写入地址。启动前会检查远端目标在各 Rank 的元素起始偏移和各级步长是否一致。
+例如，分块矩阵 `(64, 128)` 和 `(128, 64)` 即使占用相同字节数，也会因行步长不同而被拒绝。
+逻辑形状可以不同，调用者仍需保证写入区域在接收端的有效范围内。
+启动前会检查组内所有待暂存数组的 dtype、逻辑形状和分片容量，包括本次未传入 kernel 的张量。纯输出张量可以保留 `array=None`。
 
 [信号资源测试](../codegen/test_dist_basic_opt_validate.py) · [对称内存测试](../jit/test_symmetric_memory.py) · [异址通信和重复启动测试](../jit/test_multi_chip.py)
 

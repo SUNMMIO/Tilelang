@@ -9,13 +9,26 @@ from typing import Any
 
 
 @dataclass(frozen=True)
-class SymmetricTensorSpec:
-    """A rank-local tensor description shared by all participants."""
+class _RankShapes:
+    values: tuple[tuple[int, ...], ...]
 
-    shape: tuple[int, ...]
+
+@dataclass(frozen=True)
+class SymmetricTensorSpec:
+    """One allocation with a common shape or explicit rank-local shapes."""
+
+    shape: tuple[int, ...] | _RankShapes
     dtype: Any
     placement: Any = None
     layout: Any = None
+
+    @classmethod
+    def per_rank(cls, shapes: Sequence[Sequence[int]], dtype: Any, placement: Any = None, layout: Any = None) -> SymmetricTensorSpec:
+        """Declare shapes in rank order with a shared dtype, placement and layout."""
+        return cls(_RankShapes(tuple(map(tuple, shapes))), dtype, placement, layout)
+
+    def shape_for_rank(self, rank: int) -> tuple[int, ...]:
+        return self.shape.values[rank] if isinstance(self.shape, _RankShapes) else self.shape
 
 
 class SymmetricMemory(ABC):
@@ -47,7 +60,11 @@ class SymmetricMemory(ABC):
         for name, spec in specs.items():
             if not isinstance(name, str) or not name or not isinstance(spec, SymmetricTensorSpec):
                 raise TypeError("Expected a mapping of nonempty names to SymmetricTensorSpec objects.")
-            if any(dim <= 0 for dim in spec.shape):
+            if isinstance(spec.shape, _RankShapes) and len(spec.shape.values) != len(group):
+                raise ValueError(
+                    f"Symmetric tensor {name!r} requires one shape per rank, got {len(spec.shape.values)} for {len(group)} ranks."
+                )
+            if any(dim <= 0 for rank in range(len(group)) for dim in spec.shape_for_rank(rank)):
                 raise ValueError(f"Symmetric tensor {name!r} requires positive dimensions.")
 
         from .sunsim_symmetric_memory import SunsimSymmetricMemory

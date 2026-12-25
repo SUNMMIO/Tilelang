@@ -269,6 +269,42 @@ def copy_dynamic_shard(shard_first, world_size: int = 2):
     return main
 
 
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def put_dynamic_prefix(world_size: int = 2):
+    n = T.dynamic("n")
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor((n,), T.placement.replicated(), T.float32),
+        B: T.MeshTensor((n,), T.placement.replicated(), T.float32),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            ready = T.dist.signal()
+            T.dist.put(A[:32], B[:32], (rank + 1) % world_size, signal=ready, submit=True)
+            T.dist.wait_signal(ready)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def put_dynamic_matrix_row(world_size: int = 2):
+    m, n = T.dynamic("m"), T.dynamic("n")
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor((m, n), T.placement.replicated(), T.float32),
+        B: T.MeshTensor((m, n), T.placement.replicated(), T.float32),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            ready = T.dist.signal()
+            T.dist.put(A[0, :32], B[32, :32], (rank + 1) % world_size, signal=ready, submit=True)
+            T.dist.wait_signal(ready)
+
+    return main
+
+
 class _GlobalTensor:
     def __init__(self, device, addr):
         self.device = device
@@ -479,9 +515,7 @@ def test_unregistered_remote_dram_requires_explicit_declaration(mock_sunsim):
 
 
 def test_local_dynamic_capacity_uses_own_padded_layout(mock_sunsim):
-    from testing.python.sunmmio.codegen.test_dist_basic_opt_validate import dynamic_layout_kernel
-
-    kernel = tilelang.compile(dynamic_layout_kernel.get_tir(world_size=2), target="sunmmio", execution_backend="sunmmio_sunsim")
+    kernel = put_dynamic_prefix.compile(world_size=2)
     kernel.adapter.abi = SunmmioKernelABI.from_json_dict(kernel.adapter.abi.to_json_dict())
     group = _CommGroup()
     args = [(group.allocate_tensor(rank), group.allocate_tensor(rank)) for rank in range(2)]
@@ -502,10 +536,7 @@ def test_local_dynamic_capacity_uses_own_padded_layout(mock_sunsim):
 
 
 def test_dynamic_remote_dram_uses_largest_sender_layout(mock_sunsim):
-    from testing.python.sunmmio.codegen.test_dist_basic_opt_validate import dynamic_layout_kernel
-
-    func = dynamic_layout_kernel.get_tir(world_size=2)
-    kernel = tilelang.compile(func, target="sunmmio", execution_backend="sunmmio_sunsim")
+    kernel = put_dynamic_prefix.compile(world_size=2)
     group = _CommGroup()
     rank_args = [(group.allocate_tensor(rank), group.allocate_tensor(rank)) for rank in range(2)]
     for (src, dst), size in zip(rank_args, (257, 129), strict=True):
@@ -611,6 +642,77 @@ def sunsim_runtime(request, tmp_path, monkeypatch):
             return factory.compile(world_size=world_size, **kwargs)
 
     return sunsim, compile_kernel
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+def test_dynamic_remote_dram_rank_shapes(sunsim_runtime, tmp_path):
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(put_dynamic_prefix)
+    group = sunsim.CommGroup(devices=2)
+    shapes = [(257,), (129,)]
+    layout = sunsim.layout.HLayout(((512,),), ((1,),))
+    spec = SymmetricTensorSpec.per_rank(shapes=shapes, dtype=np.float32, layout=layout)
+    dst = SymmetricMemory.create(group=group, kernels=[kernel], tensors={"B": spec})["B"]
+    assert [t.shape for t in dst] == shapes
+    assert [t.local_bytes for t in dst] == [2048, 2048]
+    args = []
+    for rank, (size,) in enumerate(shapes):
+        dst[rank].array = np.full(size, -1, np.float32)
+        src = group[rank].global_tensor(data=np.arange(size, dtype=np.float32) + 1000 * rank, layout=layout)
+        args.append((src, dst[rank]))
+
+    # Within one rank, A and B must still agree on n.
+    wrong = group[1].global_tensor((257,), np.float32, layout=layout)
+    with pytest.raises(ValueError, match=r"rank 1 .*'B' shape\[0\] must be 257, got 129"):
+        kernel(group=group, rank_args=[args[0], (wrong, dst[1])])
+    assert not group._compute_launches
+
+    result = kernel(group=group, rank_args=args, timeout=120, working_dir=tmp_path / "dynamic")
+    assert result.exit_code == 0
+    for rank, (size,) in enumerate(shapes):
+        expected = np.full(size, -1, np.float32)
+        expected[:32] = args[1 - rank][0].array[:32]
+        np.testing.assert_array_equal(dst[rank].result, expected)
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize(
+    "peer_shape,compatible",
+    [((128, 64), False), ((64, 128), True), ((64, 127), True)],
+    ids=["different-stride", "same-shape", "same-padded-stride"],
+)
+def test_remote_matrix_coordinates(sunsim_runtime, tmp_path, peer_shape, compatible):
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(put_dynamic_matrix_row)
+    group = sunsim.CommGroup(devices=2)
+    shapes = [(64, 128), peer_shape]
+    layout = sunsim.layout.blockwise()
+    spec = SymmetricTensorSpec.per_rank(shapes, np.float32, layout=layout)
+    dst = SymmetricMemory.create(group=group, kernels=[kernel], tensors={"B": spec})["B"]
+    args = []
+    for rank, shape in enumerate(shapes):
+        data = np.arange(np.prod(shape), dtype=np.float32).reshape(shape) + 10000 * rank
+        src = group[rank].global_tensor(data=data, layout=layout)
+        dst[rank].array = np.full(shape, -1, np.float32)
+        assert src.local_bytes == dst[rank].local_bytes == 32768
+        args.append((src, dst[rank]))
+
+    if not compatible:
+        with pytest.raises(ValueError, match="rank 1 .*'B'.*incompatible device layout.*strides"):
+            kernel(group=group, rank_args=args)
+        assert not group._compute_launches
+        return
+
+    result = kernel(group=group, rank_args=args, timeout=120, working_dir=tmp_path)
+    assert result.exit_code == 0
+    for rank, shape in enumerate(shapes):
+        expected = np.full(shape, -1, np.float32)
+        expected[32, :32] = args[1 - rank][0].array[0, :32]
+        np.testing.assert_array_equal(dst[rank].result, expected)
+        replicas = dst[rank].results
+        assert len(replicas) == 16 and all(data == replicas[0] for data in replicas)
 
 
 @pytest.mark.sunmmio_sunsim

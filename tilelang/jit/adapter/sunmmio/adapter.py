@@ -413,7 +413,7 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
             name = self.abi.device_param_names[index]
             # Each sender computes the peer address using its own launch
             # scalars. Every potential receiver must cover the largest span.
-            required = max(target.required_bytes(bindings) for bindings in rank_bindings)
+            required = target.required_peer_bytes(rank_bindings, name)
             for rank, args in enumerate(device_args):
                 self._check_dram_tensor(args[index], target.dtype, required, f"Sunmmio rank {rank} remote-writable DRAM argument {name!r}")
 

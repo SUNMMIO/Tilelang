@@ -17,6 +17,9 @@ beta software, minor releases may still contain explicitly documented compatibil
 - Layout inference, memory effects, synchronization, and pipeline scheduling
   support for these operations. Device library linking and execution belong to
   the downstream integration; this change does not add runtime library packaging.
+- SunSim's `SymmetricTensorSpec.per_rank` supports different logical shapes across
+  ranks when per-core capacities match and the device layouts map shared
+  coordinates to the same offsets.
 
 ### Changed
 

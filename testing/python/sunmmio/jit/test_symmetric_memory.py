@@ -23,6 +23,10 @@ def test_backend_and_resource_declarations():
         SymmetricMemory.create(group=[0, 1], kernels=[_kernel(), _kernel(world_size=4)])
     with pytest.raises(ValueError, match="positive dimensions"):
         SymmetricMemory.create(group=[0, 1], kernels=[_kernel()], tensors={"empty": SymmetricTensorSpec((0,), np.int32)})
+    with pytest.raises(ValueError, match="one shape per rank"):
+        SymmetricMemory.create(group=[0, 1], kernels=[_kernel()], tensors={"dst": SymmetricTensorSpec.per_rank([(257,)], np.float32)})
+    with pytest.raises(ValueError, match="positive dimensions"):
+        SymmetricMemory.create(group=[0, 1], kernels=[_kernel()], tensors={"dst": SymmetricTensorSpec.per_rank([(257,), (0,)], np.float32)})
 
 
 @pytest.fixture
@@ -31,6 +35,49 @@ def sunsim():
     if not hasattr(runtime, "CommGroup"):
         pytest.skip("requires sunsim.CommGroup")
     return runtime
+
+
+def _allocation_state(group):
+    return dict(group._declared), tuple(group._tensor_slots), tuple(map(id, group._tensors)), group._dram.high_water
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("rank", [0, 1])
+def test_failed_ordinary_slot_leaves_group_unusable(sunsim, rank):
+    from sunsim.memmap import DEFAULT_DRAM_SIZE
+
+    group = sunsim.CommGroup(devices=2)
+    with pytest.raises(MemoryError):
+        group[rank].global_tensor((DEFAULT_DRAM_SIZE + 1,), np.uint8)
+    before = _allocation_state(group)
+    with pytest.raises(ValueError, match="Recreate the CommGroup"):
+        SymmetricMemory.create(group=group, kernels=[_kernel()], tensors={"dst": SymmetricTensorSpec((256,), np.int32)})
+    assert _allocation_state(group) == before
+    assert not hasattr(group, "_tilelang_symmetric_memory")
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+def test_per_rank_shapes_preflight_all_slot_sizes(sunsim):
+    group = sunsim.CommGroup(devices=2)
+    for rank in range(2):
+        group[rank].global_tensor((256,), np.int32)
+    before = _allocation_state(group)
+    # The second rank needs only half as many bytes with the default layout.
+    spec = SymmetricTensorSpec.per_rank([(512,), (256,)], np.float32)
+    with pytest.raises(ValueError, match="1024.*2048"):
+        SymmetricMemory.create(group=group, kernels=[_kernel()], tensors={"B": spec})
+    assert _allocation_state(group) == before
+    assert not hasattr(group, "_tilelang_symmetric_memory")
+
+    spec = SymmetricTensorSpec.per_rank([(257,), (129,)], np.float32, layout=sunsim.layout.HLayout(((512,),), ((1,),)))
+    memory = SymmetricMemory.create(group=group, kernels=[_kernel()], tensors={"B": spec})
+    targets = memory["B"]
+    assert [t.shape for t in targets] == [(257,), (129,)]
+    assert [t.local_bytes for t in targets] == [2048, 2048]
+    assert targets[0].addr - memory.bases[0] == targets[1].addr - memory.bases[1]
+    memory.validate_tensor("B", targets)
 
 
 @pytest.mark.sunmmio_sunsim
@@ -124,9 +171,10 @@ def test_existing_slots_count_toward_device_capacity_on_retry(sunsim):
     # Metadata only. Leave room for the control prefix and one aligned block.
     for rank in range(2):
         group[rank].global_tensor((DEFAULT_DRAM_SIZE - prefix - alignment,), np.uint8)
+    before = _allocation_state(group)
     with pytest.raises(MemoryError):
         SymmetricMemory.create(group=group, kernels=[_kernel()], tensors={"dst": SymmetricTensorSpec((2 * alignment,), np.uint8)})
-    assert len(group._tensors) == len(group)
+    assert _allocation_state(group) == before
 
     memory = SymmetricMemory.create(group=group, kernels=[_kernel()], tensors={"dst": SymmetricTensorSpec((alignment,), np.uint8)})
     assert all(t.local_bytes == alignment for t in memory["dst"])
