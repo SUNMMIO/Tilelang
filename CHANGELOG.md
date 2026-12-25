@@ -15,6 +15,15 @@ beta software, minor releases may still contain explicitly documented compatibil
 - Layout inference, memory effects, synchronization, and pipeline scheduling
   support for these operations. Device library linking and execution belong to
   the downstream integration; this change does not add runtime library packaging.
+- SunMMIO `T.Tiles` accepts an exact per-loop `tile_size` in logical axis order.
+  Omit it for automatic TileView inference. Incompatible sizes fail at compile
+  time. See the [tile tuning guide](docs/sunmmio/sunmmio_tilelang_user_guide.md#35-tile-loop).
+
+### Fixed
+
+- SunMMIO tile planning checks ZZ block boundaries for offset accesses.
+- GEMM initialization preserves the accumulator clear when a loop bound reads
+  mutable storage.
 
 ## [0.1.0] - 2026-09-04
 

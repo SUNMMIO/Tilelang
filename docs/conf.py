@@ -24,6 +24,8 @@ autodoc_typehints = "description"
 source_suffix = {".rst": "restructuredtext", ".md": "markdown"}
 
 myst_enable_extensions = ["colon_fence", "deflist"]
+# Resolve GitHub-style links to numbered sections such as #35-tile-loop.
+myst_heading_anchors = 3
 
 redirects = {
     "get_started/try_out": "../index.html#getting-started",
