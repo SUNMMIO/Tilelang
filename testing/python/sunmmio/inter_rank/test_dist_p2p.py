@@ -275,7 +275,7 @@ def test_p2p_reaches_device_leaf_ops():
     assert device_names.count("tl.dist_signal") == 0
     assert device_names.count("tl.dist_put_") == 1
     assert device_names.count("tl.dist_wait_signal_") == 1
-    assert device_names.count("tl.dist_wait_send") == 2
+    assert device_names.count("tl.dist_wait_send") == 1
     assert device_names.count("tl.dist_submit_") == 1
 
     script = device_func.script()

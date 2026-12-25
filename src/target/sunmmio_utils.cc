@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/logging.h>
@@ -49,6 +50,29 @@ int64_t StaticIntOrNegative(const PrimExpr &expr, arith::Analyzer *analyzer) {
     return -1;
   }
   return imm->value;
+}
+
+// Sufficient injectivity check, allowing gaps for physical padding. Each
+// mode must step over the entire span of the lower-stride modes.
+bool HasDisjointModes(const std::vector<int64_t> &shape,
+                      const std::vector<int64_t> &strides) {
+  if (shape.size() != strides.size())
+    return false;
+  std::vector<std::pair<int64_t, int64_t>> axes;
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (shape[i] <= 0)
+      return false;
+    if (shape[i] > 1)
+      axes.emplace_back(strides[i], shape[i]);
+  }
+  std::sort(axes.begin(), axes.end());
+  FiniteWidthInteger::Wide span = 1;
+  for (auto [stride, extent] : axes) {
+    if (stride < span)
+      return false;
+    span += FiniteWidthInteger::Wide(extent - 1) * stride;
+  }
+  return span <= INT64_MAX;
 }
 
 std::vector<int64_t> GetScalarAccessLayoutExtents(
@@ -214,6 +238,44 @@ SelectScalarTilePattern(const tir::Buffer &buffer, int tile_rank,
 }
 
 } // namespace
+
+bool HasInjectiveSunmmioLayout(const Layout &layout) {
+  auto *cute = layout.as<CuteLayoutNode>();
+  if (!cute)
+    return false;
+  const auto modes = cute->GetModeShape();
+  // A single unit-stride mode maps i to i for any runtime extent.
+  if (cute->GetDimLevels().size() == 1 && modes.size() == 1 &&
+      !modes[0].as<IntImmNode>())
+    return is_one(cute->GetModeStride()[0]);
+  std::vector<int64_t> shape, strides;
+  for (const auto &extent : modes)
+    shape.push_back(GetStaticIntValue(extent));
+  for (const auto &stride : cute->GetModeStride())
+    strides.push_back(GetStaticIntValue(stride));
+  return HasDisjointModes(shape, strides);
+}
+
+bool HasCompactSunmmioStrides(const tir::Buffer &buffer) {
+  if (buffer->strides.empty())
+    return true;
+  if (buffer->strides.size() != buffer->shape.size())
+    return false;
+  // MeshTensor can spell out the row-major strides, including (1,) for
+  // vectors. Only the dimensions inside an axis determine its stride.
+  int64_t expected = 1;
+  for (size_t i = buffer->shape.size(); i > 0; --i) {
+    if (GetStaticIntValue(buffer->strides[i - 1]) != expected)
+      return false;
+    if (i > 1) {
+      int64_t extent = GetStaticIntValue(buffer->shape[i - 1]);
+      if (extent <= 0 || expected > INT64_MAX / extent)
+        return false;
+      expected *= extent;
+    }
+  }
+  return true;
+}
 
 std::optional<SunmmioScalarTileAccessPlan> PlanSunmmioScalarTileAccess(
     const tir::Buffer &buffer, const ffi::Array<PrimExpr> &indices,
@@ -401,6 +463,7 @@ tir::Region GetSunmmioScalarTileAccessRegion(
   }
   arith::Analyzer local;
   std::vector<int64_t> widths(indices.size(), 1);
+  bool preserve_outer = false;
   if (plan) {
     for (size_t i = 0; i < plan->tiled_dims.size(); ++i)
       widths[plan->tiled_dims[i]] = plan->tile_shape[i];
@@ -431,6 +494,12 @@ tir::Region GetSunmmioScalarTileAccessRegion(
                                           levels, modes, strides);
     if (!carrier || carrier->empty() || carrier->size() > 2)
       return region;
+    // Preserve only coordinates outside the written tile. A widened
+    // carrier or overlapping layout may reach another logical slot.
+    preserve_outer = same_iteration && logical.size() < indices.size() &&
+                     layouts.count(buffer) && *carrier == logical &&
+                     HasCompactSunmmioStrides(buffer) &&
+                     HasDisjointModes(modes, strides);
     size_t axis = 0;
     for (size_t d = 0; d < widths.size(); ++d)
       if (interior_shape[d])
@@ -459,37 +528,31 @@ tir::Region GetSunmmioScalarTileAccessRegion(
     auto value = facts.Analyze(indices[dim]);
     auto size = FiniteWidthInteger::Literal(shape[dim]);
     int64_t tile = widths[dim];
-    // Keep the expression only after its finite-width operations have been
-    // modeled, with room for the range endpoints and their difference.
-    if (same_iteration && interior_shape.empty() && value.valid &&
-        value.range.lo > INT64_MIN / 4 && value.range.hi < INT64_MAX / 4 &&
-        indices.size() <= 64) {
-      PrimExpr start = cast(DataType::Int(64), value.expr);
-      same_iteration->push_back(Range::FromMinExtent(
-          floordiv(start, IntImm(DataType::Int(64), tile)) *
-              IntImm(DataType::Int(64), tile),
-          IntImm(DataType::Int(64), tile)));
-    } else if (same_iteration && interior_shape.empty() &&
-               indices.size() <= 64) {
-      same_iteration->push_back(region[dim]);
-    }
     // Return only safe numeric envelopes. Passing the original cast expression
     // to IntSet would reintroduce the mathematical-integer simplification bug.
-    if (!value.valid || !size || value.range.lo < 0 ||
-        value.range.hi >= *size) {
-      region.Set(dim, Range::FromMinExtent(0, shape[dim]));
-      continue;
+    if (value.valid && size && value.range.lo >= 0 && value.range.hi < *size) {
+      auto begin = value.range.lo / tile * tile;
+      auto end = (value.range.hi / tile + 1) * tile;
+      if (end <= INT64_MAX)
+        region.Set(
+            dim,
+            Range::FromMinExtent(
+                IntImm(DataType::Int(64), static_cast<int64_t>(begin)),
+                IntImm(DataType::Int(64), static_cast<int64_t>(end - begin))));
     }
-    auto begin = value.range.lo / tile * tile;
-    auto end = (value.range.hi / tile + 1) * tile;
-    if (end > INT64_MAX) {
-      region.Set(dim, Range::FromMinExtent(0, shape[dim]));
-      continue;
+    // Keep the expression only after its finite-width operations have been
+    // modeled, with room for the range endpoints and their difference.
+    if (same_iteration && indices.size() <= 64 &&
+        (interior_shape.empty() || preserve_outer)) {
+      Range current = region[dim];
+      if ((!preserve_outer || !interior_shape[dim]) && value.valid &&
+          value.range.lo > INT64_MIN / 4 && value.range.hi < INT64_MAX / 4) {
+        PrimExpr start = cast(DataType::Int(64), value.expr);
+        IntImm width(DataType::Int(64), tile);
+        current = Range::FromMinExtent(floordiv(start, width) * width, width);
+      }
+      same_iteration->push_back(current);
     }
-    region.Set(
-        dim, Range::FromMinExtent(
-                 IntImm(DataType::Int(64), static_cast<int64_t>(begin)),
-                 IntImm(DataType::Int(64), static_cast<int64_t>(end - begin))));
   }
   return region;
 }

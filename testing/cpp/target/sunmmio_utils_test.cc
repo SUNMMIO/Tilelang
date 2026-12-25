@@ -3,6 +3,7 @@
 #include <limits>
 
 #include "comm.h"
+#include "layout/cute_layout.h"
 #include "sunmmio_utils.h"
 #include "tileview/tileview_planner_common.h"
 
@@ -138,6 +139,53 @@ TEST(SunmmioDirectTransferTest, A4EMapsCommunicationDirectionsToLinks) {
       target, CommunicationDirections::kHorizontalAndVertical,
       kSunmmioScopeRSRAM, DataType::Float(16), kSunmmioScopeRSRAM,
       DataType::Float(16)));
+}
+
+TEST(SunmmioStoreRegionTest, LayoutProofUsesCoveredModeSpan) {
+  auto layout = [](PrimExpr stride) {
+    return CuteLayout({5, 4096}, {5, 128, 32}, {stride, 1, 128}, {1, 2});
+  };
+  EXPECT_FALSE(HasInjectiveSunmmioLayout(layout(3968)));
+  EXPECT_TRUE(HasInjectiveSunmmioLayout(layout(4096)));
+  EXPECT_TRUE(HasInjectiveSunmmioLayout(layout(4224)));
+  EXPECT_FALSE(HasInjectiveSunmmioLayout(layout(tir::Var("stride"))));
+  EXPECT_FALSE(
+      HasInjectiveSunmmioLayout(CuteLayout({5, 32}, {5, 64}, {32, 1}, {1, 1})));
+}
+
+TEST(SunmmioStoreRegionTest, DynamicVectorRequiresKnownUnitStride) {
+  tir::Var n("n"), stride("stride");
+  auto vector = [&](PrimExpr step) {
+    return CuteLayout({n}, {n}, {step}, {1});
+  };
+  EXPECT_TRUE(HasInjectiveSunmmioLayout(vector(1)));
+  EXPECT_FALSE(HasInjectiveSunmmioLayout(vector(0)));
+  EXPECT_FALSE(HasInjectiveSunmmioLayout(vector(stride)));
+  EXPECT_FALSE(
+      HasInjectiveSunmmioLayout(CuteLayout({2, n}, {2, n}, {32, 1}, {1, 1})));
+}
+
+TEST(SunmmioStoreRegionTest, OnlyIndependentOuterCoordinatesStayExact) {
+  auto config = GetSunmmioTileProcessorConfig(MakeA4ETarget());
+  auto buf =
+      tir::decl_buffer({2, 2, 32}, DataType::Float(32), "buf", "shared.rsram");
+  tir::Var group("group"), lane("lane");
+  auto footprint = [&](int stride, int width) {
+    CuteLayout layout(buf->shape, {2, 32, 1, 32, 1},
+                      {stride, 32, 2048, 1, 2048}, {1, 2, 2});
+    tir::Region exact;
+    GetSunmmioScalarTileAccessRegion(buf, {group, 0, lane}, {{buf, layout}},
+                                     config, nullptr, nullptr, {0, 0, width},
+                                     &exact);
+    return exact;
+  };
+  auto exact = footprint(1024, 32);
+  ASSERT_EQ(exact.size(), 3U);
+  EXPECT_TRUE(StructuralEqual()(exact[0]->min, cast(DataType::Int(64), group)));
+  EXPECT_TRUE(tir::is_one(exact[0]->extent));
+  EXPECT_EQ(Downcast<IntImm>(exact[2]->extent)->value, 32);
+  EXPECT_TRUE(footprint(32, 32).empty());  // Slots alias in the covered layout.
+  EXPECT_TRUE(footprint(1024, 4).empty()); // Physical carrier is wider.
 }
 
 TEST(SunmmioTileChunkAlignmentTest, LargeStaticExtentsDoNotOverflow) {

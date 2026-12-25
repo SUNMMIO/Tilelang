@@ -6,3 +6,4 @@ from .libgen import (  # noqa: F401
     SunmmioSuDeckLibraryGenerator,
     SunmmioSunsimLibraryGenerator,
 )
+from .symmetric_memory import SymmetricMemory, SymmetricTensorSpec  # noqa: F401

@@ -17,6 +17,20 @@ beta software, minor releases may still contain explicitly documented compatibil
 - Layout inference, memory effects, synchronization, and pipeline scheduling
   support for these operations. Device library linking and execution belong to
   the downstream integration; this change does not add runtime library packaging.
+- SunSim's `SymmetricTensorSpec.per_rank` supports different logical shapes across
+  ranks when per-core capacities match and the device layouts map shared
+  coordinates to the same offsets.
+
+### Changed
+
+- SunSim kernels that write to another rank's DRAM now require targets allocated
+  through `SymmetricMemory.create`. Declare all remote targets and pass all kernels
+  sharing the `CommGroup` before its first communication launch. The DRAM signal
+  pool has a fixed capacity once allocated. See the
+  [migration example](testing/python/sunmmio/inter_rank/README.md#sunsim-对称内存).
+- SunMMIO kernels can overlap local work with SuComm initialization. In Direct
+  mode, the compiler skips redundant send waits before submission and preserves
+  waits that protect source buffers from early reuse.
 
 ## [0.1.0] - 2026-09-04
 

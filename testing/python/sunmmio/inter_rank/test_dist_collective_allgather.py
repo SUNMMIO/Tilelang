@@ -280,7 +280,7 @@ def test_allgather_all_axes_reach_device_tir(axis):
     assert "tl.tileop.dist_allgather" not in collective_names
     assert device_names.count("tl.dist_put_") == 3
     assert device_names.count("tl.dist_wait_signal_") == 1
-    assert device_names.count("tl.dist_wait_send") == 2
+    assert device_names.count("tl.dist_wait_send") == 1
     assert device_names.count("tl.dist_submit_") == 1
 
 

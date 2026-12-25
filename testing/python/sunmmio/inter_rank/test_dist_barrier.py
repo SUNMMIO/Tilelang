@@ -129,7 +129,7 @@ def test_barrier_reaches_stable_device_leaves():
     assert "tl.dist_expect_" not in injected_names
     assert injected_names.count("tl.dist_signal_put_") == 3
     assert injected_names.count("tl.dist_submit_") == 1
-    assert injected_names.count("tl.dist_wait_send") == 2
+    assert injected_names.count("tl.dist_wait_send") == 1
     assert injected_names.count("tl.dist_wait_signal_") == 1
     assert "_generation" not in injected_script
     assert injected_script.count('"sram_flagreg_inc", 0, T.uint8(0)') == 3
