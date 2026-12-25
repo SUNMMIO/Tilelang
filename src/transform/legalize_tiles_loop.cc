@@ -437,6 +437,7 @@ private:
         n->annotations.erase(attr::kTileDomain);
         n->annotations.erase(attr::kTileLoopStage);
         n->annotations.erase(attr::kTileLoopUnroll);
+        n->annotations.erase(attr::kTileLoopUnrollAndJam);
         n->annotations.erase(attr::tile_tile_size);
         n->annotations.erase(attr::tile_execution_domain_axes);
         n->annotations.erase(attr::tile_execution_axis);
@@ -551,7 +552,9 @@ private:
       if (TilesParallelWriteChecker::IsParallelTileLoop(loop)) {
         TilesParallelWriteChecker::Check(ffi::GetRef<For>(loop));
       }
-      if (domain.size() == 1) {
+      // The pack rewrite chooses its own lane count and bypasses planning.
+      auto requested_size = loop->annotations.Get(attr::tile_tile_size);
+      if (domain.size() == 1 && !requested_size) {
         if (auto packed = TryPackLanes(loop, layout_map_,
                                        tile_processor_config_, allocated_))
           return packed.value();
@@ -565,7 +568,16 @@ private:
                                                 tileviews_, layout_map_,
                                                 tile_processor_config_);
       if (!plan.has_value()) {
-        bool drops_unroll = loop->annotations.count(attr::kTileLoopUnroll) != 0;
+        ICHECK(!requested_size)
+            << "Cannot realize T.Tiles tile_size " << requested_size.value()
+            << " for domain " << domain
+            << ". Check buffer layouts, access offsets and "
+               "T.annotate_tileview.";
+        bool drops_unroll = std::any_of(
+            scope_loops.begin(), scope_loops.end(), [](const ForNode *axis) {
+              return axis->annotations.count(attr::kTileLoopUnroll) != 0 ||
+                     axis->annotations.count(attr::kTileLoopUnrollAndJam) != 0;
+            });
         LOG(WARNING) << "T.Tiles domain " << domain
                      << " cannot infer a legal TileView and is falling back "
                         "to scalar serial loops using tile.pick/tile.set. This "

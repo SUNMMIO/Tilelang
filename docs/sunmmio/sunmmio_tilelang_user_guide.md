@@ -356,6 +356,8 @@ for i, j in T.Tiles(C_shared, parallel=True):
 
 `parallel=True` means there is no loop-carried dependency between different tile iterations. If the loop body contains accumulation, reduction, or dependencies across iterations, users should use an explicit reduce form or avoid marking the loop as parallel. Complex access patterns are recommended to be used together with `T.annotate_tileview`.
 
+For autotuning, start from the inferred tile and try larger legal sizes first to improve Vector Core register utilization. See [Tile loop tuning](#35-tile-loop) for the mixed-precision example and small-tile constraints.
+
 Usage constraints:
 
 - Nested `T.Tiles` is not supported.
@@ -796,7 +798,7 @@ ODMA transpose is asynchronous. The compiler inserts synchronization before a de
 **`T.Tiles`**
 
 ```python
-for i, j in T.Tiles(domain, parallel=False, unroll=None):
+for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, tile_size=None):
     ...
 ```
 
@@ -804,11 +806,60 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None):
 
 - `domain`: logical loop domain. The recommended form is an explicit shape, such as `[block_M, block_N]`. A buffer can also be passed, meaning `buffer.shape` is used.
 - `parallel`: whether to declare that there is no cross-iteration dependency between different tile iterations. The default is `False`.
-- `unroll`: optional best-effort loop-unroll tuning hint. Supported values are `1`, `2`, `4`, `8`, and `16`; the default `None` emits no hint. It is forwarded only when `T.Tiles` is legalized to a native tile loop. If TileView planning falls back to scalar loops, the compiler drops the hint and emits a diagnostic. When tile-loop fusion combines multiple scopes, unset hints are ignored and the smallest explicit factor is retained.
-- Return value: tile loop iteration variables. The number of variables is determined by the rank of `domain`.
+- `unroll` requests loop unrolling by a factor of `1`, `2`, `4`, `8`, or `16`. A single factor applies to the outermost loop. A tuple gives one factor per logical axis. For example, `unroll=(None, 4)` leaves the first axis unspecified and requests four iterations on the second.
+- `unroll_and_jam` requests unrolling with fusion of the inner loops. It accepts the same factors and tuples as `unroll`. When scopes fuse, the compiler takes the smallest explicit factor for each hint on each shared loop. Scalar fallback drops both hints.
+- `tile_size` is a keyword-only, exact execution size for this loop. Pass a tuple or list of positive static integers in logical `domain` order, one per axis. Different loops over the same buffer can choose different sizes.
+- The loop returns one iteration variable per logical axis.
 
 When the loop body contains accumulation, reduction, or cross-iteration dependencies, do not set `parallel` to `True`.
 `unroll` does not request fast math and does not guarantee that the final backend will unroll the loop. Downstream optimization may preserve, change, or ignore the hint, so the optimized LLVM IR and final ELF can remain unchanged. Treat it as a kernel tuning parameter and validate correctness, code size, register/stack use, and cycles for the selected workload.
+
+#### Autotuning for Vector Core register utilization
+
+**Keep automatic inference as the baseline, then try large legal tiles first.** The primary reason to set `tile_size` is to make better use of Vector Core registers. A larger tile can fill otherwise unused lanes and reduce the number of loop iterations. Once lanes are full, grouping more independent work can still help scheduling, at the cost of more live values.
+
+**Why a single FP32 tile mattered.** An A4E vector register holds 4096 bits, or 256 BF16 elements or 128 FP32 elements. The [earlier per-buffer planner](https://github.com/SUNMMIO/Tilelang/blob/163a5e02cefc705b29b039adf5e812d78c8d704d/src/tileview/tileview_planner_common.cc#L114-L125) limited each full operand to one register. At 32 columns, one register fits `256 ÷ 32 = 8` rows of BF16 or `128 ÷ 32 = 4` rows of FP32. BF16 operands could share `(8, 32)`. Adding one full FP32 input or output tile could force the whole loop down to `(4, 32)`. Each BF16 tile then carried only `4 × 32 × 16 = 2048` bits of useful data. An FP32 scalar or a projected bias vector has a different footprint.
+
+[Current TileView inference](../../src/tileview/tileview_planner.cc) starts with a shared budget of 256 logical elements on A4E. It prefers large compatible tiles within that budget and accounts for layouts, offsets and manual TileViews. An explicit size can exceed the default budget. A full FP32 operand can now span two register widths at `(8, 32)`. Inference aims for an efficient legal baseline. It cannot predict the fastest executable for every workload.
+
+The [elementwise addition example](../../examples/sunmmio/elementwise/elementwise_add.py) exposes `tile_size` as a kernel parameter. The excerpt omits allocation, DMA and the outer loops.
+
+```python
+# With --m 256 --n 256 on a 4×4 mesh, each core owns a distinct 64×64 shard.
+# Each iteration of the outer loops stages one 32×32 ZZ block in RSRAM.
+# A_shared and B_shared are BF16. C_shared is FP32.
+for i, j in T.Tiles([block_M, block_N], tile_size=tile_size):
+    C_shared[i, j] = A_shared[i, j] + B_shared[i, j]
+```
+
+| `tile_size` | Elements | Register widths per BF16 input | Register widths for the FP32 output | Logical tiles per 32×32 block |
+|---|---:|---:|---:|---:|
+| `(32, 32)` | 1024 | 4 | 8 | 1 |
+| `(16, 32)` | 512 | 2 | 4 | 2 |
+| `(8, 32)` | 256 | 1 | 2 | 4 |
+| `(4, 32)` | 128 | ½ | 1 | 8 |
+
+The register columns count useful bits per operand divided by 4096. Peak register usage depends on temporaries, partitioning and overlapping lifetimes. Inspect `kernel.mlir` for the example at `(4, 32)`. The BF16 loads fetch `8×32` tiles and `suvm.tile.extract_slice` selects `4×32` from each. Halving the logical tile can leave the bytes per load unchanged.
+
+**Search procedure for users and agents**
+
+1. Omit `tile_size` and record the inferred `tile.tile_size` and `tile.execution_domain_axes` after legalization and fusion. Map execution axes back to logical axes before replaying the size. With `for j, i in T.Tiles([N, M], tile_size=(32, 16))`, the access `A_shared[i, j]` uses a `16×32` tile. Use extent 1 on serial axes.
+2. Hold the inputs, dtype, layout, parallelism and unroll settings fixed. Change one loop at a time. For the example above, try `(32, 32)`, `(16, 32)` and `(8, 32)` in that order. The commands below run from the repository root and include the smaller `(4, 32)` as a control.
+3. Skip infeasible requests and deduplicate identical ELFs for the same invocation. Verify numerical results, including tails. Check spill traffic and compare full-kernel cycles under the same conditions. Keep the fastest correct candidate, including the baseline. Revisit `unroll` and `unroll_and_jam` after changing the tile size because the remaining trip counts change.
+
+```bash
+python examples/sunmmio/elementwise/elementwise_add.py --m 256 --n 256
+for rows in 32 16 8 4; do
+    python examples/sunmmio/elementwise/elementwise_add.py --m 256 --n 256 --tile-size "$rows" 32
+done
+```
+
+#### When to request a smaller tile
+
+Use a smaller size for a small domain or a restrictive offset, or when larger candidates increase spills or slow the kernel. Explicit sizes share the layout, offset and access checks used by inference and must agree with `T.annotate_tileview`. The compiler reports an error if it cannot realize the exact request.
+
+- **1D.** For a contiguous BF16 vector, `tile_size=(512,)` spans two register widths. The same loop may legally request `(128,)` for direct transfers or `(16,)` for a slice of a 64-byte aligned, 32-element block. A sliced store must preserve the other elements and may cost an extra read.
+- **2D.** A BF16 ZZ matrix can use `(4, 4)` slices of an `8×32` physical tile. Each narrow slice must fit in one physical tile and divide both logical domain axes. A `[64, 64]` domain can use `(4, 4)`. For `[55, 55]`, use a full-width tile such as `(4, 32)` that supports predicated tails.
 
 ### 3.6 Inter-Core Communication
 

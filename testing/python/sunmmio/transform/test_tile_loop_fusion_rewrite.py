@@ -72,6 +72,8 @@ def two_consecutive_tile_scopes_kernel(
     dtype="float16",
     first_unroll=None,
     second_unroll=None,
+    first_jam=None,
+    second_jam=None,
 ):
     @T.prim_func
     def main(A: T.Tensor((block_m, block_n), dtype), B: T.Tensor((block_m, block_n), dtype)):
@@ -96,9 +98,9 @@ def two_consecutive_tile_scopes_kernel(
             )
 
             T.copy(A[0:block_m, 0:block_n], A_shared)
-            for i, j in T.Tiles([block_m, block_n], parallel=True, unroll=first_unroll):
+            for i, j in T.Tiles([block_m, block_n], parallel=True, unroll=first_unroll, unroll_and_jam=first_jam):
                 Tmp_shared[i, j] = A_shared[i, j]
-            for i, j in T.Tiles([block_m, block_n], parallel=True, unroll=second_unroll):
+            for i, j in T.Tiles([block_m, block_n], parallel=True, unroll=second_unroll, unroll_and_jam=second_jam):
                 B_shared[i, j] = Tmp_shared[i, j]
             T.copy(B_shared, B[0:block_m, 0:block_n])
 
@@ -960,6 +962,24 @@ def test_sunmmio_tile_loop_fusion_merges_unroll_hints(first_unroll, second_unrol
         assert int(annotations["tile.loop_unroll"]) == expected_unroll
 
 
+def test_fusion_merges_hints_per_axis_and_per_kind():
+    kernel = two_consecutive_tile_scopes_kernel(
+        block_m=64,
+        block_n=128,
+        first_unroll=(4, None),
+        second_unroll=(2, 4),
+        first_jam=(2, 4),
+        second_jam=(None, 2),
+    )
+    mod = apply_sunmmio_tile_loop_fusion(IRModule({"main": kernel}))
+    (outer,) = _find_scope_entry_loops(_tilelang_root_seq(mod), tile_size=[8, 32], extent=8)
+    inner = outer.body
+    assert int(outer.annotations["tile.loop_unroll"]) == 2
+    assert int(outer.annotations["tile.loop_unroll_and_jam"]) == 2
+    assert int(inner.annotations["tile.loop_unroll"]) == 4
+    assert int(inner.annotations["tile.loop_unroll_and_jam"]) == 2
+
+
 def test_sunmmio_tile_loop_fusion_rewrites_buffer_access_predicates():
     mod = IRModule.from_expr(predicated_two_region_lowered_kernel().with_attr("global_symbol", "main"))
     mod = tl.transform.SunmmioTileLoopFusion()(mod)
@@ -1218,7 +1238,7 @@ def test_sunmmio_tile_loop_fusion_rewrites_flash_attention_window():
         "fused flash row shell realizing scores_max then scores_scale",
     )
     fused_tile = _expect_single_match(
-        _find_scope_entry_loops(stmts, tile_size=[4, 32], extent=8),
+        _find_scope_entry_loops(stmts, tile_size=[8, 32], extent=4),
         lambda loop: _semantic_tags(_expect_loop_body_seq(loop)) == ["acc_s", "acc_s_cast", "reduce_scores_sum"],
         "fused flash tile shell realizing acc_s, acc_s_cast, then reduce_scores_sum",
     )
@@ -1242,7 +1262,7 @@ def test_sunmmio_tile_loop_fusion_rewrite_preserves_flash_reduction_local_scratc
     top_level_reduce_block = _expect_reduce_block(top_level_reduce_block)
 
     fused_tile = _expect_single_match(
-        _find_scope_entry_loops(stmts, tile_size=[4, 32], extent=8),
+        _find_scope_entry_loops(stmts, tile_size=[8, 32], extent=4),
         lambda loop: _semantic_tags(_expect_loop_body_seq(loop)) == ["acc_s", "acc_s_cast", "reduce_scores_sum"],
         "flash fused tile shell with local reduce_scores_sum block",
     )
@@ -1331,7 +1351,7 @@ def test_sunmmio_tile_loop_fusion_rewrites_rmsnorm_window_structurally():
     stmts = _tilelang_root_seq(mod)
 
     fused_tile = _expect_single_match(
-        _find_scope_entry_loops(stmts, tile_size=[4, 32], extent=8),
+        _find_scope_entry_loops(stmts, tile_size=[8, 32], extent=4),
         lambda loop: _semantic_tags(_expect_loop_body_seq(loop)) == ["a_square", "reduce_row_sum"],
         "fused RMSNorm tile shell realizing a_square then reduce_row_sum",
     )

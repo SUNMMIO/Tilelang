@@ -37,6 +37,8 @@ using namespace tir;
 
 namespace {
 
+constexpr int kDramRowAlignBytes = 1024;
+
 struct RsramDmaCopyPlan {
   std::vector<int64_t> src_tiled_dims;
   std::vector<int64_t> dst_tiled_dims;
@@ -777,6 +779,27 @@ LayoutMap CopyNode::InferLayout(const LayoutInferArgs &T,
         }
       }
     }
+    // A complete [1, N] DRAM row can also feed an [N] RSRAM vector.
+    // Keep the padding but drop the source's singleton dimension.
+    if (level == InferLevel::kCommon && src.scope() == "global" &&
+        dst.scope() == kSunmmioScopeRSRAM && src->shape.size() == 2 &&
+        dst->shape.size() == 1 && src->dtype == dst->dtype &&
+        !sunmmio::IsMXDType(src->dtype) && T.global_layout_map.count(src) &&
+        T.analyzer->CanProveEqual(src->shape[0], 1) &&
+        T.analyzer->CanProveEqual(src->shape[1], dst->shape[0]) &&
+        T.analyzer->CanProveEqual(src_range[0]->min, 0) &&
+        T.analyzer->CanProveEqual(src_range[0]->extent, 1) &&
+        T.analyzer->CanProveEqual(src_range[1]->min, 0) &&
+        T.analyzer->CanProveEqual(src_range[1]->extent, src->shape[1]) &&
+        T.analyzer->CanProveEqual(dst_range[0]->min, 0) &&
+        T.analyzer->CanProveEqual(dst_range[0]->extent, dst->shape[0]) &&
+        IsSameLayout(T.global_layout_map[src],
+                     sunmmio::MakeAlignedRowMajor(src->shape, src->dtype,
+                                                  kDramRowAlignBytes),
+                     T.analyzer)) {
+      return {{dst, sunmmio::MakeAlignedRowMajor(dst->shape, dst->dtype,
+                                                 kDramRowAlignBytes)}};
+    }
     auto weight_layouts =
         InferSunmmioMXWeightTransferLayout(T, src, dst, level);
     if (weight_layouts.has_value())
@@ -1510,7 +1533,6 @@ Stmt CopyNode::LowerSunmmioDramRsramCopy(const LowerArgs &T,
     return dma(src_region, dst_region);
   }
 
-  constexpr int kDramRowAlignBytes = 1024;
   const auto &config = GetSunmmioTileProcessorConfig(T.target);
 
   struct AlignedRowDmaCarrier {

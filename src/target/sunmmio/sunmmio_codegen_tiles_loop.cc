@@ -544,16 +544,32 @@ std::optional<int> GetInteriorAxisAnnotation(const ForNode *loop) {
 // Only accept direct, one-to-one RSRAM accesses. A Select evaluates both
 // values, including lanes that did not execute the original branch.
 bool IsDirectTileAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
-                        const std::vector<const ForNode *> &axes) {
+                        const std::vector<const ForNode *> &axes,
+                        const std::vector<const ForNode *> &tiles,
+                        bool require_full = false) {
   if (!IsRsramScope(buffer.scope()) || indices.size() != axes.size() ||
       buffer->shape.size() != axes.size() || axes.empty() ||
-      !buffer->strides.empty() || !is_zero(buffer->elem_offset))
+      tiles.size() != axes.size() || !buffer->strides.empty() ||
+      !is_zero(buffer->elem_offset))
     return false;
   for (size_t i = 0; i < axes.size(); ++i) {
-    auto extent = GetStaticLoopExtent(axes[i]);
+    auto width = GetStaticLoopExtent(axes[i]);
+    auto count = GetStaticLoopExtent(tiles[i]);
     auto size = TryGetIntImm(buffer->shape[i]);
-    if (!extent || !size || *extent > *size || !is_zero(axes[i]->min) ||
-        !indices[i].same_as(axes[i]->loop_var))
+    if (!width || !count || !size || *width <= 0 || *count <= 0 ||
+        *count > *size / *width || !is_zero(axes[i]->min) ||
+        !is_zero(tiles[i]->min) || !axes[i]->HasTrivialStep() ||
+        !tiles[i]->HasTrivialStep())
+      return false;
+    if (require_full && *count * *width != *size)
+      return false;
+
+    // Legalization emits tile * width + lane. Simplification folds a
+    // singleton tile loop to zero. Reject shifted or indirect accesses.
+    if (*count == 1 && indices[i].same_as(axes[i]->loop_var))
+      continue;
+    PrimExpr index = tiles[i]->loop_var * axes[i]->extent + axes[i]->loop_var;
+    if (!StructuralEqual()(indices[i], index))
       return false;
   }
   return true;
@@ -591,9 +607,13 @@ bool HasFullTileWrite(const SeqStmtNode *sequence, const ForNode *root,
       continue;
     auto chain = CollectLinearForChain(loop);
     std::vector<const ForNode *> axes;
+    std::vector<const ForNode *> tiles(buffer->shape.size(), nullptr);
     for (auto *axis : chain) {
       if (GetInteriorAxisAnnotation(axis))
         axes.push_back(axis);
+      if (auto dim = GetExecutionAxisAnnotation(axis);
+          dim && *dim >= 0 && static_cast<size_t>(*dim) < tiles.size())
+        tiles[*dim] = axis;
     }
     if (axes.size() != buffer->shape.size())
       continue;
@@ -604,15 +624,13 @@ bool HasFullTileWrite(const SeqStmtNode *sequence, const ForNode *root,
     auto *store = (seq ? seq->seq[0] : body).as<BufferStoreNode>();
     if (!store || !store->buffer.same_as(buffer) ||
         store->predicate.defined() ||
-        !IsDirectTileAccess(buffer, store->indices, axes))
+        !IsDirectTileAccess(buffer, store->indices, axes, tiles,
+                            /*require_full=*/true))
       continue;
-    bool full =
+    initialized =
         std::all_of(chain.begin(), chain.end(), [](const ForNode *axis) {
           return GetStaticLoopExtent(axis).value_or(0) > 0;
         });
-    for (size_t i = 0; i < axes.size(); ++i)
-      full &= GetStaticLoopExtent(axes[i]) == TryGetIntImm(buffer->shape[i]);
-    initialized |= full;
   }
   return false;
 }
@@ -2476,13 +2494,6 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         ICHECK(StaticShapesEqual(mask.type,
                                  MakeTileType(DataType::Bool(), slice_shape)))
             << "Aligned 1D store predicate cannot normalize mask shape";
-      } else {
-        SunMMIOType bool_scalar_type{
-            SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
-        mask = EnsureType(mask, bool_scalar_type, DataType::Bool());
-        mask = builder_->TileFill(NewValueName(), mask,
-                                  MakeTileType(DataType::Bool(), slice_shape),
-                                  DataType::Bool());
       }
       SunMMIOValue old_slice = builder_->TileSlice(
           NewValueName(), aligned_tile, slice_offsets, slice_type,
@@ -2541,14 +2552,6 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
             ICHECK(StaticShapesEqual(
                 mask.type, MakeTileType(DataType::Bool(), access.tile_shape)))
                 << "Cross-carrier aligned 1D store cannot normalize mask shape";
-          } else {
-            SunMMIOType bool_scalar_type{
-                SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
-            mask = EnsureType(mask, bool_scalar_type, DataType::Bool());
-            mask = builder_->TileFill(
-                NewValueName(), mask,
-                MakeTileType(DataType::Bool(), access.tile_shape),
-                DataType::Bool());
           }
           normalized_mask = mask;
         }
@@ -2663,43 +2666,48 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     return logical_tile;
   };
 
-  auto store_aligned_2d_tile = [&](const TileAccessInfo &access,
-                                   const SunMMIOValue &value,
-                                   const std::optional<SunMMIOValue> &mask,
-                                   TileBlockState *state) {
-    (void)state;
-    const BufferBinding &binding = LookupBuffer(access.buffer);
-    SunMMIOValue memtensor{
-        CanonicalizeSuvmDType(access.buffer->dtype).with_lanes(1),
-        binding.handle, binding.buffer_type};
-    Aligned2DAddressInfo address = compute_aligned_2d_address(access);
-    SunMMIOType view_type =
-        MakeTileViewType(access.buffer->dtype, access.aligned_2d_carrier_shape);
-    SunMMIOValue view = builder_->GetPartitionedTileView(
-        NewValueName(), memtensor, address.partition_indices, access.tiled_dims,
-        view_type, CanonicalizeSuvmDType(access.buffer->dtype).with_lanes(1));
-    SunMMIOType carrier_type =
-        MakeTileType(access.buffer->dtype, access.aligned_2d_carrier_shape);
-    SunMMIOValue carrier = builder_->TileLoad(
-        NewValueName(), view, carrier_type, std::nullopt, std::nullopt,
-        CanonicalizeSuvmDType(access.buffer->dtype).with_lanes(1));
-    SunMMIOValue slice = value;
-    if (mask.has_value()) {
-      SunMMIOValue old_slice = builder_->TileSlice(
-          NewValueName(), carrier, address.slice_offsets,
-          MakeTileType(access.buffer->dtype, access.tile_shape),
-          CanonicalizeSuvmDType(access.buffer->dtype).with_lanes(1));
-      slice = builder_->TileSelect(
-          NewValueName(), mask.value(), slice, old_slice,
-          MakeTileType(access.buffer->dtype, access.tile_shape),
-          CanonicalizeSuvmDType(access.buffer->dtype).with_lanes(1));
-    }
-    SunMMIOValue merged = builder_->TileInsertSlice(
-        NewValueName(), carrier, slice, address.slice_offsets, carrier_type,
-        CanonicalizeSuvmDType(access.buffer->dtype).with_lanes(1));
-    builder_->TileStore(merged, view, std::nullopt);
-    return merged;
-  };
+  auto store_aligned_2d_tile =
+      [&](const TileAccessInfo &access, const SunMMIOValue &value,
+          const std::optional<SunMMIOValue> &mask,
+          const std::optional<SunMMIOValue> &scalar_predicate) {
+        const BufferBinding &binding = LookupBuffer(access.buffer);
+        DataType dtype =
+            CanonicalizeSuvmDType(access.buffer->dtype).with_lanes(1);
+        SunMMIOValue memtensor{dtype, binding.handle, binding.buffer_type};
+        Aligned2DAddressInfo address = compute_aligned_2d_address(access);
+        SunMMIOType view_type = MakeTileViewType(
+            access.buffer->dtype, access.aligned_2d_carrier_shape);
+        SunMMIOValue view = builder_->GetPartitionedTileView(
+            NewValueName(), memtensor, address.partition_indices,
+            access.tiled_dims, view_type, dtype);
+        SunMMIOType carrier_type =
+            MakeTileType(access.buffer->dtype, access.aligned_2d_carrier_shape);
+        SunMMIOValue carrier =
+            builder_->TileLoad(NewValueName(), view, carrier_type, std::nullopt,
+                               std::nullopt, dtype);
+        SunMMIOValue slice = value;
+        if (mask.has_value() || scalar_predicate.has_value()) {
+          SunMMIOType slice_type =
+              MakeTileType(access.buffer->dtype, access.tile_shape);
+          SunMMIOValue old_slice =
+              builder_->TileSlice(NewValueName(), carrier,
+                                  address.slice_offsets, slice_type, dtype);
+          if (mask.has_value()) {
+            slice = builder_->TileSelect(NewValueName(), mask.value(), slice,
+                                         old_slice, slice_type, dtype);
+          }
+          if (scalar_predicate.has_value()) {
+            slice =
+                builder_->TileSelect(NewValueName(), scalar_predicate.value(),
+                                     slice, old_slice, slice_type, dtype);
+          }
+        }
+        SunMMIOValue merged = builder_->TileInsertSlice(
+            NewValueName(), carrier, slice, address.slice_offsets, carrier_type,
+            dtype);
+        builder_->TileStore(merged, view, std::nullopt);
+        return merged;
+      };
 
   auto make_tile_access_from_region =
       [&](const BufferRegion &region,
@@ -3686,13 +3694,6 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         }
         if (IsTileLike(cond)) {
           cond = broadcast_tile_to_shape(cond, result_shape);
-        } else {
-          SunMMIOType cond_scalar_type{
-              SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
-          cond = EnsureType(cond, cond_scalar_type, DataType::Bool());
-          cond = builder_->TileFill(
-              NewValueName(), cond,
-              MakeTileType(DataType::Bool(), result_shape), DataType::Bool());
         }
         SunMMIOType result_type = MakeTileType(result_dtype, result_shape);
         return builder_->TileSelect(NewValueName(), cond, true_value,
@@ -4189,16 +4190,6 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
                   : lower_bool_expr_to_shape(load->predicate.value(),
                                              access.tile_shape,
                                              mask_index_dtype);
-          if (!IsTileLike(load_mask)) {
-            SunMMIOType bool_scalar_type{
-                SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
-            load_mask =
-                EnsureType(load_mask, bool_scalar_type, DataType::Bool());
-            load_mask = builder_->TileFill(
-                NewValueName(), load_mask,
-                MakeTileType(DataType::Bool(), access.tile_shape),
-                DataType::Bool());
-          }
           DataType value_dtype =
               CanonicalizeSuvmDType(load->buffer->dtype).with_lanes(1);
           SunMMIOType scalar_type{
@@ -4247,16 +4238,6 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
                   : lower_bool_expr_to_shape(load->predicate.value(),
                                              access.tile_shape,
                                              mask_index_dtype);
-          if (!IsTileLike(lowered_mask)) {
-            SunMMIOType bool_scalar_type{
-                SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
-            lowered_mask =
-                EnsureType(lowered_mask, bool_scalar_type, DataType::Bool());
-            lowered_mask = builder_->TileFill(
-                NewValueName(), lowered_mask,
-                MakeTileType(DataType::Bool(), access.tile_shape),
-                DataType::Bool());
-          }
           DataType value_dtype =
               CanonicalizeSuvmDType(load->buffer->dtype).with_lanes(1);
           SunMMIOType scalar_type{
@@ -4532,7 +4513,7 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
       if (loop)
         axes.push_back(loop);
     auto direct = [&](const Buffer &buffer, const Array<PrimExpr> &indices) {
-      return IsDirectTileAccess(buffer, indices, axes) &&
+      return IsDirectTileAccess(buffer, indices, axes, scope.execution_loops) &&
              !LookupBuffer(buffer).is_external &&
              !dist_destinations_.count(buffer->data.get());
     };
@@ -4891,6 +4872,7 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         mask = lower_expr(store->predicate.value(), state,
                           get_store_mask_index_dtype());
       }
+      std::optional<SunMMIOValue> scalar_store_predicate;
       if (!mx_scale_valid_elems.has_value() &&
           access.requires_aligned_2d_carrier && store->predicate.defined() &&
           !canonical_tail_store) {
@@ -4904,14 +4886,7 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
                 : lower_expr(store->predicate.value(), state,
                              get_store_mask_index_dtype());
         if (!IsTileLike(explicit_mask)) {
-          SunMMIOType bool_scalar_type{
-              SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
-          explicit_mask =
-              EnsureType(explicit_mask, bool_scalar_type, DataType::Bool());
-          explicit_mask = builder_->TileFill(
-              NewValueName(), explicit_mask,
-              MakeTileType(DataType::Bool(), access.tile_shape),
-              DataType::Bool());
+          scalar_store_predicate = explicit_mask;
         } else {
           explicit_mask =
               reorient_unit_tile_to_shape(explicit_mask, access.tile_shape);
@@ -4922,15 +4897,13 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
             explicit_mask =
                 broadcast_tile_to_shape(explicit_mask, access.tile_shape);
           }
-        }
-        if (mask.has_value()) {
-          mask = builder_->Binary(
-              NewValueName(), BinaryOp::kAnd, ArithmeticFlavor::kBool,
-              mask.value(), explicit_mask,
-              MakeTileType(DataType::Bool(), access.tile_shape),
-              DataType::Bool());
-        } else {
-          mask = explicit_mask;
+          if (mask.has_value()) {
+            mask = builder_->TileMaskAnd(
+                NewValueName(), mask.value(), explicit_mask,
+                MakeTileType(DataType::Bool(), access.tile_shape));
+          } else {
+            mask = explicit_mask;
+          }
         }
       }
       std::optional<SunMMIOValue> dst_view;
@@ -4983,15 +4956,6 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
                 store_mask.type,
                 MakeTileType(DataType::Bool(), access.tile_shape)))
                 << "Predicated tile store cannot normalize mask shape";
-          } else {
-            SunMMIOType bool_scalar_type{
-                SunMMIOType::Kind::kScalar, DataType::Bool(), 1, {}};
-            store_mask =
-                EnsureType(store_mask, bool_scalar_type, DataType::Bool());
-            store_mask = builder_->TileFill(
-                NewValueName(), store_mask,
-                MakeTileType(DataType::Bool(), access.tile_shape),
-                DataType::Bool());
           }
           rhs = builder_->TileSelect(
               NewValueName(), store_mask, rhs, old_tile, dst_tile_type,
@@ -5029,7 +4993,8 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         updated_aligned_tile = store_aligned_1d_tile(access, rhs, mask, state,
                                                      single_lane_zero_store);
       } else if (access.requires_aligned_2d_carrier) {
-        updated_aligned_tile = store_aligned_2d_tile(access, rhs, mask, state);
+        updated_aligned_tile =
+            store_aligned_2d_tile(access, rhs, mask, scalar_store_predicate);
       } else {
         if (!dst_view.has_value()) {
           dst_view = get_or_create_tile_view(access, state);

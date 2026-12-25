@@ -82,10 +82,32 @@ def Parallel(
     return _ffi_api.Parallel(extents, annotations)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
+_TileHint = int | tuple[int | None, ...] | None
+_TILE_FACTORS = (1, 2, 4, 8, 16)
+
+
+def _tile_factors(name: str, hint: _TileHint, rank: int) -> tuple[IntImm | None, ...]:
+    """Normalize the scalar shorthand to a factor on the outermost axis."""
+    factors = hint if isinstance(hint, tuple) else (hint,) + (None,) * (rank - 1)
+    if len(factors) != rank:
+        raise ValueError(f"T.Tiles {name} requires one factor per logical axis")
+    for factor in factors:
+        if factor is None:
+            continue
+        if type(factor) is not int:
+            raise TypeError(f"T.Tiles {name} must be a static Python integer")
+        if factor not in _TILE_FACTORS:
+            raise ValueError(f"T.Tiles {name} must be one of {_TILE_FACTORS}, but got {factor}")
+    return tuple(IntImm("int32", factor) if factor is not None else None for factor in factors)
+
+
 def Tiles(
     domain: tir.Buffer | Iterable[int | tir.PrimExpr],
     parallel: bool = False,
-    unroll: int | None = None,
+    unroll: _TileHint = None,
+    unroll_and_jam: _TileHint = None,
+    *,
+    tile_size: tuple[int, ...] | list[int] | None = None,
 ):
     """Construct a tiled loop over an explicit logical domain.
 
@@ -98,31 +120,50 @@ def Tiles(
         False -> loop carries dependency (e.g. reduction)
 
     unroll:
-        Optional backend loop-unroll tuning factor. Supported values are
-        1, 2, 4, 8, and 16.
+        Optional loop-unroll factor: 1, 2, 4, 8, or 16. An integer applies to
+        the outermost loop; a tuple supplies one factor per logical axis.
+        Use None for automatic selection on an axis.
+
+    unroll_and_jam:
+        Optional unroll-and-jam factor, with the same scalar and tuple forms.
+
+    tile_size:
+        Exact execution tile for this loop only. Pass a tuple or list of
+        positive static integers in logical domain order, one per axis.
+        Omit it to let TileView inference choose an efficient legal tile.
+
+        The primary use on A4E is to improve Vector Core register utilization.
+        Keep the inferred baseline and try large legal tiles first. For a
+        32×32 ZZ block, try (32, 32), (16, 32), then (8, 32). Each full BF16
+        operand then carries 4, 2, or 1 register widths of data, respectively.
+
+        A 4096-bit register holds 256 BF16 or 128 FP32 elements. An older
+        planner limited each operand to one register. Adding a full FP32
+        operand could shrink a shared (8, 32) tile to (4, 32), leaving each
+        BF16 tile half full. The current default uses a shared 256-element
+        budget, so (8, 32) can span two register widths for FP32. Check the
+        lowered tile, spills, numerical results and cycles for each candidate.
+
+        Smaller sizes such as (128,) are also valid when the access pattern
+        permits them. Layouts, offsets and explicit buffer TileViews still
+        apply. Narrow 2D slices require complete tiles. An infeasible request
+        fails at compile time.
     """
-    supported_unroll_factors = (1, 2, 4, 8, 16)
-    if unroll is not None:
-        if type(unroll) is not int:
-            raise TypeError("T.Tiles unroll must be a static Python integer")
-        if unroll not in supported_unroll_factors:
-            raise ValueError(f"T.Tiles unroll must be one of {supported_unroll_factors}, but got {unroll}")
-
-    if isinstance(domain, tir.Buffer):
-        extents = tuple(domain.shape)
-    else:
-        extents = tuple(domain)
-
-    annotations = {
-        "tile.loop_parallel": tir.IntImm("int32", 1 if parallel else 0),
+    extents = tuple(domain.shape if isinstance(domain, tir.Buffer) else domain)
+    annotations: dict[str, Any] = {
+        "tile.loop_parallel": IntImm("int32", 1 if parallel else 0),
         "tile.domain": extents,
-        # This indicates how many passes the tile loop has gone through. init value 0
-        # after passing through the `Legalizetilesloop` pass, the value will be set to 1,
-        # and after passing through the `Tilesloop` pass, it set to 2.
-        "tile.loop_stage": tir.IntImm("int32", 0),
+        "tile.loop_stage": IntImm("int32", 0),  # Before tile loop legalization.
     }
-    if unroll is not None:
-        annotations["tile.loop_unroll"] = tir.IntImm("int32", unroll)
+    if tile_size is not None:
+        if not isinstance(tile_size, (tuple, list)) or len(tile_size) != len(extents):
+            raise ValueError("T.Tiles tile_size requires one extent per logical axis")
+        if any(type(size) is not int or not 0 < size < 2**31 for size in tile_size):
+            raise ValueError("T.Tiles tile_size requires positive static int32 extents")
+        annotations["tile.tile_size"] = tuple(IntImm("int32", size) for size in tile_size)
+    for name, hint in (("unroll", unroll), ("unroll_and_jam", unroll_and_jam)):
+        if hint is not None:
+            annotations[f"tile.loop_{name}"] = _tile_factors(name, hint, len(extents))
     return _ffi_api.Tiles(extents, annotations)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 

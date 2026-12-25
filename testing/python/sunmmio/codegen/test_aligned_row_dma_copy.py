@@ -340,6 +340,26 @@ def aligned_row_alignment_mismatch_kernel(direction="load", dtype=T.bfloat16):
     return main
 
 
+def test_single_padded_dram_row_infers_vector_carrier(tmp_path):
+    layout = make_aligned_row_major((1, 64), T.bfloat16, align_bytes=1024)
+
+    @T.prim_func
+    def main(src: T.MeshTensor((1, 64), T.placement.replicated(), T.bfloat16, layout=layout)):
+        with T.Kernel():
+            dst = T.alloc_shared((64,), T.bfloat16, scope="shared.rsram")
+            T.copy(src[0, :], dst)
+
+    src = validate_sunmmio_codegen_with_npuir_opt(
+        main,
+        tmp_path,
+        mlir_filename="single_padded_row.mlir",
+        expected_tokens=("!suvm.tile_view<512xbf16>",),
+        opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
+    )
+    assert src.count("suvm.copy_async") == 1
+    assert "suvm.transform_layout_async" not in src
+
+
 @tilelang.jit(target="sunmmio")
 def aligned_row_loop_kernel(communication, reuse_row, world_size: int = 2):
     shape = (world_size, 4, 2)

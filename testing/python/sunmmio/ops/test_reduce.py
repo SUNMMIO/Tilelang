@@ -456,7 +456,7 @@ def test_tilelang_reduce_sunmmio(shape, reduce_axis, expected_in_tile):
 
 
 @pytest.mark.parametrize("dtype", ["float16", "float32"])
-def test_tilelang_reduce_sunmmio_uses_layout_bounded_zz_source_tile(dtype):
+def test_tilelang_reduce_sunmmio_uses_register_sized_zz_source_tile(dtype):
     target = tvm.target.Target(SUNMMIO_TARGET_DESC)
     mod = reduce_kernel_with_blockwise_layout_builder((128, 128), 1, dtype=dtype)
 
@@ -473,7 +473,7 @@ def test_tilelang_reduce_sunmmio_uses_layout_bounded_zz_source_tile(dtype):
     execution_domain_axes = [int(x) for x in root_ann["tile.execution_domain_axes"]]
 
     assert checker.has_in_tile_reduce, "Expected vector_core_in_tile_reduce intrinsic but not found"
-    assert tile_size == [32, 32]
+    assert tile_size == [8, 32]
     assert execution_domain_axes == [0, 1]
 
 

@@ -78,11 +78,14 @@ def test_local_producer_ready_before_transfer(tmp_path, mode):
             opt_args=("--canonicalize", "--cse", "--sccp", "--canonicalize"),
         )
         consts = dict(re.findall(r"(%[\w-]+) = arith.constant (\d+) : index", fixed))
+        # The fill may span several tiles. Its loop index is unrelated to
+        # the DMA and put descriptors, which must both be constant here.
         views = {
             v: (buf, int(consts[ix]) * int(width), int(width))
             for v, buf, ix, width in re.findall(
                 r"(%[\w-]+) = suvm.get_partitioned_tile_view (%[\w-]+) indices = \[(%[\w-]+)\][^\n]* -> !suvm.tile_view<(\d+)xi32>", fixed
             )
+            if ix in consts
         }
         dest = re.search(r"suvm.copy_async %[^,]+, (%[\w-]+)", fixed)[1]
         src = re.search(r"suvm.dist.batch_put %[^,]+, %[^,]+, (%[\w-]+)", fixed)[1]
