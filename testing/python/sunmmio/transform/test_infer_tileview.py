@@ -212,6 +212,7 @@ def test_infer_tileview_2d_with_layout_annotation():
     [
         ("float16", None, 8),
         ("float32", None, 8),
+        ("bfloat16", (4, 32), 4),
         ("float32", (4, 32), 4),
         ("float16", (8, 32), 8),
         ("bfloat16", (16, 32), 16),
@@ -308,16 +309,17 @@ def test_tile_size_is_local_to_one_loop():
 
 
 @pytest.mark.parametrize(
-    ("tile_size", "offset", "manual", "error"),
+    ("tile_size", "offset", "manual"),
     [
-        ((4, 32), 0, False, "4096-bit vector registers"),
-        ((16, 16), 0, False, "Cannot realize T.Tiles tile_size"),
-        ((24, 32), 0, False, "Cannot realize T.Tiles tile_size"),
-        ((8, 32), 6, False, "Cannot realize T.Tiles tile_size"),
-        ((16, 32), 0, True, "Cannot realize T.Tiles tile_size"),
+        ((16, 16), 0, False),  # Does not fit the carrier.
+        ((24, 32), 0, False),  # Does not divide a ZZ block.
+        ((8, 32), 6, False),  # Misaligned offset.
+        ((4, 4), 2, False),  # Misaligned offset in the slice path.
+        ((16, 32), 0, True),  # Conflicts with an explicit TileView.
+        ((4, 4), 0, True),  # Slicing must respect the same TileView.
     ],
 )
-def test_explicit_tile_size_cannot_silently_change(tile_size, offset, manual, error):
+def test_explicit_tile_size_cannot_silently_change(tile_size, offset, manual):
     shape = (96, 64)
     placement = T.placement.replicated()
     layout = make_zz_layout(shape)
@@ -338,12 +340,42 @@ def test_explicit_tile_size_cannot_silently_change(tile_size, offset, manual, er
             T.copy(b, B)
 
     target = tvm.target.Target(SUNMMIO_TARGET_DESC)
-    with tvm.target.Target(target), pytest.raises(tvm.error.InternalError, match=error):
+    with tvm.target.Target(target), pytest.raises(tvm.error.InternalError, match="Cannot realize T.Tiles tile_size"):
         apply_sunmmio_passes(IRModule({"main": main}), target)
 
 
-@pytest.mark.parametrize(("n", "width"), [(1536, 256), (1024, 512), (1536, 768)])
-def test_loop_tile_size_1d(n, width):
+@pytest.mark.parametrize(("offset", "manual"), [(16, False), (128, False), (128, True)])
+def test_replay_inferred_1d_tile_size(offset, manual):
+    """The inferred width must also work as an exact per-loop request."""
+    n = 1536
+
+    def lower(tile_size):
+        @T.prim_func
+        def main(A: T.Tensor((n,), T.bfloat16), B: T.Tensor((n,), T.bfloat16)):
+            with T.Kernel():
+                a = T.alloc_shared((n,), T.bfloat16, scope="shared.rsram")
+                b = T.alloc_shared((n,), T.bfloat16, scope="shared.rsram")
+                if manual:
+                    T.annotate_tileview({a: ([offset], [-1])})
+                T.copy(A, a)
+                for i in T.Tiles([n - offset], tile_size=tile_size):
+                    b[i] = a[i + offset] + a[i + offset]
+                T.copy(b, B)
+
+        target = tvm.target.Target(SUNMMIO_TARGET_DESC)
+        with tvm.target.Target(target):
+            return apply_sunmmio_passes(IRModule({"main": main}), target)
+
+    inferred = lower(None)
+    ((size, axes),) = collect_scope_plans(inferred["main"])
+    assert (size, axes) == ([offset], [0])
+    assert_scope_plan(lower(size), expected_tile_size=size, expected_execution_domain_axes=axes)
+
+
+@pytest.mark.parametrize("width", [12, 16, 128, 256, 384, 512, 768])
+def test_loop_tile_size_1d(width):
+    n = 1536
+
     @T.prim_func
     def main(A: T.Tensor((n,), T.bfloat16), B: T.Tensor((n,), T.bfloat16)):
         with T.Kernel():
@@ -356,6 +388,11 @@ def test_loop_tile_size_1d(n, width):
 
     target = tvm.target.Target(SUNMMIO_TARGET_DESC)
     with tvm.target.Target(target):
+        if width == 12:
+            # 12 divides the allocation but repeated stores cross 32-lane carriers.
+            with pytest.raises(tvm.error.InternalError, match="Cannot realize T.Tiles tile_size"):
+                apply_sunmmio_passes(IRModule({"main": main}), target)
+            return
         mod = apply_sunmmio_passes(IRModule({"main": main}), target)
     assert_scope_plan(mod, expected_tile_size=[width], expected_execution_domain_axes=[0])
 

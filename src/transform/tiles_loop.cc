@@ -12,6 +12,7 @@
 #include <tvm/tir/transform.h>
 
 #include "../support/ffi_aliases.h"
+#include "../target/utils.h"
 #include "../tileview/tileview.h"
 #include "common/attr.h"
 
@@ -266,12 +267,16 @@ class TilesLoopRewriter : public StmtExprMutator {
 public:
   static PrimFunc Rewrite(PrimFunc f) {
     TilesLoopRewriter rewriter;
+    auto target = f->GetAttr<Target>(tvm::attr::kTarget);
+    rewriter.is_sunmmio_ = target && TargetIsSunmmio(target.value());
     f.CopyOnWrite()->body = rewriter(f->body);
     f = FinalTileAttrCleanupRewriter::Rewrite(std::move(f));
     return f;
   }
 
 private:
+  bool is_sunmmio_{false};
+
   // ---- Predicates ----
 
   static bool IsTileExecutionLoop(const ForNode *loop) {
@@ -722,6 +727,13 @@ private:
     TilePredicateInfo predicate_info = MakeTilePredicateInfo(
         {ti, tj}, {tail_ki, tail_kj}, {axis0_loop, axis1_loop}, tile_size,
         domain, execution_domain_axes);
+    // SunMMIO codegen needs a single tile loop nest. HoistIfThenElse can
+    // split it and detach ki/kj in the predicates if only the outer axis
+    // has a tail. Keep the per-access predicates in that case.
+    int inner_axis = innermost_exec == axis0_loop ? 0 : 1;
+    if (is_sunmmio_ && predicate_info.full_tile_predicate.defined() &&
+        !predicate_info.access_axis_predicates[inner_axis].defined())
+      predicate_info.full_tile_predicate = std::nullopt;
     auto build_body =
         [&](Var ki, Var kj,
             std::vector<Optional<PrimExpr>> tile_axis_predicates) {

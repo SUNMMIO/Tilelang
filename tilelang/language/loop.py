@@ -120,10 +120,11 @@ def Tiles(
 
     tile_size:
         Exact tile extents in logical domain order, local to this loop.
-        For BF16 on A4E, both (512,) and (16, 32) span two vector registers.
-        Full-tile operands must each span whole registers. Projected loads
-        (such as a broadcast bias) keep their own access width. An incompatible
-        shape is a compile error. Omit it to infer the execution tile.
+        Omit to infer a tile. Explicit sizes use the same layout, offset and
+        access checks, including support for tiles smaller than a register.
+        For example, (128,) holds 128 BF16 elements. Narrow 2D slices must
+        cover the domain with complete tiles. Infeasible requests fail at
+        compile time.
     """
     extents = tuple(domain.shape if isinstance(domain, tir.Buffer) else domain)
     annotations: dict[str, Any] = {

@@ -796,9 +796,11 @@ for i, j in T.Tiles([M, N], parallel=True, tile_size=(tile_m, 32)):
     B_shared[i, j] = A_shared[i, j] + A_shared[i, j]
 ```
 
-The shape must respect the layout, access offsets, and any existing `T.annotate_tileview` constraints. Each full-tile operand must span a whole number of vector registers. On A4E, `prod(tile_size) × dtype.bits` must be a multiple of 4096. For example, `(4, 32)` fits FP32 but would cover only half a register for a full BF16 input. Broadcast vectors keep their own access widths. This count is per operand. Peak register usage also depends on temporary values and their live ranges.
+Explicit sizes share the layout, offset and access checks used by inference and must agree with existing `T.annotate_tileview` constraints. A logical tile can be smaller than a 4096-bit A4E register. For example, a contiguous BF16 vector supports direct transfers of `(128,)`. For `(16,)`, the compiler can extract 16 elements from a 64-byte aligned block of 32 elements and preserve the remaining elements on writeback.
 
-With `for j, i in T.Tiles([N, M], tile_size=(32, 16))`, an access to `A_shared[i, j]` uses a `16×32` matrix tile. Use extent 1 for serial axes. Tail tiles keep the usual predicates. Incompatible requests fail at compile time so the tuner can discard those candidates.
+For a BF16 ZZ matrix, `tile_size=(4, 4)` can use a slice of an `8×32` physical tile. Each narrow 2D slice must fit within one physical tile and the requested size must divide both domain axes. For example, `[64, 64]` can use `(4, 4)`. For `[55, 55]`, use a full-width tile such as `(4, 32)` that supports predicated tails.
+
+With `for j, i in T.Tiles([N, M], tile_size=(32, 16))`, an access to `A_shared[i, j]` uses a `16×32` matrix tile. Use extent 1 for serial axes. Incompatible requests fail at compile time so the tuner can discard those candidates.
 
 When the loop body contains accumulation, reduction, or cross-iteration dependencies, do not set `parallel` to `True`.
 `unroll` does not request fast math and does not guarantee that the final backend will unroll the loop. Downstream optimization may preserve, change, or ignore the hint, so the optimized LLVM IR and final ELF can remain unchanged. Treat it as a kernel tuning parameter and validate correctness, code size, register/stack use, and cycles for the selected workload.
