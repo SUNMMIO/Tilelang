@@ -102,8 +102,25 @@ Source-distribution validation remains deferred until the NPU-IR packaging bound
 
 The [SunMMIO workflow](.github/workflows/sunmmio-ci.yml) runs the build and codegen checks on
 trusted runners with Docker and a writable `/opt/ci-cache/sunmmio` directory. By default,
-Docker uses the local `ubuntu:24.04` image and pulls it only if missing. Public submodules
-and build dependencies still need network access.
+Docker uses the local `ubuntu:24.04` image and pulls it only if missing. Checkout, cache
+misses and APT index refreshes still need network access.
+
+The runner mounts `/opt/ci-cache/sunmmio` at `/ci-cache` in the container.
+
+- `bootstrap/` holds the Linux x86-64 uv wheel and `run-clang-tidy.py`. To prefill it,
+  use the filenames and SHA-256 hashes in [sunmmio-deps.sh](.github/scripts/sunmmio-deps.sh).
+  CI downloads missing files and verifies both new and cached files. Replace any file
+  that fails verification before retrying.
+- `uv/` stores Python dependencies. CI tries `uv pip install --offline` first and retries
+  with the configured index if uv reports missing cached dependencies. Unpinned packages
+  can stay at their cached versions across runs.
+- `apt/<codename>-<architecture>/` stores package lists and downloaded packages. Jobs
+  take an exclusive cache lock before installing. CI refreshes the lists on first use and
+  after 24 hours, then removes obsolete packages.
+
+Each job mounts a private directory under `RUNNER_TEMP` at `/tmp` for virtual environments
+and the clang-tidy build. The job removes these files before stopping the container.
+Place the runner work directory and persistent cache on a filesystem with room for builds.
 
 Set the Actions repository variable `TILELANG_CI_ENABLE_SUNSIM` to `true` to request A4E
 simulation. Set it to `false` or leave it unset to run only the standard checks. With simulation

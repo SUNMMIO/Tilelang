@@ -171,14 +171,31 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          set -euo pipefail
+          . /etc/os-release
+          apt_cache="/ci-cache/apt/$VERSION_CODENAME-$(dpkg --print-architecture)"
+          mkdir -p "$apt_cache"
+          exec 8>"$apt_cache/cache.lock"
+          flock 8
+          mkdir -p "$apt_cache/lists/partial" "$apt_cache/archives/partial"
+          # Keep debs outside the image's /var/cache/apt cleanup hooks.
+          apt=(apt-get -o "Dir::State::lists=$apt_cache/lists"
+                       -o "Dir::Cache::archives=$apt_cache/archives"
+                       -o Acquire::Retries=3 -o Acquire::http::Timeout=30)
+          if [[ ! -f "$apt_cache/updated" ]] ||
+             (( $(date +%s) - $(stat -c %Y "$apt_cache/updated") >= 86400 )) ||
+             ! compgen -G "$apt_cache/lists/*_InRelease" >/dev/null; then
+            "${apt[@]}" -o APT::Update::Error-Mode=any update
+            "${apt[@]}" autoclean
+            touch "$apt_cache/updated"
+          fi
+          DEBIAN_FRONTEND=noninteractive "${apt[@]}" install -y --no-install-recommends \
             python3.12 python3.12-venv python3.12-dev python3-pip wget \
             clang-tidy cmake ninja-build git curl ca-certificates file \
             build-essential pkg-config libprotobuf-dev \
             protobuf-compiler libgflags-dev libsqlite3-dev \
             zlib1g-dev libedit-dev libtinfo-dev libxml2-dev libzstd-dev \
-            iproute2 iptables curl dnsutils openssh-client procps util-linux
+            iproute2 iptables dnsutils openssh-client procps util-linux
           ln -sf /usr/bin/python3.12 /usr/local/bin/python
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/3rdparty/NPU-IR"
@@ -223,13 +240,13 @@ jobs:
 
       - name: Install uv
         run: |
-          curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+          bash .github/scripts/sunmmio-deps.sh uv
 
       - name: Install clang-tidy toolchain
         run: |
           # Keep clang-tidy aligned with requirements-lint.txt instead of the base image.
           uv venv "${CLANG_TIDY_VENV}" --python /usr/bin/python3.12
-          uv pip install --python "${CLANG_TIDY_VENV}/bin/python" -v -r requirements-lint.txt
+          bash .github/scripts/sunmmio-deps.sh pip --python "${CLANG_TIDY_VENV}/bin/python" -v -r requirements-lint.txt
 
       - name: Read LLVM pin from NPU-IR
         run: |
@@ -421,10 +438,7 @@ jobs:
           echo "Using Sunmmio CMake args: ${TILELANG_SUNMMIO_CMAKE_ARGS}"
           echo "Using clang-tidy parallel jobs: ${CLANG_TIDY_JOBS}"
 
-          # Run clang-tidy before provisioning the Python test environment.
-          RCT_URL=https://raw.githubusercontent.com/llvm/llvm-project/refs/heads/release/21.x/clang-tools-extra/clang-tidy/tool/run-clang-tidy.py
-          echo "Downloading run-clang-tidy script from ${RCT_URL}"
-          curl -LsSf "${RCT_URL}" -o "${RUN_CLANG_TIDY_SCRIPT}"
+          bash .github/scripts/sunmmio-deps.sh tidy
           CLANG_TIDY=("${CLANG_TIDY_PYTHON}" "${RUN_CLANG_TIDY_SCRIPT}" -j "${CLANG_TIDY_JOBS}")
           if [[ -x "${CLANG_APPLY_REPLACEMENTS_BIN}" ]]; then
             echo "Using clang-apply-replacements from ${CLANG_APPLY_REPLACEMENTS_BIN}"
@@ -467,12 +481,12 @@ jobs:
       - name: Setup Python environment
         run: |
           uv venv "${TEST_VENV}" --python /usr/bin/python3.12
-          uv pip install --python "${TEST_VENV}/bin/python" -v --upgrade pip setuptools wheel
-          uv pip install \
+          bash .github/scripts/sunmmio-deps.sh pip --python "${TEST_VENV}/bin/python" -v --upgrade pip setuptools wheel
+          bash .github/scripts/sunmmio-deps.sh pip \
             --python "${TEST_VENV}/bin/python" \
             --index-url https://download.pytorch.org/whl/cpu \
             torch
-          uv pip install --python "${TEST_VENV}/bin/python" -v "pytest>=6.2.4"
+          bash .github/scripts/sunmmio-deps.sh pip --python "${TEST_VENV}/bin/python" -v "pytest>=6.2.4"
 
       - name: Install project (wheel form)
         run: |
@@ -486,7 +500,7 @@ jobs:
           lock_file="${NPUIR_CACHE_ROOT}/llvm-project.lock"
           exec 9>"${lock_file}"
           flock 9
-          uv pip install --python "${TEST_VENV}/bin/python" -v .
+          bash .github/scripts/sunmmio-deps.sh pip --python "${TEST_VENV}/bin/python" -v .
           if [[ "$sunsim" == true ]]; then
             platlib=$("$TEST_VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
             if [[ ! -s build/bin/suvm_device.ll || ! -s "$platlib/tilelang/bin/suvm_device.ll" ]]; then

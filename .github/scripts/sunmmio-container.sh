@@ -24,12 +24,15 @@ start_container() {
 
     SUNMMIO_JOB=$(mktemp -d "${RUNNER_TEMP}/sunmmio.XXXXXXXX")
     touch "$SUNMMIO_JOB/env"
+    # Only mount this job's private scratch directory, never the runner's full temp tree.
+    mkdir -m 1777 "$SUNMMIO_JOB/tmp"
     trap 'if [[ -s "$SUNMMIO_JOB/cid" ]]; then stop_container; fi' EXIT
     echo "Starting $image with --pull=$pull"
     docker run --detach --init --rm --pull="$pull" --cidfile "$SUNMMIO_JOB/cid" \
         --ipc=host --cap-add NET_ADMIN --sysctl net.ipv4.tcp_mtu_probing=2 \
         --mount "type=bind,src=$GITHUB_WORKSPACE,dst=$GITHUB_WORKSPACE" \
         --mount type=bind,src=/opt/ci-cache/sunmmio,dst=/ci-cache \
+        --mount "type=bind,src=$SUNMMIO_JOB/tmp,dst=/tmp" \
         --mount "type=bind,src=$SUNMMIO_JOB/env,dst=/run/sunmmio.env" \
         --workdir "$GITHUB_WORKSPACE" \
         -e GITHUB_WORKSPACE -e CI -e GITHUB_ACTIONS \
@@ -39,7 +42,7 @@ start_container() {
         -e PYTHONDEVMODE -e PYTHONUNBUFFERED -e PYTHONPATH -e PIP_USER -e COLUMNS \
         -e FORCE_COLOR -e CLICOLOR_FORCE -e UV_INDEX_STRATEGY -e UV_HTTP_TIMEOUT \
         -e CLANG_TIDY_CMAKE_OPTIONS -e CMAKE_ARGS -e XDG_CACHE_HOME -e PIP_CACHE_DIR \
-        -e UV_CACHE_DIR -e PRE_COMMIT_HOME -e NPUIR_CACHE_ROOT -e LLVM_SDK_COMPILE_JOBS \
+        -e UV_CACHE_DIR -e UV_LINK_MODE=copy -e PRE_COMMIT_HOME -e NPUIR_CACHE_ROOT -e LLVM_SDK_COMPILE_JOBS \
         -e LLVM_SDK_LINK_JOBS -e CLANG_TIDY_JOBS -e CLANG_TIDY_VENV -e TEST_VENV \
         -e CLANG_TIDY_BUILD_DIR -e RUN_CLANG_TIDY_SCRIPT \
         --entrypoint sleep -- "$image" 4h
@@ -67,7 +70,13 @@ run_step() {
 }
 
 stop_container() {
-    docker stop -t 10 "$(<"$SUNMMIO_JOB/cid")"
+    local cid cleanup_status=0
+    cid=$(<"$SUNMMIO_JOB/cid")
+    # The venv and build files belong to container root. Clean them before Docker exits.
+    docker exec --workdir / "$cid" /usr/bin/find /tmp -xdev -mindepth 1 -delete || cleanup_status=$?
+    docker stop -t 10 "$cid"
+    rmdir "$SUNMMIO_JOB/tmp"
+    return "$cleanup_status"
 }
 
 case "${1:-}" in
