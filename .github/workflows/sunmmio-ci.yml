@@ -480,10 +480,23 @@ jobs:
       - name: Install project (wheel form)
         run: |
           export CMAKE_ARGS="${CMAKE_ARGS} ${TILELANG_SUNMMIO_CMAKE_ARGS}"
+          sunsim="${{ steps.start-container.outputs.sunsim }}"
+          if [[ "$sunsim" == true ]]; then
+            # SuComm kernels need the device library packaged alongside npuir-compile.
+            source /opt/sunmmio/env.sh
+            export CMAKE_ARGS="$CMAKE_ARGS -DSUNMMIO_TOOLCHAIN=${SUNMMIO_TOOLCHAIN:?}"
+          fi
           lock_file="${NPUIR_CACHE_ROOT}/llvm-project.lock"
           exec 9>"${lock_file}"
           flock 9
           uv pip install --python "${TEST_VENV}/bin/python" -v .
+          if [[ "$sunsim" == true ]]; then
+            platlib=$("$TEST_VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
+            if [[ ! -s build/bin/suvm_device.ll || ! -s "$platlib/tilelang/bin/suvm_device.ll" ]]; then
+              echo "::error::The A4E build and wheel must both include suvm_device.ll."
+              exit 1
+            fi
+          fi
 
       - name: Run SunMMIO Python tests
         run: |

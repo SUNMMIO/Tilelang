@@ -121,7 +121,8 @@ docker image tag sunmmio-ci-tilelang:261223-r1 sunmmio-ci-tilelang:latest
 To upgrade or roll back, repeat the command with the desired compatible version as the source.
 The workflow logs the image ID used by the container.
 
-When enabled and available, CI starts the A4E image with `--pull=never`. After the standard tests, CI
+When enabled and available, CI starts the A4E image with `--pull=never` and uses its toolchain
+to build and package `suvm_device.ll` for SuComm kernels. After the standard tests, CI
 installs the bundled sunsim wheel offline into the project test environment. At least one
 test marked both `sunmmio_closed_runtime` and `sunmmio_sunsim` must run and the suite must
 pass. Docker access errors, broken images and test failures still fail the job.
