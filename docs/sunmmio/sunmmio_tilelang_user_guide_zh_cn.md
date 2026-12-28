@@ -812,6 +812,24 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 当循环体中存在累加、归约或跨迭代依赖时，不要把 `parallel` 设为 `True`。
 `unroll` 不会启用 fast-math，也不保证最终后端一定展开循环。后续优化可以保留、修改或忽略该提示，因此优化后的 LLVM IR 和最终 ELF 可能完全不变。应把它作为 kernel 调优参数，并针对目标 workload 检查正确性、代码尺寸、寄存器/栈使用量和 cycle 数。
 
+#### 实验性 tile 同步优化
+
+在 SunMMIO 上，实验选项 `tl.sunmmio_delegate_tile_waits` 可以让 NPU-IR 为符合条件的普通 tile 读写安排 Vector 和 RSRAM 等待。该选项**默认关闭**，启用时需要运行 SUVM 同步插入 pass。通过 `tilelang.compile` 或 `tilelang.jit` 的 `pass_configs` 设置，对应的 Python 枚举为 `tilelang.PassConfigKey.TL_SUNMMIO_DELEGATE_TILE_WAITS`。
+
+跨版本使用时，先检查实际加载的编译器是否支持该选项。下面假设 `func` 是已有的 SunMMIO `PrimFunc`。
+
+```python
+import tilelang
+
+key = "tl.sunmmio_delegate_tile_waits"
+if key in tilelang.transform.PassContext.list_configs():
+    candidate = tilelang.compile(func, target="sunmmio", pass_configs={key: True})
+```
+
+例如，循环写入的数据供 `T.exp_refined` 使用时，逐次写入后的等待可以移到调用前，只执行一次。即使操作数互不重叠，库入口也可能需要等待。后续读取库写入的结果时，TileLang 仍保留必要的等待，包括读取 `T.topk` 原地修改的输入。用户显式写入的等待以及涉及其他单元的联合等待沿用原有规则。
+
+对比时固定 `tile_size`、`unroll` 和 `unroll_and_jam`。TIR 中的 `tl.sunmmio_tile_wait` 只表示候选位置。请检查 `suvm-insert-syncs` 之后的 IR，核对输出并对比开关两种状态下整个 kernel 的耗时。可参考[混合 kernel 回归测试](../../testing/python/sunmmio/codegen/test_tile_wait_delegation.py)。
+
 #### 调优目标与 Vector Core 寄存器利用率
 
 **保留自动推断作为基线，优先试较大的合法 tile。** `tile_size` 的首要用途是提高 Vector Core 寄存器利用率。增大 tile 可以让更多向量通道参与有效计算，减少循环迭代次数。即使一个寄存器已经填满，继续增大 tile 也可能让编译器一起调度更多独立计算，但同时存活的数据也会增多。
@@ -858,12 +876,6 @@ done
 
 - **一维向量**。连续 BF16 向量的 `tile_size=(512,)` 对应两个寄存器宽度。也可指定 `(128,)` 直接读写，或用 `(16,)` 从 64 字节对齐的 32 元素块中提取 16 个元素。切片写回时还要保留其他元素，可能增加一次读取。
 - **二维矩阵**。BF16 ZZ 矩阵可以从 `8×32` 的物理 tile 中提取 `(4, 4)`。这类窄切片需要完整落在一个物理 tile 内，并能整除循环域的两轴。例如，`[64, 64]` 可使用 `(4, 4)`，`[55, 55]` 可改用支持尾块谓词的全宽 tile，如 `(4, 32)`。
-
-#### 实验性 tile 同步优化
-
-在 SunMMIO 上，调用 `tilelang.compile` 时传入 `pass_configs={"tl.sunmmio_delegate_tile_waits": True}`，可以让 NPU-IR 为符合条件的普通 tile 读写安排 Vector 和 RSRAM 等待。该选项默认关闭，启用时需要运行 SUVM 的同步插入 pass。
-
-例如，`T.Tiles` 循环写入的数据供 `T.exp_refined` 使用时，逐次写入后的等待可以移到调用前，只执行一次。后续操作读取设备库结果时，TileLang 仍保留必要的等待。用户显式写入的等待以及涉及其他单元的联合等待沿用原有规则。建议检查 SUVM 插入同步后的代码，并对比开关两种状态下整个 kernel 的耗时。
 
 ### 3.6 核间通讯
 

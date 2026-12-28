@@ -64,6 +64,16 @@ def InjectSunmmioSync():
     emits tokenless unit-sync markers, and initializes reusable barriers for
     multicast launches.
 
+    With ``tl.sunmmio_delegate_tile_waits=True`` in the pass context (off by
+    default), this pass marks eligible automatic Vector and RSRAM waits in
+    TIR. Code generation checks the pending producers at each marked site.
+    Only ordinary tile loads and stores can delegate their waits to SUVM
+    sync insertion. Explicit waits, combined waits involving other units
+    and required device library completions keep their original handling.
+
+    The internal ``tl.sunmmio_tile_wait`` marker identifies a candidate.
+    Inspect the IR after ``suvm-insert-syncs`` to see where waits execute.
+
     Returns
     -------
     fpass : tvm.transform.Pass

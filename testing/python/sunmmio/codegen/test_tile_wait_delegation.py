@@ -4,7 +4,7 @@ import re
 
 import pytest
 import tilelang.language as T
-from tilelang import tvm
+from tilelang import PassConfigKey, tvm
 from tilelang.layout import make_zz_layout
 from tilelang.utils.target import SUNMMIO_TARGET_DESC
 from testing.python.sunmmio.codegen.test_device_lib import topk_kernel
@@ -53,7 +53,7 @@ def _mixed(case):
 
 
 def _lower(kernel, enabled):
-    config = {"tl.sunmmio_delegate_tile_waits": True} if enabled else {}
+    config = {PassConfigKey.TL_SUNMMIO_DELEGATE_TILE_WAITS: True} if enabled else {}
     _, mod = compile_test(kernel, target=tvm.target.Target(SUNMMIO_TARGET_DESC), remove_header=True, pass_configs=config)
     return mod.script(), codegen_sunmmio_suvm_mlir(mod)
 

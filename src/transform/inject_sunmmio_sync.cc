@@ -3705,6 +3705,9 @@ private:
   std::vector<const CallNode *> ordered_;
 };
 
+// Plan dependencies and barriers with all waits present. When delegation is
+// enabled, keep carrier fences visible until TileWaitPlanner has marked the
+// candidates. Only SUVM emission can check the actual pending producers.
 PrimFunc RewriteSunmmioSync(PrimFunc func, arith::Analyzer *analyzer) {
   Target target = func->GetAttr<Target>(tvm::attr::kTarget).value();
   InjectBroadcastBarriersRewriter inject_barriers(target, analyzer);

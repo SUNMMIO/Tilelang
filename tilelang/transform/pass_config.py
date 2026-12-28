@@ -140,6 +140,14 @@ class PassConfigKey(str, Enum):
     TL_SUNMMIO_PIPELINE_MODE = "tl.sunmmio_pipeline_mode"
     """Select Sunmmio pipeline implementation. Accepts: "greedy", "ilp". Default: "greedy"."""
 
+    TL_SUNMMIO_DELEGATE_TILE_WAITS = "tl.sunmmio_delegate_tile_waits"
+    """Let SUVM place eligible Vector and RSRAM waits for ordinary tile accesses.
+
+    Experimental and off by default. Requires the SUVM synchronization
+    insertion pass. TileLang retains explicit waits, waits involving other
+    units and required device library completions.
+    """
+
     TL_SUNMMIO_GEMM_TWO_COMMUNICATIONS = "tl.sunmmio_gemm_two_communications"
     """Use two Allgather-style transfers directly to ASRAM for supported BF16
     Broadcast/guarded Put GEMMs. Default: False (one transfer to RSRAM and two

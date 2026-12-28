@@ -485,6 +485,9 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
       return;
     }
     mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
+    // The TIR marker only identifies a candidate. A device library call can
+    // leave the same units pending on just one incoming path. SUVM can repair
+    // waits for ordinary tile accesses, but needs that completion explicitly.
     bool delegated =
         callee == "tl.sunmmio_sync" && !close_mcast &&
         get_bool_attr(tl::kSunmmioTileWait).value_or(false) &&
