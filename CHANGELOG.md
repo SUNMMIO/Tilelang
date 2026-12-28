@@ -25,6 +25,8 @@ beta software, minor releases may still contain explicitly documented compatibil
   kernels with device library calls. It is off by default.
 - SunMMIO can reuse one static mesh barrier for proven uniform full-line communication.
   [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#static-full-mesh-barriers).
+- SunMMIO can share a common barrier across compatible multicast transfers.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#shared-multicast-barriers).
 
 ### Fixed
 

@@ -904,8 +904,12 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
     drain_pending_before_barrier(
         share_barrier ? link_mask : SunmmioMlirContext::kNoSyncUnits,
         SunmmioMlirContext::MapSyncUnits(deferred));
-    emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
-                                  dynamic_participant_mask);
+    // A barrier that also closes a previous round must stay in place.
+    bool batch = get_bool_attr(tl::kSunmmioBatchBarrier).value_or(false) &&
+                 !share_barrier;
+    if (!batch)
+      emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
+                                    dynamic_participant_mask);
     if (share_barrier) {
       previous.reset();
     }
@@ -916,6 +920,7 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
                                                 participant_mask,
                                                 candidates,
                                                 dynamic_participant_mask};
+    epoch.batch_barrier = batch;
     ctx_.AddPreparedMcast(config_op.getConfig(), std::move(epoch));
     if (get_bool_attr(SunMMIOCallAttrKey::kMcastBatchEnd).value_or(true)) {
       ctx_.SubmitPreparedMcasts(type.MakeDebugLoc("broadcast_submit"));

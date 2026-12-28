@@ -46,6 +46,7 @@ struct SunmmioMlirContext {
     std::optional<int64_t> participant_mask;
     std::vector<int64_t> candidate_masks;
     mlir::Value dynamic_mask;
+    bool batch_barrier{false};
   };
 
   struct PreparedMcastEpoch {

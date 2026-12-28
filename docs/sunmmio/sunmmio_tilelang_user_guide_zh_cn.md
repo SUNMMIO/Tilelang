@@ -816,6 +816,8 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 
 通过 `pass_configs={"tl.sunmmio_mesh_barriers": "whole"}` 请求静态全核屏障。默认值 `"lines"` 保留原分组。只有能证明所有核按相同顺序参与整行或整列通信时，编译器才会复用一个全核屏障。数据路由和各链路的完成等待保持不变。全核屏障可能让独立的行或列互相等待。
 
+设置 `tl.sunmmio_share_mcast_barriers=True`，允许同批 HLink 和 VLink 在两条配置就绪后共享启动屏障。只有两条链路已完成且在同一位置结束时，才共享完成屏障。此开关默认关闭，要求已证明可用全核屏障，单独开启不会扩大参与范围。实验中的 `"batch"` 是 `"whole"` 加共享的简写，显式指定共享开关时以开关为准。
+
 [配置和逐项消融数据](sync_ablation/README.md)
 
 #### 实验性 tile 同步优化

@@ -1804,10 +1804,11 @@ def test_user_cannot_forge_tile_wait(enabled):
         _apply(mod)
 
 
+@pytest.mark.parametrize("share", [False, True])
 @pytest.mark.parametrize(
     "case", ["full", "partial", "source", "branch", "dynamic", "explicit", "external", "while", "early", "nested", "lane", "peers", "recv"]
 )
-def test_static_mesh_requires_matching_rendezvous(case):
+def test_static_mesh_requires_matching_rendezvous(case, share):
     def body(src, dst):
         send = _broadcast(src, dst, mask=3 if case == "partial" else 15, src_core=0 if case == "source" else None)
         if case in ("lane", "peers", "recv"):
@@ -1831,8 +1832,10 @@ def test_static_mesh_requires_matching_rendezvous(case):
         return tvm.tir.For(tvm.tir.Var("i", "int32"), 0, extent, tvm.tir.ForKind.SERIAL, send)
 
     mod = tilelang.transform.ResolveSunmmioUnit()(_make_module(body))
-    with tvm.transform.PassContext(config={"tl.sunmmio_mesh_barriers": "whole"}):
+    config = {"tl.sunmmio_mesh_barriers": "whole", "tl.sunmmio_share_mcast_barriers": share}
+    with tvm.transform.PassContext(config=config):
         planned = _apply(mod)
+    assert ("tl.sunmmio_batch_barrier" in planned.script()) == (case == "full" and share)
     if case == "full":
         assert "tl.comm_barrier_mask=T.int64(65535)" in planned.script()
     else:

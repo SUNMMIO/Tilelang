@@ -169,6 +169,8 @@ constexpr const char *kSunmmioLoopDeferredSync =
 constexpr const char *kSunmmioCloseMcast = "tl.sunmmio_close_mcast";
 // Only a standalone compiler-inserted ordinary tile access wait is eligible.
 constexpr const char *kSunmmioTileWait = "tl.sunmmio_tile_wait";
+// Internal proof that this launch uses uniform full-mesh rendezvous.
+constexpr const char *kSunmmioBatchBarrier = "tl.sunmmio_batch_barrier";
 
 const char *StringifySunmmioOdmaUnit(SunmmioOdmaUnit unit);
 PrimExpr MakeSunmmioOdmaUnitExpr(SunmmioOdmaUnit unit);

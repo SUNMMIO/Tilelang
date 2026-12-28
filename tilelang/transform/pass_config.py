@@ -154,6 +154,13 @@ class PassConfigKey(str, Enum):
     uniform full-line communication.
     """
 
+    TL_SUNMMIO_SHARE_MCAST_BARRIERS = "tl.sunmmio_share_mcast_barriers"
+    """Share a common multicast barrier within a proven mesh batch.
+    Off by default. This option does not widen the participant set.
+    The legacy mesh policy "batch" implies "whole" and sharing unless
+    this switch is explicitly false.
+    """
+
     TL_SUNMMIO_GEMM_TWO_COMMUNICATIONS = "tl.sunmmio_gemm_two_communications"
     """Use two Allgather-style transfers directly to ASRAM for supported BF16
     Broadcast/guarded Put GEMMs. Default: False (one transfer to RSRAM and two

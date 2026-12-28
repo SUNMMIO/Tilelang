@@ -58,6 +58,7 @@ bool SameEpoch(const std::optional<SunmmioMlirContext::PendingMcastEpoch> &lhs,
   }
   return lhs->link == rhs->link && lhs->sending_odma == rhs->sending_odma &&
          lhs->link_complete == rhs->link_complete &&
+         lhs->batch_barrier == rhs->batch_barrier &&
          lhs->barrier_key == rhs->barrier_key &&
          lhs->participant_mask == rhs->participant_mask &&
          lhs->candidate_masks == rhs->candidate_masks &&

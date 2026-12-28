@@ -1,5 +1,7 @@
 """Static barriers must preserve every mcast route and both link waits."""
 
+import re
+
 import pytest
 import tilelang.language as T
 from tilelang import PassConfigKey, tvm
@@ -24,26 +26,48 @@ def _paired():
     return main
 
 
-def _lower(kernel, mode):
+def _lower(kernel, mode, share=None):
     cfg = {PassConfigKey.TL_SUNMMIO_MESH_BARRIERS: mode} if mode else {}
+    if share is not None:
+        cfg[PassConfigKey.TL_SUNMMIO_SHARE_MCAST_BARRIERS] = share
     _, mod = compile_test(kernel, target=tvm.target.Target(SUNMMIO_TARGET_DESC), remove_header=True, pass_configs=cfg)
     return codegen_sunmmio_suvm_mlir(mod)
 
 
-@pytest.mark.parametrize("policy, inits, waits", [(None, 8, 16), ("lines", 8, 16), ("whole", 1, 4)])
-def test_full_line_rendezvous(tmp_path, policy, inits, waits):
-    source = _lower(_paired(), policy)
+@pytest.mark.parametrize(
+    "policy, share, inits, waits",
+    [
+        (None, None, 8, 16),
+        ("lines", None, 8, 16),
+        ("whole", None, 1, 4),
+        (None, True, 8, 16),
+        ("lines", True, 8, 16),
+        ("whole", False, 1, 4),
+        ("whole", True, 1, 2),
+        ("batch", None, 1, 2),
+        ("batch", False, 1, 4),
+    ],
+)
+def test_full_line_rendezvous(tmp_path, policy, share, inits, waits):
+    source = _lower(_paired(), policy, share)
     assert source.count("suvm.barrier.init ") == inits
     assert source.count("suvm.barrier.arrive_and_wait ") == waits
     if inits == 1:
         assert "suvm.barrier.init mask = 65535" in source
+    if waits == 2:
+        events = re.findall(r"suvm\.(mcast\.(?:config|submit)|barrier.arrive_and_wait|sync [^\n]+)", source)
+        events = [e for e in events if not e.startswith("sync odma")]
+        assert events[:5] == ["mcast.config", "mcast.config", "barrier.arrive_and_wait", "mcast.submit", "mcast.submit"]
+        assert events[-1] == "barrier.arrive_and_wait"
+        links = [unit for item in events[5:-1] for unit in item.removeprefix("sync ").split(",")]
+        assert sorted(links) == ["hlink", "vlink"]
     validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--suvm-to-llvm-pipeline", "--verify-each"))
 
 
 @pytest.mark.parametrize("put", [True, False])
 def test_partial_and_source_specific_groups_keep_their_protocol(tmp_path, put):
     kernel = comm_dynamic_row_ring_put_kernel() if put else shared_mcast_barrier_kernel(True, True)
-    source = _lower(kernel, "whole")
+    source = _lower(kernel, "whole", True)
     assert "suvm.barrier.init mask = 65535" not in source
     assert source.count("suvm.barrier.arrive_and_wait ") == _lower(kernel, None).count("suvm.barrier.arrive_and_wait ")
     validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--suvm-to-llvm-pipeline", "--verify-each"))

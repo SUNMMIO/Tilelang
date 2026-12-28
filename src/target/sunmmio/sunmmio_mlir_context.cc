@@ -118,6 +118,21 @@ void SunmmioMlirContext::AddPreparedMcast(mlir::Value config,
 }
 
 void SunmmioMlirContext::SubmitPreparedMcasts(mlir::Location loc) {
+  // AddPreparedMcast enforces distinct links and ODMA units. Flushes,
+  // including singleton batches, must rendezvous before the first submit.
+  mlir::Value start;
+  for (const auto &prepared : prepared_mcast_epochs) {
+    const auto &epoch = prepared.epoch;
+    if (!epoch.batch_barrier)
+      continue;
+    ICHECK(epoch.participant_mask && epoch.candidate_masks.empty());
+    auto it = barrier_by_mask.find(epoch.barrier_key);
+    ICHECK(it != barrier_by_mask.end() && it->second);
+    ICHECK(!start || start == it->second);
+    start = it->second;
+  }
+  if (start)
+    mlir::suvm::BarrierArriveAndWaitOp::create(builder, loc, start);
   for (PreparedMcastEpoch &prepared : prepared_mcast_epochs) {
     auto submit =
         mlir::suvm::MulticastSubmitOp::create(builder, loc, prepared.config);
@@ -193,6 +208,21 @@ void SunmmioMlirContext::CloseCompletedMcastEpochs(SyncUnitMask links,
     emit_case(0);
   };
 
+  // Combine only simultaneous closures. Never wait for an extra link
+  // or move a completion past the next configuration.
+  if (pending_hlink_epoch && pending_vlink_epoch &&
+      pending_hlink_epoch->batch_barrier &&
+      pending_vlink_epoch->batch_barrier &&
+      (links & pending_hlink_epoch->link) &&
+      (links & pending_vlink_epoch->link) &&
+      pending_hlink_epoch->barrier_key == pending_vlink_epoch->barrier_key) {
+    ICHECK(pending_hlink_epoch->link_complete &&
+           pending_vlink_epoch->link_complete);
+    emit_epoch_barrier(*pending_hlink_epoch);
+    pending_hlink_epoch.reset();
+    pending_vlink_epoch.reset();
+    return;
+  }
   auto close = [&](mlir::suvm::SyncUnits link,
                    std::optional<PendingMcastEpoch> *epoch) {
     if ((links & ToSyncUnitMask(link)) == 0 || !epoch->has_value()) {

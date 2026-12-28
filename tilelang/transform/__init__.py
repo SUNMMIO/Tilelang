@@ -73,6 +73,8 @@ def InjectSunmmioSync():
 
     The experimental ``tl.sunmmio_mesh_barriers`` policy controls multicast
     rendezvous. It keeps the original data routes and link completion waits.
+    ``tl.sunmmio_share_mcast_barriers`` lets compatible transfers use a
+    common rendezvous when the full-mesh proof succeeds.
 
     The internal ``tl.sunmmio_tile_wait`` marker identifies a candidate.
     Inspect the IR after ``suvm-insert-syncs`` to see where waits execute.

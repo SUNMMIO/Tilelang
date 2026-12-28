@@ -3883,6 +3883,8 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
       }
       attrs[SunMMIOCallAttrKey::kCandidateMasks] = std::move(values);
     }
+    if (op->annotations.count(tl::kSunmmioBatchBarrier))
+      attrs[tl::kSunmmioBatchBarrier] = true;
     attrs[SunMMIOCallAttrKey::kMcastBatchEnd] =
         op->annotations.count(tl::kCommMcastBatchEndAttr) != 0;
     attrs[SunMMIOCallAttrKey::kPutBroadcast] =

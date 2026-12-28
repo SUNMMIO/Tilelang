@@ -3159,9 +3159,16 @@ public:
     auto policy = PassContext::Current()
                       ->GetConfig<ffi::String>("tl.sunmmio_mesh_barriers")
                       .value_or("lines");
-    ICHECK(policy == "lines" || policy == "whole")
-        << "tl.sunmmio_mesh_barriers expects lines or whole";
+    ICHECK(policy == "lines" || policy == "whole" || policy == "batch")
+        << "tl.sunmmio_mesh_barriers expects lines, whole or batch";
     use_mesh_ = policy != "lines" && CanUseMeshBarriers(body, mesh);
+    // Sharing needs a common barrier. Enabling it alone must never widen
+    // the participant set. Preserve "batch" as a shorthand for both options.
+    batch_ =
+        use_mesh_ && PassContext::Current()
+                         ->GetConfig<Bool>("tl.sunmmio_share_mcast_barriers",
+                                           Bool(policy == "batch"))
+                         .value();
     mesh_nrow_ = mesh.nrow;
     mesh_ncol_ = mesh.ncol;
     ICHECK_LE(mesh_nrow_ * mesh_ncol_, 64)
@@ -3396,6 +3403,8 @@ private:
     if (!call || !call->op.same_as(broadcast_())) {
       return StmtMutator::VisitStmt_(op);
     }
+    ICHECK(!call->annotations.count(kSunmmioBatchBarrier))
+        << "reserved TileLang batch-barrier annotation";
     BarrierMaskInfo participant_mask = GetBroadcastBarrierMask(call);
     // Only change the rendezvous, never the send, receive or lane masks.
     if (use_mesh_)
@@ -3406,6 +3415,8 @@ private:
     Call rewritten = ffi::GetRef<Call>(call);
     auto *node = rewritten.CopyOnWrite();
     node->annotations.Set(kCommBarrierMaskAttr, participant_mask.expr);
+    if (batch_)
+      node->annotations.Set(kSunmmioBatchBarrier, Integer(1));
     if (!participant_mask.candidates.empty()) {
       Array<Integer> candidates;
       for (int64_t mask : participant_mask.candidates) {
@@ -3478,6 +3489,7 @@ private:
   Var current_kernel_core_id_;
   int current_kernel_core_extent_{-1};
   bool use_mesh_{false};
+  bool batch_{false};
   CandidateDomains candidate_domains_;
   Map<Var, PrimExpr> let_bindings_;
 };
@@ -3831,6 +3843,7 @@ tvm::transform::Pass InjectSunmmioSync() {
 
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_delegate_tile_waits", Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_mesh_barriers", ffi::String);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_share_mcast_barriers", Bool);
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;

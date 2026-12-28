@@ -41,3 +41,13 @@ paired run for every input. Five other `pins` inputs compiled only with the mesh
 Their additional coverage earns no speedup.
 
 [Per-input measurements](whole.csv)
+
+## Shared multicast barriers
+
+Hold `tl.sunmmio_mesh_barriers="whole"` fixed and switch `tl.sunmmio_share_mcast_barriers`
+from false (`whole`) to true (`batch`). The primary group improved by **1.0020×** with
+6 faster, 123 within the band and 0 slower. D06 changed from 28,371 to 28,293 cycles.
+This is a small incremental gain. Sharing needs the same proven barrier on both links.
+With the default line groups the flag alone leaves the groups unchanged.
+
+[Per-input measurements](sharing.csv)

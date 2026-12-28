@@ -818,6 +818,8 @@ When the loop body contains accumulation, reduction, or cross-iteration dependen
 
 Use `pass_configs={"tl.sunmmio_mesh_barriers": "whole"}` to request a single static mesh barrier for uniform full-line transfers. The default `"lines"` preserves the original participants. The compiler keeps the data routes and link waits unchanged. If the cores can take different paths, it keeps the original barrier groups. Waiting for the entire mesh can slow independent rows or columns.
 
+Set `tl.sunmmio_share_mcast_barriers=True` to share a proven common barrier between compatible HLink and VLink transfers. This switch defaults to `False`. It requires a full-mesh barrier and never expands the participant group on its own. The compiler waits for both configurations before the first submit and combines completion barriers only when both links are already complete. The experimental `"batch"` mesh policy is shorthand for `"whole"` with sharing enabled. An explicit sharing flag takes precedence.
+
 [Configuration and per-input ablations](sync_ablation/README.md)
 
 #### Experimental tile synchronization
