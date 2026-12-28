@@ -98,6 +98,34 @@ sphinx-build -W --keep-going -b html docs docs/_build/html
 Packaging changes should build and validate a wheel, then install it from outside the source tree.
 Source-distribution validation remains deferred until the NPU-IR packaging boundary is resolved.
 
+### SunMMIO CI on self-hosted runners
+
+The [SunMMIO workflow](.github/workflows/sunmmio-ci.yml) runs the build and codegen checks on
+trusted runners with Docker and a writable `/opt/ci-cache/sunmmio` directory. By default,
+Docker uses the local `ubuntu:24.04` image and pulls it only if missing. Public submodules
+and build dependencies still need network access.
+
+Set the Actions repository variable `TILELANG_CI_ENABLE_SUNSIM` to `true` to request A4E
+simulation. Set it to `false` or leave it unset to run only the standard checks. With simulation
+enabled, a runner missing the local `sunmmio-ci-tilelang:latest` tag logs a warning, uses
+`ubuntu:24.04` and skips the A4E step. The switch can stay enabled when changing runners.
+Check the A4E step to confirm simulation coverage.
+
+On each runner that supports simulation, tag the approved local image after verifying that it
+includes the A4E runtime and the sunsim 0.0.7 wheel expected by the workflow.
+
+```bash
+docker image tag sunmmio-ci-tilelang:261223-r1 sunmmio-ci-tilelang:latest
+```
+
+To upgrade or roll back, repeat the command with the desired compatible version as the source.
+The workflow logs the image ID used by the container.
+
+When enabled and available, CI starts the A4E image with `--pull=never`. After the standard tests, CI
+installs the bundled sunsim wheel offline into the project test environment. At least one
+test marked both `sunmmio_closed_runtime` and `sunmmio_sunsim` must run and the suite must
+pass. Docker access errors, broken images and test failures still fail the job.
+
 ## Pull Request Content
 
 Describe:
