@@ -861,6 +861,12 @@ Use a smaller size for a small domain or a restrictive offset, or when larger ca
 - **1D.** For a contiguous BF16 vector, `tile_size=(512,)` spans two register widths. The same loop may legally request `(128,)` for direct transfers or `(16,)` for a slice of a 64-byte aligned, 32-element block. A sliced store must preserve the other elements and may cost an extra read.
 - **2D.** A BF16 ZZ matrix can use `(4, 4)` slices of an `8×32` physical tile. Each narrow slice must fit in one physical tile and divide both logical domain axes. A `[64, 64]` domain can use `(4, 4)`. For `[55, 55]`, use a full-width tile such as `(4, 32)` that supports predicated tails.
 
+Narrow slices pack and unpack logical rows when the carrier has a wider
+row pitch. This preserves row and column broadcasts and adds work per row.
+For an annotated bias vector, automatic planning can exceed 256 elements
+when a larger matrix tile is needed to honor its TileView. A 32-element
+view for `bias[i]` on a ZZ matrix can require a `(32, 32)` tile.
+
 ### 3.6 Inter-Core Communication
 
 Inter-core communication functions transfer data between cores. Source data can come from an on-chip buffer, or directly from a DRAM-side `MeshTensor` slice/region. The latter is often used to directly take a block from the current core's DRAM shard as the input to broadcast or all-gather. The destination is usually an on-chip buffer on the receiver side, because subsequent computation usually consumes inter-core communication results from on-chip SRAM.

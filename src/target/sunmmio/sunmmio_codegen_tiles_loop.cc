@@ -793,11 +793,16 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
   std::vector<const ForNode *> chain = CollectLinearForChain(op);
   ICHECK(!chain.empty()) << "Tiles scope root must be a loop";
   const size_t domain_rank = scope.domain_shape.size();
-  const size_t shared_prefix_depth = std::min(chain.size(), domain_rank);
-  const bool has_partial_execution_prefix = shared_prefix_depth < domain_rank;
-  for (size_t i = 0; i < shared_prefix_depth; ++i) {
-    scope.domain_loops.push_back(chain[i]);
+  // A rank-reduced tile may wrap a trailing serial domain loop. Its
+  // interior lane is part of the tile body, never a domain axis.
+  for (const ForNode *loop : chain) {
+    if (scope.domain_loops.size() == domain_rank ||
+        GetInteriorAxisAnnotation(loop))
+      break;
+    scope.domain_loops.push_back(loop);
   }
+  const bool has_partial_execution_prefix =
+      scope.domain_loops.size() < domain_rank;
   scope.execution_loops.assign(scope.execution_domain_axes.size(), nullptr);
   for (const ForNode *loop : scope.domain_loops) {
     auto axis_it = loop->annotations.find(tl::attr::tile_execution_axis);
@@ -2624,6 +2629,41 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
     return result;
   };
 
+  // A grouped column slide keeps the physical row pitch. Arithmetic and
+  // broadcasts use densely packed logical rows. Transfer one contiguous
+  // row at a time when the two pitches differ.
+  auto transfer_2d_slice = [&](const TileAccessInfo &access,
+                               const Aligned2DAddressInfo &address,
+                               const SunMMIOValue &carrier,
+                               const SunMMIOValue *write) {
+    DataType dtype = CanonicalizeSuvmDType(access.buffer->dtype).with_lanes(1);
+    int64_t width = access.tile_shape[1];
+    if (width == access.aligned_2d_carrier_shape[1]) {
+      if (write)
+        return builder_->TileInsertSlice(NewValueName(), carrier, *write,
+                                         address.slice_offsets, carrier.type,
+                                         dtype);
+      return builder_->TileSlice(NewValueName(), carrier, address.slice_offsets,
+                                 MakeTileType(dtype, access.tile_shape), dtype);
+    }
+    auto result = write ? carrier : make_zero_tile(dtype, access.tile_shape);
+    auto row_type = MakeTileType(dtype, {1, width});
+    for (int64_t row = 0; row < access.tile_shape[0]; ++row) {
+      std::vector<SunMMIOValue> packed{make_index_const(row),
+                                       make_index_const(0)};
+      auto physical = address.slice_offsets;
+      if (row)
+        physical[0] = add_index(physical[0], packed[0]);
+      auto data =
+          builder_->TileSlice(NewValueName(), write ? *write : carrier,
+                              write ? packed : physical, row_type, dtype);
+      result = builder_->TileInsertSlice(NewValueName(), result, data,
+                                         write ? physical : packed, result.type,
+                                         dtype);
+    }
+    return result;
+  };
+
   auto load_aligned_2d_tile = [&](const TileAccessInfo &access,
                                   TileBlockState *state) {
     (void)state;
@@ -2644,9 +2684,8 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
         CanonicalizeSuvmDType(access.buffer->dtype).with_lanes(1));
     SunMMIOType logical_type =
         MakeTileType(access.buffer->dtype, access.tile_shape);
-    SunMMIOValue logical_tile = builder_->TileSlice(
-        NewValueName(), carrier, address.slice_offsets, logical_type,
-        CanonicalizeSuvmDType(access.buffer->dtype).with_lanes(1));
+    SunMMIOValue logical_tile =
+        transfer_2d_slice(access, address, carrier, nullptr);
     if (state->tile_mask.has_value()) {
       DataType value_dtype =
           CanonicalizeSuvmDType(access.buffer->dtype).with_lanes(1);
@@ -2690,8 +2729,7 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
           SunMMIOType slice_type =
               MakeTileType(access.buffer->dtype, access.tile_shape);
           SunMMIOValue old_slice =
-              builder_->TileSlice(NewValueName(), carrier,
-                                  address.slice_offsets, slice_type, dtype);
+              transfer_2d_slice(access, address, carrier, nullptr);
           if (mask.has_value()) {
             slice = builder_->TileSelect(NewValueName(), mask.value(), slice,
                                          old_slice, slice_type, dtype);
@@ -2702,9 +2740,8 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
                                      slice, old_slice, slice_type, dtype);
           }
         }
-        SunMMIOValue merged = builder_->TileInsertSlice(
-            NewValueName(), carrier, slice, address.slice_offsets, carrier_type,
-            dtype);
+        SunMMIOValue merged =
+            transfer_2d_slice(access, address, carrier, &slice);
         builder_->TileStore(merged, view, std::nullopt);
         return merged;
       };

@@ -522,5 +522,95 @@ def test_independent_tile_rows_keep_scalar_sync_without_reuse(dtype, stride, acc
     assert "suvm.sync" not in after.split("suvm.copy_async", 1)[0]
 
 
+@target("Sunmmio")
+def _matrix_bias(dtype, by_column, size=None, manual=None):
+    shape = (64, 64)
+    vector = (512 if dtype == T.bfloat16 else 256,)
+    p = T.placement.replicated()
+    zz = make_zz_layout(shape)
+
+    @T.prim_func
+    def main(
+        X: T.MeshTensor(shape, p, dtype, layout=zz),
+        V: T.MeshTensor(vector, p, dtype),
+        Y: T.MeshTensor(shape, p, dtype, layout=zz),
+    ):
+        with T.Kernel(T.mesh_ncores()):
+            x = T.alloc_shared(shape, dtype)
+            v = T.alloc_shared(vector, dtype)
+            y = T.alloc_shared(shape, dtype)
+            if manual is not None:
+                T.annotate_tileview({v: ([manual], [-1])})
+            T.copy(X, x)
+            T.copy(V, v)
+            for i, j in T.Tiles(shape, parallel=True, tile_size=size):
+                if by_column:
+                    y[i, j] = x[i, j] + v[j]
+                else:
+                    y[i, j] = x[i, j] + v[i]
+            T.copy(y, Y)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype,extent", [(T.bfloat16, 32), (T.float32, 32), (T.float32, 16)])
+def test_projected_manual_view_can_require_a_larger_matrix_tile(dtype, extent, tmp_path):
+    inferred = tilelang.lower(_matrix_bias(dtype, False, manual=extent), target="sunmmio").kernel_source
+    explicit = tilelang.lower(_matrix_bias(dtype, False, (extent, 32), extent), target="sunmmio").kernel_source
+    assert inferred == explicit
+    assert f"!suvm.tile<{extent}x32x" in inferred
+    validate_suvm_mlir_with_npuir_opt(inferred, tmp_path, opt_args=STRICT_MLIR_OPT_ARGS)
+    with pytest.raises(tvm.error.InternalError, match="Cannot realize T.Tiles tile_size"):
+        tilelang.lower(_matrix_bias(dtype, False, (8, 32), extent), target="sunmmio")
+
+
+def test_projected_column_view_keeps_default_budget():
+    src = tilelang.lower(_matrix_bias(T.float32, True, manual=32), target="sunmmio").kernel_source
+    assert "!suvm.tile<8x32xf32>" in src
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("dtype", [T.bfloat16, T.float32])
+@pytest.mark.parametrize("by_column", [False, True])
+def test_narrow_tile_broadcast_keeps_logical_row_pitch(tmp_path, dtype, by_column):
+    import numpy as np
+
+    sunsim = pytest.importorskip("sunsim")
+    dt = pytest.importorskip("ml_dtypes").bfloat16 if dtype == T.bfloat16 else np.float32
+    kernel = tilelang.compile(_matrix_bias(dtype, by_column, (4, 4)), target="sunmmio", execution_backend="sunmmio_sunsim")
+    x = (np.arange(4096).reshape(64, 64) % 91 - 45).astype(dt)
+    v = np.zeros(1024 // x.itemsize, dtype=dt)
+    v[:64] = np.arange(1, 65)
+    zz = sunsim.layout.blockwise(dims=(0, 1))
+    y = sunsim.Output(x.shape, dt, layout=zz)
+    result = kernel(sunsim.Input(x, layout=zz), sunsim.Input(v, layout=sunsim.layout.row_major()), y, working_dir=tmp_path, timeout=90)
+    assert result.exit_code == 0
+    bias = v[:64].astype(np.float32)
+    np.testing.assert_array_equal(np.asarray(y.data).astype(np.float32), x.astype(np.float32) + (bias if by_column else bias[:, None]))
+
+
+@pytest.mark.parametrize("width,columns", [(8, 64), (16, 64), (16, 55), (32, 64)])
+def test_swapped_rank_reduction_keeps_interior_loop(width, columns, tmp_path):
+    shape = (64, 64)
+    p = T.placement.replicated()
+    zz = make_zz_layout(shape)
+
+    @T.prim_func
+    def main(X: T.MeshTensor(shape, p, T.bfloat16, layout=zz), Y: T.MeshTensor(shape, p, T.bfloat16, layout=zz)):
+        with T.Kernel(T.mesh_ncores()):
+            a = T.alloc_shared(shape, T.bfloat16)
+            c = T.alloc_shared(shape, T.bfloat16)
+            T.copy(X, a)
+            T.clear(c)
+            for j, i in T.Tiles((columns, 64), parallel=True, tile_size=(width, 1)):
+                c[i, j] = a[i, j] + a[i, j]
+            T.copy(c, Y)
+
+    src = tilelang.lower(main, target="sunmmio").kernel_source
+    assert "suvm.tile.addf" in src
+    validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=STRICT_MLIR_OPT_ARGS)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
