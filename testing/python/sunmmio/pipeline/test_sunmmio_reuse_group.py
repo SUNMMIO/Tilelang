@@ -350,3 +350,87 @@ def test_unresolved_allocation_rejects_missing_bank():
 
     with pytest.raises(tvm.error.InternalError, match="requires explicit bank"):
         tl.transform.LowerOpaqueBlock()(tvm.IRModule({"main": bad}))
+
+
+def test_complete_batched_weight_refill(tmp_path):
+    shape, weights = (2, 16, 32), (2, 32, 32)
+    p = T.placement.replicated()
+    layout = make_zz_layout(shape, [1, 2], (32, 32))
+    w_layout = make_zz_layout(weights, [1, 2], (32, 32))
+
+    @T.prim_func
+    def main(
+        X: T.MeshTensor(shape, p, T.bfloat16, layout=layout),
+        W0: T.MeshTensor(weights, p, T.bfloat16, layout=w_layout),
+        W1: T.MeshTensor(weights, p, T.bfloat16, layout=w_layout),
+        Y: T.MeshTensor(shape, p, T.float32, layout=layout),
+    ):
+        with T.Kernel(T.mesh_ncores()):
+            a = T.alloc_shared(shape, T.bfloat16, scope="shared.asram", bank="ping")
+            b = T.alloc_shared(weights, T.bfloat16, scope="shared.wsram", bank="ping", reuse_group="w")
+            d = T.alloc_shared(weights, T.bfloat16, scope="shared.wsram", bank="ping", reuse_group="w")
+            c = T.alloc_shared(shape, T.float32, scope="shared.rsram")
+            T.copy(X, a)
+            T.copy(W0, b)
+            T.gemm(a, b, c, clear_accum=True)
+            T.copy(W1, d)
+            T.gemm(a, d, c)
+            T.copy(c, Y)
+
+    with _target() as target:
+        src = lower(main, target=target).kernel_source
+    assert src.count("suvm.reinterpret_cast ") == 2
+    llvm = validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline")).stdout
+    assert re.search(r"@sunmmio_wsram_ping_buf.*!llvm.array<4096 x i8>", llvm)
+
+
+@pytest.mark.parametrize("case", ["missing", "duplicate", "reversed", "partial", "read", "other_owner"])
+def test_split_refill_must_cover_every_matrix_before_use(case):
+    def body(x, a, w, d, c):
+        def matrix(batch, rows=32):
+            def region(buf, mode):
+                return tir.Call("handle", tvm.ir.Op.get("tl.tileop.region"), [tir.BufferLoad(buf, [batch, 0, 0]), mode, 1, rows, 32])
+
+            return tir.Evaluate(tir.Call("handle", tvm.ir.Op.get("tl.dma_copy"), [region(x, 1), region(d, 2), 0]))
+
+        ops = [matrix(0)]
+        if case == "read":
+            ops.append(tir.Evaluate(tir.BufferLoad(d, [0, 0, 0])))
+        if case == "other_owner":
+            ops.append(_copy(a, w))
+        if case != "missing":
+            ops.append(matrix(0 if case == "duplicate" else 1, 16 if case == "partial" else 32))
+        if case == "reversed":
+            ops.reverse()
+        return tir.SeqStmt(ops + [tir.Evaluate(tir.BufferLoad(d, [1, 0, 0]))])
+
+    with pytest.raises(tvm.error.InternalError, match="full write"):
+        _resolve(_panels(body, shape=(2, 32, 32)))
+
+
+@pytest.mark.parametrize("vertical", [True, False])
+@pytest.mark.parametrize("partial", [True, False])
+def test_single_participant_gather(vertical, partial, tmp_path):
+    rows, cols = (1, 4) if vertical else (4, 1)
+    target = determine_target(f"llvm -mcpu=sunmmio-a4e -mattr=device_mesh_nrow_{rows},device_mesh_ncol_{cols}", return_object=True)
+    shape = (32, 32)
+    layout = make_zz_layout(shape)
+    scope = "shared.wsram" if vertical else "shared.asram"
+
+    @T.prim_func
+    def main(W: T.MeshTensor(shape, T.placement.replicated(), T.bfloat16, layout=layout)):
+        with T.Kernel(T.mesh_ncores()):
+            panel = T.alloc_shared((64 if partial else 32, 32), T.bfloat16, scope=scope, bank="ping", reuse_group="p")
+            if vertical:
+                T.comm.all_gather(W, panel[0:32, :], direction="vertical", axis=0)
+            else:
+                T.comm.all_gather(W, panel[0:32, :], direction="horizontal", axis=-1)
+
+    with tvm.target.Target(target):
+        if partial:
+            with pytest.raises(tvm.error.InternalError, match="full write"):
+                lower(main, target=target)
+            return
+        src = lower(main, target=target).kernel_source
+    assert "suvm.reinterpret_cast" in src
+    validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))

@@ -724,6 +724,16 @@ access, but cannot restore overwritten values. The planner checks full
 transfers and regular full-mesh all-gathers and rejects reads with no
 definite owner. Unit synchronization accounts for aliases in the group.
 
+For a batched weight copy, consecutive whole-matrix DMAs in batch order
+count as one refill. All matrices must arrive before a read or another
+handoff. A single participant can also refill a panel with a full all-gather.
+
+When a two-pass BF16 GEMM reuses an activation gathered outside a loop
+with a dynamic trip count, the compiler keeps the gather at its original
+site and replays local copies from RSRAM. Include the gathered matrix and
+one trailing ZZ block row in the RSRAM budget. The second copy starts one
+stripe into the matrix and transfers the same number of bytes as the first.
+
 Inspect the device TIR after `OptimizeForTarget`. Each grouped `Allocate`
 retains its logical shape and layout and carries `tl.sunmmio_reuse_group_id`,
 `tl.sunmmio_reuse_bytes` and `tl.sunmmio_reuse_backing`. Codegen emits one

@@ -125,16 +125,21 @@ private:
         return false;
       ++slices;
     }
-    return slices == 1;
+    // A singleton collective writes the entire destination without slicing.
+    return count == 1 ? slices == 0 : slices == 1;
+  }
+
+  static bool IsPanel(const BufferRegion &dst, const Member &member) {
+    // A full write through an offset or smaller view does not define the
+    // complete panel. Keep such views out of zero-offset reuse.
+    return is_zero(dst->buffer->elem_offset) &&
+           dst->region.size() == member.shape.size() &&
+           StructuralEqual()(member.shape, dst->buffer->shape);
   }
 
   bool FullWrite(const CallNode *call, const BufferRegion &dst,
                  const Member &member) {
-    // A full write through an offset or smaller view does not define the
-    // complete panel. Keep such views out of zero-offset reuse.
-    if (!is_zero(dst->buffer->elem_offset) ||
-        dst->region.size() != member.shape.size() ||
-        !StructuralEqual()(member.shape, dst->buffer->shape))
+    if (!IsPanel(dst, member))
       return false;
     if (call->op.same_as(broadcast_()))
       return FullGather(call, dst);
@@ -147,6 +152,66 @@ private:
     return true;
   }
 
+  void VisitTransferInputs(const CallNode *call, const BufferRegion &dst) {
+    VisitExpr(call->args[0]);
+    for (const auto &range : dst->region) {
+      VisitExpr(range->min);
+      VisitExpr(range->extent);
+    }
+    for (size_t i = 2; i < call->args.size(); ++i)
+      VisitExpr(call->args[i]);
+  }
+
+  // A layout-changing batched copy lowers to consecutive whole matrices.
+  // Only accept the exact sequence [0, batch) in one straight-line region.
+  // Neither owner is readable during the handoff.
+  void VisitStmt_(const SeqStmtNode *seq) final {
+    for (size_t i = 0; i < seq->seq.size(); ++i) {
+      auto dma = [&](size_t index) -> const CallNode * {
+        const auto *eval = seq->seq[index].as<EvaluateNode>();
+        const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+        return call && call->op.same_as(dma_copy()) ? call : nullptr;
+      };
+      const auto *first = dma(i);
+      if (!first) {
+        VisitStmt(seq->seq[i]);
+        continue;
+      }
+      auto dst = NormalizeToBufferRegion(first->args[1]);
+      const auto *var = dst->buffer->data.get();
+      auto it = members_.find(var);
+      if (it == members_.end() || owners_[it->second.group] == var ||
+          it->second.shape.size() != 3 || !IsPanel(dst, it->second) ||
+          !is_one(dst->region[0]->extent)) {
+        VisitStmt(seq->seq[i]);
+        continue;
+      }
+      const auto &member = it->second;
+      size_t batch = *as_const_int(member.shape[0]);
+      auto &owner = owners_[member.group];
+      owner = nullptr;
+      for (size_t b = 0; b < batch; ++b) {
+        const auto *call = i + b < seq->seq.size() ? dma(i + b) : nullptr;
+        ICHECK(call) << "reuse_group needs a full write before switching to "
+                     << var->name_hint;
+        auto slice = NormalizeToBufferRegion(call->args[1]);
+        ICHECK(
+            slice->buffer.same_as(dst->buffer) &&
+            is_const_int(slice->region[0]->min, b) &&
+            is_one(slice->region[0]->extent) &&
+            is_zero(slice->region[1]->min) && is_zero(slice->region[2]->min) &&
+            analyzer_.CanProveEqual(slice->region[1]->extent,
+                                    member.shape[1]) &&
+            analyzer_.CanProveEqual(slice->region[2]->extent, member.shape[2]))
+            << "reuse_group needs a full write before switching to "
+            << var->name_hint;
+        VisitTransferInputs(call, slice);
+      }
+      owner = var;
+      i += batch - 1;
+    }
+  }
+
   void VisitExpr_(const CallNode *call) final {
     if (call->op.same_as(dma_copy()) || call->op.same_as(broadcast_()) ||
         call->op.same_as(sunmmio_layout_transform()) ||
@@ -155,13 +220,7 @@ private:
       const VarNode *var = dst->buffer->data.get();
       auto it = members_.find(var);
       if (it != members_.end()) {
-        VisitExpr(call->args[0]);
-        for (const auto &range : dst->region) {
-          VisitExpr(range->min);
-          VisitExpr(range->extent);
-        }
-        for (size_t i = 2; i < call->args.size(); ++i)
-          VisitExpr(call->args[i]);
+        VisitTransferInputs(call, dst);
         int id = it->second.group;
         ICHECK(owners_[id] == var || FullWrite(call, dst, it->second))
             << "reuse_group '" << groups_[id].name << "' bank "

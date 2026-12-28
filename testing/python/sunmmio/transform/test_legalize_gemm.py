@@ -2699,5 +2699,74 @@ def test_legalize_sunmmio_gemm_rejects_hoisted_collective_in_one_sided_branch():
         apply_pipeline_up_to_legalize_gemm(tvm.IRModule({"main": main}))
 
 
+def _dynamic_gather_loop(vary_rows=False, grouped=True, repeated=False):
+    from tilelang.layout import make_zz_layout
+
+    p = T.placement.replicated()
+    x_shape = (32, 32)
+    w_shape = (32, 32)
+    label = "activation" if grouped else None
+
+    @T.prim_func
+    def main(
+        X: T.MeshTensor(x_shape, p, T.bfloat16, layout=make_zz_layout(x_shape)),
+        W: T.MeshTensor(w_shape, p, T.bfloat16, layout=make_zz_layout(w_shape)),
+        Y: T.MeshTensor((128, 128), T.placement.full_shard(0, 1), T.float32, layout=make_zz_layout((128, 128))),
+    ):
+        with T.Kernel(T.mesh_ncores()) as bx:
+            a = T.alloc_shared((32, 32 * T.mesh_ncols()), T.bfloat16, scope="shared.asram", bank="ping", reuse_group=label)
+            b = T.alloc_shared((32 * T.mesh_nrows(), 32), T.bfloat16, scope="shared.wsram", bank="ping", reuse_group=label)
+            c = T.alloc_shared(x_shape, T.float32, scope="shared.rsram")
+            T.comm.all_gather(W, b, direction="vertical", axis=0)
+            T.comm.all_gather(X, a, direction="horizontal", axis=-1)
+            lane = bx // T.mesh_ncols() if vary_rows else bx
+            for i in T.serial(1 + lane % 2):
+                T.gemm(a, b, c, clear_accum=i == 0)
+            if repeated:
+                T.gemm(a, b, c)
+            T.copy(c, Y[0:32, 0:32])
+
+    return main
+
+
+@pytest.mark.parametrize("vary_rows,grouped,repeated", [(False, True, False), (False, False, True), (True, True, False)])
+def test_dynamic_gemm_replays_only_local_copies(vary_rows, grouped, repeated):
+    f = _dynamic_gather_loop(vary_rows, grouped, repeated)
+    mod = apply_pipeline_up_to_legalize_gemm(tvm.IRModule({"main": f}))
+    gathers = find_call_args(mod, "tl.tileop.comm_allgather")
+    assert len(gathers) == 2
+    (snapshot_region,) = [args[1] for args, _ in gathers if int(args[2]) == 0]
+    snapshot = snapshot_region.args[0].buffer
+    assert snapshot.scope() == "shared.rsram"
+    assert tuple(map(int, snapshot.shape)) == (64, 128)
+    assert tuple(map(int, snapshot_region.args[2:])) == (32, 128)
+    copies = [ann for args, ann in find_call_args(mod, "tl.tileop.copy") if args[0].args[0].buffer.same_as(snapshot)]
+    assert [int(ann.get("src_offset_byte", 0)) for ann in copies] == [0, 1024] * (2 if repeated else 1)
+    src = tl.lower(f, target="sunmmio").kernel_source
+    assert src.count("suvm.mcast.submit") == 2
+    assert src.rindex("suvm.mcast.submit") < src.index("scf.for")
+
+
+@pytest.mark.sunmmio_toolchain
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("vary_rows", [False, True])
+def test_divergent_gemm_trip_counts_after_gather(tmp_path, vary_rows):
+    import numpy as np
+
+    sunsim = pytest.importorskip("sunsim")
+    bf = pytest.importorskip("ml_dtypes").bfloat16
+    kernel = tl.compile(_dynamic_gather_loop(vary_rows), target="sunmmio", execution_backend="sunmmio_sunsim")
+    zz = sunsim.layout.blockwise(dims=(0, 1))
+    x = np.arange(32, dtype=np.float32)[:, None].repeat(32, axis=1).astype(bf)
+    w = np.ones((32, 32), dtype=bf)
+    y = sunsim.Output((128, 128), np.float32, [sunsim.S(0), sunsim.S(1)], zz)
+    status = kernel(sunsim.Input(x, layout=zz), sunsim.Input(w, layout=zz), y, working_dir=tmp_path, timeout=60)
+    assert status.exit_code == 0
+    i, j = np.indices(y.data.shape)
+    trips = 1 + ((i if vary_rows else j) // 32) % 2
+    np.testing.assert_array_equal(y.data, (i % 32) * 128 * trips)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

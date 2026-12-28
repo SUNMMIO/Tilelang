@@ -719,6 +719,15 @@ down_panel = T.alloc_shared(
 同步能等到在途访问结束，无法恢复被覆盖的数据。规划器检查整块传输和规则全网格
 all-gather。无法确认当前数据归属时，读取会报错。硬件单元同步会考虑组内别名。
 
+批量复制权重时，按 batch 顺序连续写入每个完整矩阵，合起来算一次完整重填。
+最后一个矩阵写完前，不能读取该组或切换成员。通信方向上只有一个参与者时，
+覆盖整个面板的 all-gather 也算完整重填。
+
+两趟 BF16 GEMM 在动态次数的循环内重复使用循环外收集的激活矩阵时，编译器
+在原位置执行一次 all-gather，循环内从 RSRAM 做本地复制。计算 RSRAM 用量时，
+应计入收集后的矩阵和末尾额外预留的一行 ZZ 块。第二趟传输的源地址会偏移一个
+条带，传输字节数与第一趟相同。
+
 可在 `OptimizeForTarget` 之后检查设备 TIR。每个成员保留原有逻辑形状和布局，
 `Allocate` 携带 `tl.sunmmio_reuse_group_id`、`tl.sunmmio_reuse_bytes`
 和 `tl.sunmmio_reuse_backing`。Codegen 在设备函数入口为每组创建一个
