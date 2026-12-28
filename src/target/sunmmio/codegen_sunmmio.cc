@@ -3652,6 +3652,8 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitCall(const tir::CallNode *op) {
         << "tl.sunmmio_sync unit mask must be non-negative";
     MarkVisitedNodeType(units->GetTypeKey());
     attrs[SunMMIOCallAttrKey::kSyncUnits] = static_cast<int64_t>(units->value);
+    if (op->annotations.count(tl::kSunmmioTileWait))
+      attrs[tl::kSunmmioTileWait] = true;
   } else if (callee == "tl.dma_copy") {
     ICHECK_EQ(op->args.size(), 4)
         << "tl.dma_copy expects src region, dst region, src_offset_byte, "

@@ -20,6 +20,9 @@ beta software, minor releases may still contain explicitly documented compatibil
 - SunMMIO `T.Tiles` accepts an exact per-loop `tile_size` in logical axis order.
   Omit it for automatic TileView inference. Incompatible sizes fail at compile
   time. See the [tile tuning guide](docs/sunmmio/sunmmio_tilelang_user_guide.md#35-tile-loop).
+- The experimental SunMMIO option [`tl.sunmmio_delegate_tile_waits`](docs/sunmmio/sunmmio_tilelang_user_guide.md#experimental-tile-synchronization)
+  lets NPU-IR place eligible waits for ordinary tile accesses, including in
+  kernels with device library calls. It is off by default.
 
 ### Fixed
 

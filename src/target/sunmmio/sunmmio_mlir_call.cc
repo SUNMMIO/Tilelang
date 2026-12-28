@@ -485,9 +485,26 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
       return;
     }
     mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
-    mlir::suvm::SyncOp::create(
-        ctx_.builder, type.MakeDebugLoc("sunmmio_sync"),
-        mlir::suvm::SyncUnitsAttr::get(&ctx_.mlir_ctx, units));
+    bool delegated =
+        callee == "tl.sunmmio_sync" && !close_mcast &&
+        get_bool_attr(tl::kSunmmioTileWait).value_or(false) &&
+        units == (mlir::suvm::SyncUnits::vector | mlir::suvm::SyncUnits::rsram);
+    if (delegated) {
+      for (const auto &[operation, pending] :
+           ctx_.pending_sync_state.operations) {
+        if ((pending & units_mask) &&
+            !mlir::isa<mlir::suvm::TileLoadOp, mlir::suvm::TileStoreOp>(
+                operation)) {
+          delegated = false;
+          break;
+        }
+      }
+    }
+    if (!delegated) {
+      mlir::suvm::SyncOp::create(
+          ctx_.builder, type.MakeDebugLoc("sunmmio_sync"),
+          mlir::suvm::SyncUnitsAttr::get(&ctx_.mlir_ctx, units));
+    }
     ctx_.CompletePendingSyncUnits(units_mask);
   };
 

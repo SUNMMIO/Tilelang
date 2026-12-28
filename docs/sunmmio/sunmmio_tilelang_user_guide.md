@@ -861,6 +861,12 @@ Use a smaller size for a small domain or a restrictive offset, or when larger ca
 - **1D.** For a contiguous BF16 vector, `tile_size=(512,)` spans two register widths. The same loop may legally request `(128,)` for direct transfers or `(16,)` for a slice of a 64-byte aligned, 32-element block. A sliced store must preserve the other elements and may cost an extra read.
 - **2D.** A BF16 ZZ matrix can use `(4, 4)` slices of an `8×32` physical tile. Each narrow slice must fit in one physical tile and divide both logical domain axes. A `[64, 64]` domain can use `(4, 4)`. For `[55, 55]`, use a full-width tile such as `(4, 32)` that supports predicated tails.
 
+#### Experimental tile synchronization
+
+On SunMMIO, pass `pass_configs={"tl.sunmmio_delegate_tile_waits": True}` to `tilelang.compile` to let NPU-IR place eligible Vector and RSRAM waits for ordinary tile loads and stores. The option is off by default. It requires the SUVM synchronization insertion pass.
+
+For example, a `T.Tiles` loop that feeds `T.exp_refined` can wait once before the call instead of after every store. TileLang keeps the wait for the library result when a later operation consumes it. Explicit waits and combined waits involving other units keep their existing behavior. Check the generated code after SUVM synchronization insertion and measure the full kernel with the option on and off.
+
 ### 3.6 Inter-Core Communication
 
 Inter-core communication functions transfer data between cores. Source data can come from an on-chip buffer, or directly from a DRAM-side `MeshTensor` slice/region. The latter is often used to directly take a block from the current core's DRAM shard as the input to broadcast or all-gather. The destination is usually an on-chip buffer on the receiver side, because subsequent computation usually consumes inter-core communication results from on-chip SRAM.

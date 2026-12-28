@@ -31,6 +31,7 @@
 #include <tvm/tir/builtin.h>
 #include <tvm/tir/expr.h>
 #include <tvm/tir/op.h>
+#include <tvm/tir/op_attr_types.h>
 #include <tvm/tir/stmt.h>
 #include <tvm/tir/stmt_functor.h>
 #include <tvm/tir/transform.h>
@@ -805,9 +806,9 @@ const CallNode *GetBroadcast(const Stmt &stmt) {
 
 class InjectUnitSyncRewriter : public StmtMutator {
 public:
-  explicit InjectUnitSyncRewriter(const PrimFunc &func,
-                                  arith::Analyzer *analyzer)
-      : analyzer_(analyzer),
+  InjectUnitSyncRewriter(const PrimFunc &func, arith::Analyzer *analyzer,
+                         bool preserve_carrier)
+      : preserve_carrier_(preserve_carrier), analyzer_(analyzer),
         layouts_(func->GetAttr<Map<Buffer, Layout>>(attr::kLayoutMap)
                      .value_or(Map<Buffer, Layout>())),
         config_(GetSunmmioTileProcessorConfig(
@@ -885,6 +886,7 @@ private:
     SunmmioSyncUnits forced_units{kSunmmioSyncNone};
   };
 
+  const bool preserve_carrier_;
   MXViewMap views_;
   arith::Analyzer *analyzer_;
   std::unordered_map<const BufferStoreNode *, Region> store_regions_;
@@ -2449,7 +2451,12 @@ private:
     if (op->attr_key == attr::kSunmmioCarrierAccess) {
       auto entry = DrainPending();
       Stmt body = VisitStmt(op->body);
-      return PrependSync(AppendSync(std::move(body), DrainPending()), entry);
+      body = PrependSync(AppendSync(std::move(body), DrainPending()), entry);
+      // The scalar read-modify-write may touch a wider physical carrier.
+      // Keep the boundary until the tile-wait planner has seen both drains.
+      if (preserve_carrier_)
+        return AttrStmt(op->node, op->attr_key, op->value, body, op->span);
+      return body;
     }
     std::vector<UnitAccess> accesses;
     CollectTileLoads(op->value, &accesses);
@@ -2879,9 +2886,15 @@ public:
     PostOrderVisit(before_sync, [&](const ObjectRef &node) {
       const auto *call = node.as<CallNode>();
       if (call && call->op.same_as(sunmmio_sync())) {
+        ICHECK(!call->annotations.count(kSunmmioTileWait))
+            << "reserved TileLang tile-wait annotation";
         explicit_syncs_.insert(ffi::GetRef<Call>(call));
       }
     });
+  }
+
+  bool IsExplicitSync(const CallNode *call) const {
+    return explicit_syncs_.count(ffi::GetRef<Call>(call)) != 0;
   }
 
 private:
@@ -2976,8 +2989,7 @@ private:
     if (!next || !previous || !wait || !wait->op.same_as(sunmmio_sync()) ||
         next->annotations.count(kCommPutBroadcastAttr) ||
         previous->annotations.count(kCommPutBroadcastAttr) ||
-        wait->annotations.count(kSunmmioCloseMcast) ||
-        explicit_syncs_.count(ffi::GetRef<Call>(wait)) ||
+        wait->annotations.count(kSunmmioCloseMcast) || IsExplicitSync(wait) ||
         next->annotations.count(kSunmmioCloseMcast)) {
       return;
     }
@@ -3537,13 +3549,177 @@ private:
   std::vector<Var> scoped_vars_;
 };
 
+// SUVM can restore ordinary tile hazards, including the idle-vector
+// requirement at a device-library entry. It cannot infer arbitrary protocol
+// fences. Walk backwards to find waits that can reach such a fence without
+// first crossing a guaranteed completion. The MLIR emitter must still check
+// the actual pending producers at each candidate.
+class TileWaitPlanner final : public StmtExprVisitor {
+public:
+  explicit TileWaitPlanner(const PlanMulticastBarriersRewriter &plan)
+      : plan_(plan) {}
+
+  Stmt Rewrite(const Stmt &body) {
+    VisitStmt(body);
+    if (!has_tiles_)
+      ordered_.clear();
+    const WaitSet sites(ordered_.begin(), ordered_.end());
+    return Mark(sites)(body);
+  }
+
+private:
+  using WaitSet = std::unordered_set<const CallNode *>;
+  class Mark final : public StmtMutator {
+  public:
+    explicit Mark(const WaitSet &sites) : sites_(sites) {}
+    Stmt VisitStmt_(const AttrStmtNode *op) final {
+      if (op->attr_key == attr::kSunmmioCarrierAccess)
+        return VisitStmt(op->body);
+      return StmtMutator::VisitStmt_(op);
+    }
+    Stmt VisitStmt_(const EvaluateNode *op) final {
+      const auto *call = op->value.as<CallNode>();
+      if (!call || !sites_.count(call))
+        return ffi::GetRef<Stmt>(op);
+      Call marked = ffi::GetRef<Call>(call);
+      marked.CopyOnWrite()->annotations.Set(kSunmmioTileWait, Integer(1));
+      return Evaluate(marked, op->span);
+    }
+
+  private:
+    const WaitSet &sites_;
+  };
+
+  // A protocol reached on either path must also protect waits before the
+  // branch. It must not prevent delegation in the other arm.
+  void VisitStmt_(const IfThenElseNode *op) final {
+    bool after = protected_;
+    const bool tail = std::exchange(at_exit_, false);
+    VisitStmt(op->then_case);
+    bool then_path = std::exchange(protected_, after);
+    if (op->else_case.defined())
+      VisitStmt(op->else_case.value());
+    protected_ |= then_path;
+    at_exit_ = tail;
+    VisitExpr(op->condition);
+  }
+
+  void VisitStmt_(const SeqStmtNode *op) final {
+    const bool tail = at_exit_;
+    for (size_t i = op->seq.size(); i > 0; --i) {
+      VisitStmt(op->seq[i - 1]);
+      at_exit_ = false;
+    }
+    at_exit_ = tail;
+  }
+
+  // Backedge or loop exit, including zero trips. There are just two
+  // states, so at most one more traversal is needed for a fixed point.
+  void VisitCycle(const Stmt &body) {
+    const bool after = protected_;
+    const bool tail = std::exchange(at_exit_, false);
+    size_t start = ordered_.size();
+    VisitStmt(body);
+    if (!after && protected_) {
+      ordered_.resize(start);
+      VisitStmt(body);
+    }
+    protected_ |= after;
+    at_exit_ = tail;
+  }
+  void VisitStmt_(const ForNode *op) final {
+    has_tiles_ |= op->annotations.count(attr::kTileDomain) != 0;
+    VisitCycle(op->body);
+    VisitExpr(op->min);
+    VisitExpr(op->extent);
+    if (op->step.has_value())
+      VisitExpr(op->step.value());
+  }
+  void VisitStmt_(const WhileNode *op) final {
+    VisitExpr(op->condition);
+    VisitCycle(op->body);
+  }
+  void VisitStmt_(const LetStmtNode *op) final {
+    VisitStmt(op->body);
+    VisitExpr(op->value);
+  }
+  void VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == attr::kSunmmioCarrierAccess) {
+      // Keep both fences and all internal read-modify-write dependencies.
+      protected_ = true;
+      return;
+    }
+    VisitStmt(op->body);
+    VisitExpr(op->value);
+  }
+  void VisitStmt_(const EvaluateNode *op) final {
+    const auto *call = op->value.as<CallNode>();
+    if (!call) {
+      VisitExpr(op->value);
+      return;
+    }
+    if (call->op.same_as(sunmmio_sync())) {
+      if (plan_.IsExplicitSync(call)) {
+        protected_ = true;
+        return;
+      }
+      if (!protected_ && !call->annotations.count(kSunmmioCloseMcast) &&
+          call->args.size() == 1 &&
+          is_const_int(call->args[0], kSunmmioSyncVector | kSunmmioSyncRsram))
+        ordered_.push_back(call);
+      return;
+    }
+    const auto &kind = call->op;
+    if (kind.same_as(device_lib())) {
+      // A4E device functions require vector and RSRAM idle on entry,
+      // even for disjoint operands (SUVM MissingSyncAnalysis).
+      protected_ = false;
+    } else if (!(kind.same_as(dma_copy()) ||
+                 kind.same_as(sunmmio_layout_transform()) ||
+                 kind.same_as(sunmmio_transpose()) ||
+                 kind.same_as(mma_sunmmio()) || kind.same_as(broadcast_()) ||
+                 kind.same_as(vector_core_in_tile_reduce()) ||
+                 (kind.same_as(builtin::ret()) && at_exit_))) {
+      // Includes user barriers, dist protocols, loop jumps and early returns.
+      protected_ = true;
+    }
+    for (const auto &arg : call->args)
+      VisitExpr(arg);
+  }
+  void VisitExpr_(const CallNode *call) final {
+    // odma_unit is an opaque descriptor, not an actual DMA submission.
+    static auto effects = Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");
+    auto op = call->op.as<Op>();
+    if (!call->op.same_as(odma_unit()) &&
+        (!op.has_value() || !effects.count(op.value()) ||
+         effects[op.value()]->value >
+             static_cast<int>(CallEffectKind::kReadState)))
+      protected_ = true;
+    StmtExprVisitor::VisitExpr_(call);
+  }
+
+  const PlanMulticastBarriersRewriter &plan_;
+  bool at_exit_{true};
+  bool has_tiles_{false};
+  bool protected_{false};
+  std::vector<const CallNode *> ordered_;
+};
+
 PrimFunc RewriteSunmmioSync(PrimFunc func, arith::Analyzer *analyzer) {
   Target target = func->GetAttr<Target>(tvm::attr::kTarget).value();
   InjectBroadcastBarriersRewriter inject_barriers(target, analyzer);
   func.CopyOnWrite()->body = inject_barriers(func->body);
   PlanMulticastBarriersRewriter plan_mcast_barriers(func->body, analyzer);
-  InjectUnitSyncRewriter inject_unit_sync(func, analyzer);
+  const bool delegate =
+      PassContext::Current()
+          ->GetConfig<Bool>("tl.sunmmio_delegate_tile_waits", Bool(false))
+          .value();
+  InjectUnitSyncRewriter inject_unit_sync(func, analyzer, delegate);
   func.CopyOnWrite()->body = inject_unit_sync(func->body);
+  if (delegate) {
+    func.CopyOnWrite()->body =
+        TileWaitPlanner(plan_mcast_barriers).Rewrite(func->body);
+  }
   func.CopyOnWrite()->body = plan_mcast_barriers(func->body);
   InitReusableBarriersRewriter init_barriers;
   func.CopyOnWrite()->body = init_barriers(func->body);
@@ -3563,6 +3739,8 @@ tvm::transform::Pass InjectSunmmioSync() {
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.InjectSunmmioSync", {});
 }
+
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_delegate_tile_waits", Bool);
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;

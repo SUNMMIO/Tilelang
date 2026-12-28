@@ -1725,3 +1725,80 @@ def test_non_global_function_is_unchanged():
 
 if __name__ == "__main__":
     tilelang.testing.main()
+
+
+def _tile_loop(src, dst, name):
+    i = tvm.tir.Var(name, "int32")
+    store = tvm.tir.BufferStore(dst, tvm.tir.BufferLoad(src, [i, 0]), [i, 0])
+    return tvm.tir.For(i, 0, 32, tvm.tir.ForKind.SERIAL, store, annotations={"tile.domain": [32]})
+
+
+def _explicit_wait(mask=96, annotations=None):
+    return tvm.tir.Evaluate(tvm.tir.Call("handle", tvm.ir.Op.get("tl.sunmmio_sync"), [tvm.tir.IntImm("int32", mask)], annotations))
+
+
+def _delegated(mod, loop):
+    calls = _calls_in_loop(mod, loop, "tl.sunmmio_sync")
+    assert len(calls) == 1 and int(calls[0].args[0]) == 96
+    return "tl.sunmmio_tile_wait" in calls[0].annotations
+
+
+@pytest.mark.parametrize("boundary", ["explicit", "opaque", "barrier", "dist", "carrier"])
+def test_tile_waits_across_protocols(boundary):
+    def body(src, dst):
+        fence = {
+            "explicit": _explicit_wait(),
+            "opaque": tvm.tir.Evaluate(tvm.tir.call_extern("int32", "opaque")),
+            "barrier": tvm.tir.Evaluate(
+                tvm.tir.call_intrin("handle", tvm.ir.Op.get("tl.barrier_arrive_and_wait"), tvm.tir.IntImm("int64", 1))
+            ),
+            "dist": _dist_put(src, dst),
+            "carrier": tvm.tir.AttrStmt(src.data, "sunmmio.carrier_access", 1, tvm.tir.Evaluate(0)),
+        }[boundary]
+        return [_tile_loop(src, dst, "before"), fence, _tile_loop(dst, src, "after")]
+
+    with tvm.transform.PassContext(config={"tl.sunmmio_delegate_tile_waits": True}):
+        mod = _apply(_make_module(body))
+    assert not _delegated(mod, "before")
+    assert _delegated(mod, "after")
+    assert "sunmmio.carrier_access" not in mod.script()
+    if boundary == "explicit":
+        assert _call_lines(mod, "T.sunmmio_sync(96)") == ["T.sunmmio_sync(96)"] * 2
+
+
+@pytest.mark.parametrize("early_return", [False, True])
+def test_tile_waits_join_control_paths(early_return):
+    def body(src, dst):
+        stop = tvm.tir.Evaluate(tvm.tir.ret(0)) if early_return else _explicit_wait()
+        branch = tvm.tir.IfThenElse(tvm.tir.Var("cond", "bool"), stop, _tile_loop(dst, src, "other"))
+        return [_tile_loop(src, dst, "before"), branch]
+
+    with tvm.transform.PassContext(config={"tl.sunmmio_delegate_tile_waits": True}):
+        mod = _apply(_make_module(body))
+    assert not _delegated(mod, "before")
+    assert _delegated(mod, "other")
+
+
+@pytest.mark.parametrize("kind", ["for", "while"])
+def test_tile_waits_reach_next_iteration_protocol(kind):
+    def body(src, dst):
+        seq = tvm.tir.SeqStmt([_explicit_wait(), _tile_loop(src, dst, "inner")])
+        if kind == "while":
+            return tvm.tir.While(tvm.tir.Var("cond", "bool"), seq)
+        return tvm.tir.For(tvm.tir.Var("outer", "int32"), 0, 3, tvm.tir.ForKind.SERIAL, seq)
+
+    with tvm.transform.PassContext(config={"tl.sunmmio_delegate_tile_waits": True}):
+        mod = _apply(_make_module(body))
+    assert not _delegated(mod, "inner")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_user_cannot_forge_tile_wait(enabled):
+    mod = _make_module(
+        lambda src, dst: [_tile_loop(src, dst, "body"), _explicit_wait(annotations={"tl.sunmmio_tile_wait": tvm.tir.IntImm("int32", 1)})]
+    )
+    with (
+        tvm.transform.PassContext(config={"tl.sunmmio_delegate_tile_waits": enabled}),
+        pytest.raises(Exception, match="reserved TileLang tile-wait annotation"),
+    ):
+        _apply(mod)

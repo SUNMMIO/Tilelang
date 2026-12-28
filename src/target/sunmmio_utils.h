@@ -167,6 +167,8 @@ constexpr const char *kSunmmioLoopCarriedSync = "tl.sunmmio_loop_carried_sync";
 constexpr const char *kSunmmioLoopDeferredSync =
     "tl.sunmmio_loop_deferred_sync";
 constexpr const char *kSunmmioCloseMcast = "tl.sunmmio_close_mcast";
+// Only a standalone compiler-inserted ordinary tile access wait is eligible.
+constexpr const char *kSunmmioTileWait = "tl.sunmmio_tile_wait";
 
 const char *StringifySunmmioOdmaUnit(SunmmioOdmaUnit unit);
 PrimExpr MakeSunmmioOdmaUnitExpr(SunmmioOdmaUnit unit);
