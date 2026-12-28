@@ -1898,3 +1898,27 @@ def test_defer_tc_wait_for_independent_mcast_pair(case):
         assert script.count("tl.comm_mcast_deferred_sync=4") == 2
     else:
         assert script.index("T.sunmmio_sync(4)") < script.index("T.broadcast_")
+
+
+@pytest.mark.parametrize("case", ["independent", "read", "write", "alias", "explicit", "opaque", "disabled", "zero", "dynamic"])
+def test_move_only_independent_tile_entry_waits(case):
+    a, b, x, y = (_shared(n) for n in ("a", "b", "x", "y"))
+    src = b if case == "read" else x
+    dst = a if case == "write" else y
+    if case == "alias":
+        src = tvm.tir.decl_buffer((32, 32), "bfloat16", name="alias", scope="shared.rsram", data=b.data)
+    loop = _tile_loop(src, dst, "tile")
+    body = loop.body
+    if case == "explicit":
+        body = tvm.tir.SeqStmt([body, _explicit_wait(1)])
+    if case == "opaque":
+        body = tvm.tir.SeqStmt([body, tvm.tir.Evaluate(tvm.tir.call_extern("int32", "opaque"))])
+    extent = 0 if case == "zero" else tvm.tir.Var("n", "int32") if case == "dynamic" else 32
+    loop = tvm.tir.For(loop.loop_var, 0, extent, loop.kind, body, annotations=loop.annotations)
+    mod = _local_module([a, b, x, y], [_dma(a, b), loop])
+    with tvm.transform.PassContext(config={"tl.sunmmio_defer_tile_units": case != "disabled"}):
+        planned = _apply(mod)
+    text = planned.script()
+    eligible = case in ("independent", "zero")
+    assert ("tl.sunmmio_tile_deferred_sync" in text) == eligible
+    assert (text.index("T.sunmmio_sync(1)") > text.index("for tile")) == eligible

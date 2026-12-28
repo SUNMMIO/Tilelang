@@ -822,6 +822,8 @@ Set `tl.sunmmio_share_mcast_barriers=True` to share a proven common barrier betw
 
 Set `tl.sunmmio_overlap_banked_tc=True` to let an independent HLink and VLink pair start while the tensor core reads the opposite BF16 operand banks. The compiler keeps the original wait if either transfer could conflict. This switch is off by default and also works with the original line barriers.
 
+Set `tl.sunmmio_defer_tile_units=True` to move unrelated tensor, DMA or link completion waits past eligible static `T.Tiles` loops over local RSRAM. The compiler waits for loop inputs before entry and completes deferred work on exit, including a zero-trip exit. This option is off by default and is independent of `tl.sunmmio_delegate_tile_waits`, which controls waits for ordinary tile accesses.
+
 [Configuration and per-input ablations](sync_ablation/README.md)
 
 #### Experimental tile synchronization

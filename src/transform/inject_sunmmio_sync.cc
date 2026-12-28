@@ -891,6 +891,10 @@ private:
       PassContext::Current()
           ->GetConfig<Bool>("tl.sunmmio_overlap_banked_tc", Bool(false))
           .value();
+  const bool defer_tile_units_ =
+      PassContext::Current()
+          ->GetConfig<Bool>("tl.sunmmio_defer_tile_units", Bool(false))
+          .value();
   Map<Var, String> banks_;
   MXViewMap views_;
   arith::Analyzer *analyzer_;
@@ -1647,6 +1651,58 @@ private:
         return false;
     }
     return links == kLinkUnits;
+  }
+
+  // Keep the original per-iteration waits in the loop. Only the entry wait
+  // for an unrelated asynchronous unit moves to the unconditional exit.
+  SunmmioSyncUnits IndependentTileUnits(const ForNode *loop) const {
+    auto eligible =
+        PendingUnits() & (kLocalTransferAndComputeUnits | kLinkUnits);
+    if (!eligible || !views_.empty() ||
+        !loop->annotations.count(attr::kTileDomain))
+      return kSunmmioSyncNone;
+    std::unordered_set<const VarNode *> touched;
+    bool local = true;
+    auto touch = [&](const Buffer &buffer) {
+      local = IsRsramBuffer(buffer) && IsLocalAllocation(buffer);
+      touched.insert(buffer->data.get());
+    };
+    PostOrderVisit(ffi::GetRef<Stmt>(loop), [&](const ObjectRef &node) {
+      if (!local)
+        return;
+      if (const auto *load = node.as<BufferLoadNode>()) {
+        touch(load->buffer);
+      } else if (const auto *store = node.as<BufferStoreNode>()) {
+        touch(store->buffer);
+      } else if (const auto *nested = node.as<ForNode>()) {
+        local = !nested->thread_binding.defined() &&
+                nested->min.as<IntImmNode>() &&
+                nested->extent.as<IntImmNode>() &&
+                (!nested->step.has_value() ||
+                 nested->step.value().as<IntImmNode>());
+      } else if (const auto *call = node.as<CallNode>()) {
+        const auto *op = call->op.as<OpNode>();
+        local = op && (op->name == "tir.if_then_else" ||
+                       op->name == "tir.exp" || op->name == "tir.exp2" ||
+                       op->name == "tir.tanh" || op->name == "tir.sqrt" ||
+                       op->name == "tir.rsqrt" || op->name == "tir.log");
+      } else if (const auto *var = node.as<VarNode>()) {
+        local = !var->dtype.is_handle();
+      } else if (node.as<StmtNode>()) {
+        local = node.as<LetStmtNode>() || node.as<SeqStmtNode>();
+      }
+    });
+    if (!local || touched.empty())
+      return kSunmmioSyncNone;
+    for (const auto &pending : pending_) {
+      if (pending.producer_kind != AccessProducerKind::kAsync ||
+          touched.count(pending.buffer->data.get()))
+        eligible &= ~pending.units;
+    }
+    // Do not separate a pending multicast pair across a control boundary.
+    if ((eligible & kLinkUnits) != (PendingUnits() & kLinkUnits))
+      eligible &= ~kLinkUnits;
+    return eligible;
   }
 
   SunmmioSyncUnits BroadcastWaits(const std::vector<UnitAccess> &state,
@@ -2808,6 +2864,8 @@ private:
   }
 
   Stmt VisitStmt_(const ForNode *op) final {
+    ICHECK(!op->annotations.count(kSunmmioTileDeferredSync))
+        << "reserved TileLang deferred-tile annotation";
     if (UseFlowLoop(op)) {
       return RewriteLoop(op->body, op, nullptr);
     }
@@ -2820,7 +2878,10 @@ private:
     }
     if (!header_loads.empty() || !op->annotations.empty() ||
         op->thread_binding.defined()) {
-      SunmmioSyncUnits prefix = DrainPending();
+      SunmmioSyncUnits deferred = defer_tile_units_ && header_loads.empty()
+                                      ? IndependentTileUnits(op)
+                                      : kSunmmioSyncNone;
+      SunmmioSyncUnits prefix = DrainPending() & ~deferred;
       pending_.clear();
       RecordAccesses(header_loads);
       SunmmioSyncUnits header_units = PendingUnits();
@@ -2830,9 +2891,12 @@ private:
       in_tiles_ = parent_in_tiles;
       body = AppendSync(std::move(body), DrainPending());
       pending_.clear();
+      auto annotations = op->annotations;
+      if (deferred)
+        annotations.Set(kSunmmioTileDeferredSync, Integer(deferred));
       Stmt loop = For(op->loop_var, op->min, op->extent, op->kind, body,
-                      op->thread_binding, op->annotations, op->step, op->span);
-      loop = AppendSync(std::move(loop), header_units);
+                      op->thread_binding, annotations, op->step, op->span);
+      loop = AppendSync(std::move(loop), header_units | deferred);
       return PrependSync(std::move(loop), prefix);
     }
 
@@ -3926,6 +3990,7 @@ TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_delegate_tile_waits", Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_mesh_barriers", ffi::String);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_share_mcast_barriers", Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_overlap_banked_tc", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_defer_tile_units", Bool);
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;

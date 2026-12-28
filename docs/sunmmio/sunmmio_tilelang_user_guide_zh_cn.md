@@ -820,6 +820,8 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 
 设置 `tl.sunmmio_overlap_banked_tc=True`，可让 HLink 和 VLink 成对发起传输，同时 TC 继续读取另一组 BF16 激活和权重 bank。任一传输与 TC 可能冲突时，保留原有等待。该选项默认关闭，保留行列屏障时也可使用。
 
+设置 `tl.sunmmio_defer_tile_units=True`，可将与局部 RSRAM 上静态 `T.Tiles` 循环无关的 TC、DMA 或链路等待移到循环出口。进入循环前仍要等待输入就绪，即使循环执行零次也会完成后移的等待。此选项默认关闭，可独立于控制普通 tile 访存等待的 `tl.sunmmio_delegate_tile_waits` 使用。
+
 [配置和逐项消融数据](sync_ablation/README.md)
 
 #### 实验性 tile 同步优化

@@ -61,3 +61,25 @@ In a separate line-barrier control the same switch changed D06 from 31,425 to 27
 The gain depends on proving independence for both transfers.
 
 [Per-input measurements](banked_tc.csv)
+
+## Deferring independent waits past tile loops
+
+Switch `tl.sunmmio_defer_tile_units` on and off independently in two pairs. The suffix
+`+defer` denotes the enabled setting.
+
+| Control | Candidate | Speedup | Faster | Within band | Slower |
+| --- | --- | ---: | ---: | ---: | ---: |
+| batch | batch+defer | 1.0037× | 14 | 115 | 0 |
+| batch+tc | batch+tc+defer | 1.0038× | 14 | 115 | 0 |
+
+Flash four-block fell from 43,245 to 41,505 cycles. On the separate `support` controls,
+MLP256 fell from 53,290 to 49,436 and MLP512 from 106,769 to 99,165. On `pins/writeback`,
+the four columns isolate the interaction between overlap and deferral. Starting from 30,191
+cycles, TC overlap alone took 29,283, deferral alone 27,705 and both together 26,784.
+
+The cumulative comparison against #507 was **1.1176×** with 88 faster, 41 within the band
+and 0 slower. It covers all four changes. The separate `mlp256.handoff` control took
+41,740 cycles with the #507 option enabled and 41,117 with it disabled (three-run medians).
+Remeasure the combination for the target workload.
+
+[Per-input measurements](tile_exit.csv)

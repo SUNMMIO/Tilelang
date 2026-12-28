@@ -166,6 +166,12 @@ class PassConfigKey(str, Enum):
     the tensor core consumes the opposite BF16 operand banks. Off by default.
     """
 
+    TL_SUNMMIO_DEFER_TILE_UNITS = "tl.sunmmio_defer_tile_units"
+    """Move independent DMA, link or tensor completion waits to the exit
+    of a local tile loop. Off by default. This is independent of delegating
+    ordinary Vector and RSRAM waits to SUVM.
+    """
+
     TL_SUNMMIO_GEMM_TWO_COMMUNICATIONS = "tl.sunmmio_gemm_two_communications"
     """Use two Allgather-style transfers directly to ASRAM for supported BF16
     Broadcast/guarded Put GEMMs. Default: False (one transfer to RSRAM and two

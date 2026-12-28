@@ -29,6 +29,8 @@ beta software, minor releases may still contain explicitly documented compatibil
   [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#shared-multicast-barriers).
 - SunMMIO can overlap independent BF16 transfers with a tensor operation on the opposite banks.
   [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#overlapping-tc-and-paired-transfers).
+- SunMMIO can defer independent asynchronous waits past a local tile loop.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#deferring-independent-waits-past-tile-loops).
 
 ### Fixed
 
