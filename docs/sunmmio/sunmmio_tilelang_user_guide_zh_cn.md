@@ -818,6 +818,8 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 
 设置 `tl.sunmmio_share_mcast_barriers=True`，允许同批 HLink 和 VLink 在两条配置就绪后共享启动屏障。只有两条链路已完成且在同一位置结束时，才共享完成屏障。此开关默认关闭，要求已证明可用全核屏障，单独开启不会扩大参与范围。实验中的 `"batch"` 是 `"whole"` 加共享的简写，显式指定共享开关时以开关为准。
 
+设置 `tl.sunmmio_overlap_banked_tc=True`，可让 HLink 和 VLink 成对发起传输，同时 TC 继续读取另一组 BF16 激活和权重 bank。任一传输与 TC 可能冲突时，保留原有等待。该选项默认关闭，保留行列屏障时也可使用。
+
 [配置和逐项消融数据](sync_ablation/README.md)
 
 #### 实验性 tile 同步优化

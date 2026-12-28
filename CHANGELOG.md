@@ -27,6 +27,8 @@ beta software, minor releases may still contain explicitly documented compatibil
   [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#static-full-mesh-barriers).
 - SunMMIO can share a common barrier across compatible multicast transfers.
   [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#shared-multicast-barriers).
+- SunMMIO can overlap independent BF16 transfers with a tensor operation on the opposite banks.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#overlapping-tc-and-paired-transfers).
 
 ### Fixed
 

@@ -51,3 +51,13 @@ This is a small incremental gain. Sharing needs the same proven barrier on both 
 With the default line groups the flag alone leaves the groups unchanged.
 
 [Per-input measurements](sharing.csv)
+
+## Overlapping TC and paired transfers
+
+Keep the two barrier optimizations enabled (`batch`). Add `tl.sunmmio_overlap_banked_tc=True`
+(`batch+tc`). The primary group improved by **1.0305×** with 38 faster, 91 within the band
+and 0 slower. D06 fell from 28,293 to 24,806 cycles and D07 from 30,362 to 26,894.
+In a separate line-barrier control the same switch changed D06 from 31,425 to 27,712 cycles.
+The gain depends on proving independence for both transfers.
+
+[Per-input measurements](banked_tc.csv)

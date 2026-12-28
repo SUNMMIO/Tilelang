@@ -1840,3 +1840,61 @@ def test_static_mesh_requires_matching_rendezvous(case, share):
         assert "tl.comm_barrier_mask=T.int64(65535)" in planned.script()
     else:
         tvm.ir.assert_structural_equal(planned, _apply(mod), map_free_vars=True)
+
+
+def _local_module(buffers, statements, banks=None):
+    body = tvm.tir.SeqStmt(statements)
+    for buf in reversed(buffers):
+        annotations = {}
+        if banks and buf.name in banks:
+            annotations["tl.sunmmio_alloc_ping_pong"] = tvm.runtime.convert(banks[buf.name])
+        body = tvm.tir.Allocate(buf.data, buf.dtype, buf.shape, True, tvm.tir.DeclBuffer(buf, body), annotations)
+    body = tvm.tir.AttrStmt(tvm.te.thread_axis("blockIdx.x"), "thread_extent", 16, body)
+    f = tvm.tir.PrimFunc([], body).with_attr("tir.is_global_func", True)
+    return tvm.tir.transform.BindTarget(_target())(tvm.IRModule({"main": f}))
+
+
+def _shared(name, scope="shared.rsram"):
+    return tvm.tir.decl_buffer((32, 32), "bfloat16", name=name, scope=scope)
+
+
+@pytest.mark.parametrize("case", ["opposite", "same_a", "same_w", "source_alias", "disabled", "partial_batch", "reverse"])
+def test_defer_tc_wait_for_independent_mcast_pair(case):
+    a, na = (_shared(n, "shared.asram") for n in ("a", "na"))
+    w, nw = (_shared(n, "shared.wsram") for n in ("w", "nw"))
+    acc, src, src2 = (_shared(n) for n in ("acc", "src", "src2"))
+    mma = tvm.tir.Evaluate(
+        tvm.tir.Call(
+            "handle",
+            tvm.ir.Op.get("tl.mma_sunmmio"),
+            [
+                _region(a, 1),
+                _region(w, 1),
+                _region(acc, 3),
+                tvm.tir.const(False, "bool"),
+                tvm.tir.const(False, "bool"),
+                tvm.tir.const(True, "bool"),
+                tvm.tir.const(0, "int32"),
+            ],
+        )
+    )
+
+    def send(source, dst, direction, unit):
+        call = _broadcast(source, dst, direction=direction).value
+        tag = tvm.tir.call_intrin("handle", tvm.ir.Op.get("tl.odma_unit"), tvm.tir.StringImm(unit))
+        return tvm.tir.Evaluate(tvm.tir.Call("handle", call.op, [*call.args, tag]))
+
+    pair = [send(src, na, 0, "odma1"), send(acc if case == "source_alias" else src2, nw, 1, "odma0")]
+    if case == "reverse":
+        pair.reverse()
+    if case == "partial_batch":
+        pair[1] = send(src2, nw, 1, "odma1")
+    banks = {"na": "ping" if case == "same_a" else "pong", "nw": "ping" if case == "same_w" else "pong"}
+    mod = _local_module([a, na, w, nw, acc, src, src2], [mma, *pair, _explicit_wait(4)], banks)
+    with tvm.transform.PassContext(config={"tl.sunmmio_overlap_banked_tc": case != "disabled"}):
+        script = _apply(mod).script()
+    if case in ("opposite", "reverse"):
+        assert script.rindex("T.broadcast_") < script.index("T.sunmmio_sync(4)")
+        assert script.count("tl.comm_mcast_deferred_sync=4") == 2
+    else:
+        assert script.index("T.sunmmio_sync(4)") < script.index("T.broadcast_")

@@ -161,6 +161,11 @@ class PassConfigKey(str, Enum):
     this switch is explicitly false.
     """
 
+    TL_SUNMMIO_OVERLAP_BANKED_TC = "tl.sunmmio_overlap_banked_tc"
+    """Allow a pair of independent HLink and VLink transfers to start while
+    the tensor core consumes the opposite BF16 operand banks. Off by default.
+    """
+
     TL_SUNMMIO_GEMM_TWO_COMMUNICATIONS = "tl.sunmmio_gemm_two_communications"
     """Use two Allgather-style transfers directly to ASRAM for supported BF16
     Broadcast/guarded Put GEMMs. Default: False (one transfer to RSRAM and two

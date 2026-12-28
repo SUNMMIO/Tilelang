@@ -75,6 +75,8 @@ def InjectSunmmioSync():
     rendezvous. It keeps the original data routes and link completion waits.
     ``tl.sunmmio_share_mcast_barriers`` lets compatible transfers use a
     common rendezvous when the full-mesh proof succeeds.
+    ``tl.sunmmio_overlap_banked_tc`` checks both transfers in an HLink/VLink
+    pair before deferring a TC wait.
 
     The internal ``tl.sunmmio_tile_wait`` marker identifies a candidate.
     Inspect the IR after ``suvm-insert-syncs`` to see where waits execute.

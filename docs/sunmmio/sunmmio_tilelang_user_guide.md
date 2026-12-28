@@ -820,6 +820,8 @@ Use `pass_configs={"tl.sunmmio_mesh_barriers": "whole"}` to request a single sta
 
 Set `tl.sunmmio_share_mcast_barriers=True` to share a proven common barrier between compatible HLink and VLink transfers. This switch defaults to `False`. It requires a full-mesh barrier and never expands the participant group on its own. The compiler waits for both configurations before the first submit and combines completion barriers only when both links are already complete. The experimental `"batch"` mesh policy is shorthand for `"whole"` with sharing enabled. An explicit sharing flag takes precedence.
 
+Set `tl.sunmmio_overlap_banked_tc=True` to let an independent HLink and VLink pair start while the tensor core reads the opposite BF16 operand banks. The compiler keeps the original wait if either transfer could conflict. This switch is off by default and also works with the original line barriers.
+
 [Configuration and per-input ablations](sync_ablation/README.md)
 
 #### Experimental tile synchronization

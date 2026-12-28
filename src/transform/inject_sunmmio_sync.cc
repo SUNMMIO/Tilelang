@@ -887,6 +887,11 @@ private:
   };
 
   const bool preserve_carrier_;
+  const bool overlap_banked_tc_ =
+      PassContext::Current()
+          ->GetConfig<Bool>("tl.sunmmio_overlap_banked_tc", Bool(false))
+          .value();
+  Map<Var, String> banks_;
   MXViewMap views_;
   arith::Analyzer *analyzer_;
   std::unordered_map<const BufferStoreNode *, Region> store_regions_;
@@ -1588,6 +1593,62 @@ private:
             !IsSunmmioSramScope(rhs.buffer.scope()));
   }
 
+  bool IsLocalAllocation(const Buffer &buffer) const {
+    return std::any_of(active_allocations_.begin(), active_allocations_.end(),
+                       [&](const Var &v) { return v.same_as(buffer->data); });
+  }
+
+  // Both configurations must be safe before relaxing the first barrier.
+  // A conflict on the second sender must not split an existing H/V batch.
+  bool IndependentTcBatch(const CallNode *first, const CallNode *second) const {
+    if (!first || !second || PendingUnits() != kSunmmioSyncTc ||
+        !views_.empty() || !GetSunmmioOdmaUnit(first) ||
+        !GetSunmmioOdmaUnit(second) || OdmaUnits(first) == OdmaUnits(second))
+      return false;
+    SunmmioSyncUnits links = kSunmmioSyncNone;
+    for (const CallNode *call : {first, second}) {
+      Accesses accesses, loads;
+      bool inline_completion;
+      if (!GetAsyncAccesses(call, &accesses, &loads, &inline_completion) ||
+          inline_completion || !loads.empty() || accesses.size() != 2)
+        return false;
+      links |= accesses[0].units;
+      const auto &src = accesses[0].buffer;
+      const auto &dst = accesses[1].buffer;
+      if (!dst->dtype.is_bfloat16() || src->dtype != dst->dtype ||
+          (dst.scope() != "shared.asram" && dst.scope() != "shared.wsram") ||
+          (src.scope() != "global" &&
+           (!IsRsramBuffer(src) || !IsLocalAllocation(src))))
+        return false;
+      auto bank = banks_.find(dst->data);
+      if (bank == banks_.end())
+        return false;
+      bool opposite = false;
+      for (const UnitAccess &pending : pending_) {
+        const Buffer &operand = pending.buffer;
+        if (!IsLocalAllocation(operand) || operand->data.same_as(src->data) ||
+            operand->data.same_as(dst->data))
+          return false;
+        if (IsRsramBuffer(operand))
+          continue;
+        if (pending.write || operand->dtype != dst->dtype ||
+            (operand.scope() != "shared.asram" &&
+             operand.scope() != "shared.wsram"))
+          return false;
+        if (operand.scope() == dst.scope()) {
+          auto read_bank = banks_.find(operand->data);
+          if (read_bank == banks_.end() ||
+              (*read_bank).second == (*bank).second)
+            return false;
+          opposite = true;
+        }
+      }
+      if (!opposite)
+        return false;
+    }
+    return links == kLinkUnits;
+  }
+
   SunmmioSyncUnits BroadcastWaits(const std::vector<UnitAccess> &state,
                                   const std::vector<UnitAccess> &accesses,
                                   SunmmioSyncUnits link,
@@ -2209,6 +2270,7 @@ private:
       return VisitStmt(flat);
     }
     Array<Stmt> sequence;
+    size_t independent_end = 0;
     for (size_t i = 0; i < seq->size(); ++i) {
       Stmt stmt = (*seq)[i];
       Stmt rewritten;
@@ -2224,9 +2286,16 @@ private:
         bool before_batch_or_loop =
             GetBroadcast(stmt) && i + 1 < seq->size() &&
             (GetBroadcast((*seq)[i + 1]) || (*seq)[i + 1].as<ForNode>());
+        if (overlap_banked_tc_ && straight_line_scope_ &&
+            i >= independent_end && before_batch_or_loop &&
+            IndependentTcBatch(GetBroadcast(stmt),
+                               GetBroadcast((*seq)[i + 1]))) {
+          independent_end = i + 2;
+        }
         bool saved =
             std::exchange(straight_line_scope_,
-                          straight_line_scope_ && !before_batch_or_loop);
+                          straight_line_scope_ &&
+                              (!before_batch_or_loop || i < independent_end));
         auto saved_launches = std::exchange(loop_entry_launches_,
                                             loop && uniform_loop_scope_ &&
                                                     IsStaticSerialLoop(loop)
@@ -2479,7 +2548,19 @@ private:
     CollectTileLoads(op->condition, &accesses);
     SunmmioSyncUnits required = ProcessAccesses(accesses);
     active_allocations_.push_back(op->buffer_var);
+    if (overlap_banked_tc_) {
+      if (auto value = op->annotations.Get(attr::kSunmmioAllocPingPong)) {
+        String bank = Downcast<String>(*value);
+        if (bank == "ping" || bank == "pong")
+          banks_.Set(op->buffer_var, bank);
+      } else {
+        // SunmmioMlirMemory::Alloc assigns ping to unannotated A/W SRAM.
+        banks_.Set(op->buffer_var, String("ping"));
+      }
+    }
     Stmt body = VisitStmt(op->body);
+    if (overlap_banked_tc_)
+      banks_.erase(op->buffer_var);
     active_allocations_.pop_back();
     SunmmioSyncUnits lifetime_units = PendingUnitsForAllocation(op->buffer_var);
     CompleteUnits(lifetime_units);
@@ -3844,6 +3925,7 @@ tvm::transform::Pass InjectSunmmioSync() {
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_delegate_tile_waits", Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_mesh_barriers", ffi::String);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_share_mcast_barriers", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_overlap_banked_tc", Bool);
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
