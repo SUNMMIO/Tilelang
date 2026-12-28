@@ -168,7 +168,6 @@ jobs:
         run: |
           mkdir -p "${PIP_CACHE_DIR}" "${UV_CACHE_DIR}" "${PRE_COMMIT_HOME}" "${NPUIR_CACHE_ROOT}"
           echo "Cache mount: /ci-cache"
-          du -sh /ci-cache/* 2>/dev/null || echo "Cache is empty (first run)"
 
       - name: Install system dependencies
         run: |
@@ -412,8 +411,6 @@ jobs:
             printf '%s\n' "${NPUIR_LLVM_COMMIT}" > "${NPUIR_LLVM_INSTALL_MARKER_FILE}"
           fi
 
-          du -sh "${NPUIR_CACHE_DIR}" 2>/dev/null || true
-
       - name: Run clang-tidy
         id: clang-tidy
         run: |
@@ -545,12 +542,8 @@ jobs:
       - name: Prune caches (disk space management)
         if: always() && steps.start-container.outcome == 'success'
         run: |
-          echo "=== Cache usage before pruning ==="
-          du -sh /ci-cache/* 2>/dev/null || true
           # Keep warm prebuilt wheels on this persistent self-hosted runner.
           uv cache prune 2>/dev/null || true
-          echo "=== Cache usage after pruning ==="
-          du -sh /ci-cache/* 2>/dev/null || true
 
       - name: Restore runner directory ownership
         if: always() && steps.start-container.outcome == 'success'
