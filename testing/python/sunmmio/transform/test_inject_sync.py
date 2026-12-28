@@ -1802,3 +1802,38 @@ def test_user_cannot_forge_tile_wait(enabled):
         pytest.raises(Exception, match="reserved TileLang tile-wait annotation"),
     ):
         _apply(mod)
+
+
+@pytest.mark.parametrize(
+    "case", ["full", "partial", "source", "branch", "dynamic", "explicit", "external", "while", "early", "nested", "lane", "peers", "recv"]
+)
+def test_static_mesh_requires_matching_rendezvous(case):
+    def body(src, dst):
+        send = _broadcast(src, dst, mask=3 if case == "partial" else 15, src_core=0 if case == "source" else None)
+        if case in ("lane", "peers", "recv"):
+            args = list(send.value.args)
+            args[{"recv": 4, "lane": 5, "peers": 6}[case]] = tvm.tir.IntImm("int64", 3)
+            return tvm.tir.Evaluate(tvm.tir.Call("handle", send.value.op, args))
+        cond = tvm.tir.Var("cond", "bool")
+        if case == "branch":
+            return tvm.tir.IfThenElse(cond, send, None)
+        if case == "early":
+            return [tvm.tir.IfThenElse(cond, tvm.tir.Evaluate(tvm.tir.ret(0)), None), send]
+        if case == "explicit":
+            return [_explicit_wait(), send]
+        if case == "external":
+            return [tvm.tir.Evaluate(tvm.tir.call_extern("int32", "side_effect")), send]
+        if case == "while":
+            return tvm.tir.While(cond, send)
+        if case == "nested":
+            return tvm.tir.AttrStmt(tvm.te.thread_axis("threadIdx.x"), "thread_extent", 1, send)
+        extent = tvm.tir.Var("n", "int32") if case == "dynamic" else 3
+        return tvm.tir.For(tvm.tir.Var("i", "int32"), 0, extent, tvm.tir.ForKind.SERIAL, send)
+
+    mod = tilelang.transform.ResolveSunmmioUnit()(_make_module(body))
+    with tvm.transform.PassContext(config={"tl.sunmmio_mesh_barriers": "whole"}):
+        planned = _apply(mod)
+    if case == "full":
+        assert "tl.comm_barrier_mask=T.int64(65535)" in planned.script()
+    else:
+        tvm.ir.assert_structural_equal(planned, _apply(mod), map_free_vars=True)

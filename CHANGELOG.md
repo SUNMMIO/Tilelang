@@ -23,6 +23,8 @@ beta software, minor releases may still contain explicitly documented compatibil
 - The experimental SunMMIO option [`tl.sunmmio_delegate_tile_waits`](docs/sunmmio/sunmmio_tilelang_user_guide.md#experimental-tile-synchronization)
   lets NPU-IR place eligible waits for ordinary tile accesses, including in
   kernels with device library calls. It is off by default.
+- SunMMIO can reuse one static mesh barrier for proven uniform full-line communication.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#static-full-mesh-barriers).
 
 ### Fixed
 

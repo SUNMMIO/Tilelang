@@ -3077,12 +3077,91 @@ private:
   int core_count_{0};
 };
 
+// A static mesh rendezvous can replace the row/column barrier only when
+// every core participates in every round in the same order. Keep the
+// original partition for partial traffic or unproven control flow.
+bool CanUseMeshBarriers(const Stmt &body, const SunmmioMeshConfig &mesh) {
+  const int64_t cores = int64_t{mesh.nrow} * mesh.ncol;
+  if (mesh.nrow <= 1 || mesh.ncol <= 1 || cores >= 64)
+    return false;
+  Stmt launch = body;
+  while (const auto *decl = launch.as<DeclBufferNode>())
+    launch = decl->body;
+  if (const auto *seq = launch.as<SeqStmtNode>(); seq && seq->seq.size() == 2) {
+    const auto *exit = GetEvaluateCall(seq->seq.back());
+    if (exit && exit->op.same_as(builtin::ret()) && exit->args.size() == 1 &&
+        exit->args[0].as<IntImmNode>())
+      launch = seq->seq[0];
+  }
+  const auto *extent = launch.as<AttrStmtNode>();
+  if (!extent || extent->attr_key != tir::attr::thread_extent ||
+      !extent->node.as<IterVarNode>() ||
+      Downcast<IterVar>(extent->node)->thread_tag != "blockIdx.x" ||
+      !is_const_int(extent->value, cores))
+    return false;
+
+  bool safe = true;
+  bool collective = false;
+  PostOrderVisit(extent->body, [&](const ObjectRef &node) {
+    if (!safe)
+      return;
+    if (const auto *loop = node.as<ForNode>()) {
+      // Includes the vectorized interior of T.Tiles.
+      safe = !loop->thread_binding.defined() && loop->min.as<IntImmNode>() &&
+             loop->extent.as<IntImmNode>() &&
+             (!loop->step.has_value() || loop->step.value().as<IntImmNode>());
+    } else if (const auto *attr = node.as<AttrStmtNode>()) {
+      safe = attr->attr_key != tir::attr::thread_extent;
+    } else if (const auto *call = node.as<CallNode>()) {
+      const auto &op = call->op;
+      if (op.same_as(broadcast_())) {
+        const auto *axis = call->args[kBroadcastArgDirection].as<IntImmNode>();
+        if (!axis || (axis->value != 0 && axis->value != 1) ||
+            !call->annotations.empty() || !GetSunmmioOdmaUnit(call) ||
+            BroadcastCallHasSrcCore(call)) {
+          safe = false;
+          return;
+        }
+        const int lanes = axis->value == 0 ? mesh.ncol : mesh.nrow;
+        const int64_t full = (int64_t{1} << lanes) - 1;
+        safe = is_const_int(call->args[kBroadcastArgLaneMask], -1) &&
+               is_const_int(call->args[kBroadcastArgBarrierPeerMask], full) &&
+               is_const_int(call->args[kBroadcastArgSendMask], full) &&
+               is_const_int(call->args[kBroadcastArgRecvMask], full);
+        collective = true;
+      } else if (!op.same_as(odma_unit()) && !op.same_as(dma_copy()) &&
+                 !op.same_as(sunmmio_layout_transform()) &&
+                 !op.same_as(sunmmio_transpose()) &&
+                 !op.same_as(mma_sunmmio()) &&
+                 !op.same_as(vector_core_in_tile_reduce())) {
+        // Reject device libraries, external calls, rank protocols, explicit
+        // synchronization and jumps, including inside otherwise pure loops.
+        static auto effects =
+            Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");
+        auto name = op.as<Op>();
+        safe = name.has_value() && effects.count(name.value()) &&
+               effects[name.value()]->value <=
+                   static_cast<int>(CallEffectKind::kReadState);
+      }
+    } else if (auto stmt = node.as<Stmt>()) {
+      safe = IsUniformScope(stmt.value());
+    }
+  });
+  return safe && collective;
+}
+
 class InjectBroadcastBarriersRewriter : public StmtMutator {
 public:
   InjectBroadcastBarriersRewriter(const Target &target,
-                                  arith::Analyzer *analyzer)
+                                  arith::Analyzer *analyzer, const Stmt &body)
       : analyzer_(analyzer) {
     SunmmioMeshConfig mesh = GetSunmmioMeshConfig(target);
+    auto policy = PassContext::Current()
+                      ->GetConfig<ffi::String>("tl.sunmmio_mesh_barriers")
+                      .value_or("lines");
+    ICHECK(policy == "lines" || policy == "whole")
+        << "tl.sunmmio_mesh_barriers expects lines or whole";
+    use_mesh_ = policy != "lines" && CanUseMeshBarriers(body, mesh);
     mesh_nrow_ = mesh.nrow;
     mesh_ncol_ = mesh.ncol;
     ICHECK_LE(mesh_nrow_ * mesh_ncol_, 64)
@@ -3318,6 +3397,12 @@ private:
       return StmtMutator::VisitStmt_(op);
     }
     BarrierMaskInfo participant_mask = GetBroadcastBarrierMask(call);
+    // Only change the rendezvous, never the send, receive or lane masks.
+    if (use_mesh_)
+      participant_mask = {
+          I64Imm(static_cast<int64_t>(
+              (uint64_t{1} << current_kernel_core_extent_) - 1)),
+          {}};
     Call rewritten = ffi::GetRef<Call>(call);
     auto *node = rewritten.CopyOnWrite();
     node->annotations.Set(kCommBarrierMaskAttr, participant_mask.expr);
@@ -3392,6 +3477,7 @@ private:
   arith::Analyzer *analyzer_;
   Var current_kernel_core_id_;
   int current_kernel_core_extent_{-1};
+  bool use_mesh_{false};
   CandidateDomains candidate_domains_;
   Map<Var, PrimExpr> let_bindings_;
 };
@@ -3710,7 +3796,7 @@ private:
 // candidates. Only SUVM emission can check the actual pending producers.
 PrimFunc RewriteSunmmioSync(PrimFunc func, arith::Analyzer *analyzer) {
   Target target = func->GetAttr<Target>(tvm::attr::kTarget).value();
-  InjectBroadcastBarriersRewriter inject_barriers(target, analyzer);
+  InjectBroadcastBarriersRewriter inject_barriers(target, analyzer, func->body);
   func.CopyOnWrite()->body = inject_barriers(func->body);
   PlanMulticastBarriersRewriter plan_mcast_barriers(func->body, analyzer);
   const bool delegate =
@@ -3744,6 +3830,7 @@ tvm::transform::Pass InjectSunmmioSync() {
 }
 
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_delegate_tile_waits", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_mesh_barriers", ffi::String);
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;

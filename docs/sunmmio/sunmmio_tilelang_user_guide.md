@@ -814,6 +814,12 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 When the loop body contains accumulation, reduction, or cross-iteration dependencies, do not set `parallel` to `True`.
 `unroll` does not request fast math and does not guarantee that the final backend will unroll the loop. Downstream optimization may preserve, change, or ignore the hint, so the optimized LLVM IR and final ELF can remain unchanged. Treat it as a kernel tuning parameter and validate correctness, code size, register/stack use, and cycles for the selected workload.
 
+#### Experimental communication barriers
+
+Use `pass_configs={"tl.sunmmio_mesh_barriers": "whole"}` to request a single static mesh barrier for uniform full-line transfers. The default `"lines"` preserves the original participants. The compiler keeps the data routes and link waits unchanged. If the cores can take different paths, it keeps the original barrier groups. Waiting for the entire mesh can slow independent rows or columns.
+
+[Configuration and per-input ablations](sync_ablation/README.md)
+
 #### Experimental tile synchronization
 
 On SunMMIO, the experimental `tl.sunmmio_delegate_tile_waits` option lets NPU-IR place eligible Vector and RSRAM waits for ordinary tile loads and stores. It is **off by default** and requires SUVM synchronization insertion. Set it in `pass_configs` on `tilelang.compile` or `tilelang.jit`. The corresponding Python key is `tilelang.PassConfigKey.TL_SUNMMIO_DELEGATE_TILE_WAITS`.

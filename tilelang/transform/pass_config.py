@@ -148,6 +148,12 @@ class PassConfigKey(str, Enum):
     units and required device library completions.
     """
 
+    TL_SUNMMIO_MESH_BARRIERS = "tl.sunmmio_mesh_barriers"
+    """Choose SunMMIO multicast barrier groups. The default "lines" preserves
+    the original groups. "whole" allows a static mesh barrier only for proven
+    uniform full-line communication.
+    """
+
     TL_SUNMMIO_GEMM_TWO_COMMUNICATIONS = "tl.sunmmio_gemm_two_communications"
     """Use two Allgather-style transfers directly to ASRAM for supported BF16
     Broadcast/guarded Put GEMMs. Default: False (one transfer to RSRAM and two

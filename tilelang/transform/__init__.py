@@ -71,6 +71,9 @@ def InjectSunmmioSync():
     sync insertion. Explicit waits, combined waits involving other units
     and required device library completions keep their original handling.
 
+    The experimental ``tl.sunmmio_mesh_barriers`` policy controls multicast
+    rendezvous. It keeps the original data routes and link completion waits.
+
     The internal ``tl.sunmmio_tile_wait`` marker identifies a candidate.
     Inspect the IR after ``suvm-insert-syncs`` to see where waits execute.
 
