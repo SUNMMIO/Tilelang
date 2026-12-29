@@ -8,6 +8,7 @@ import tilelang
 import tilelang.testing
 import tilelang.language as T
 from tilelang import tvm
+from tilelang.jit.adapter.sunmmio.abi import _read_device_signature
 from tilelang.layout import make_mx_row_major_layout
 from tilelang.utils import target as target_utils
 
@@ -17,7 +18,7 @@ from testing.python.sunmmio.common.codegen_validation import (
     write_sunmmio_codegen_logs,
 )
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
-from testing.python.sunmmio.inter_rank.tir_test_utils import collect_calls
+from testing.python.sunmmio.inter_rank.tir_test_utils import collect_calls, collect_dist_put_kinds, signal_counts, single_prim_func
 from testing.python.sunmmio.common.suvm_trace import trace_suvm_control_flow
 
 os.environ.setdefault("SUNMMIO_TEST_PRINT", "0")
@@ -59,6 +60,28 @@ def payload_kernel(src_global=False, dst_global=False, offset=32, repeated=False
 
 
 @tilelang.jit(target="sunmmio")
+def data_kernel(local=False, cross_row=False, notify=False, world_size: int = 1):
+    @T.prim_func
+    def main(src: T.MeshTensor((256,), T.placement.replicated(), T.float32), rank_id: T.dist.RankId):
+        with T.Kernel() as core:
+            dst = T.alloc_shared((256,), T.float32)
+            peer = rank_id if local else (rank_id + 1) % world_size
+            row = core // T.mesh_ncols()
+            dst_row = (row + 1) % T.mesh_nrows() if cross_row else row
+            if notify:
+                ready = T.dist.signal()
+                T.dist.put_data(src[:128], dst[:128], peer)
+                T.dist.put_data(src[128:256], dst[128:256], peer)
+                T.dist.put_signal(ready, peer)
+                T.dist.submit()
+                T.dist.wait_signal(ready)
+            else:
+                T.dist.put_data(src, dst, peer, dst_row=dst_row, submit=True)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio")
 def notification_kernel(kind=T.dist.SignalKind.SRAM_FLAGREG_INC, two_batches=False, world_size: int = 1):
     @T.prim_func
     def main(rank_id: T.dist.RankId):
@@ -75,21 +98,25 @@ def notification_kernel(kind=T.dist.SignalKind.SRAM_FLAGREG_INC, two_batches=Fal
 
 
 @tilelang.jit(target="sunmmio")
-def source_scalar_write_kernel(submitted=True, index=16, world_size: int = 1):
+def source_scalar_write_kernel(submitted=True, index=16, data_only=False, world_size: int = 1):
     @T.prim_func
     def main(rank_id: T.dist.RankId):
         with T.Kernel():
             src = T.alloc_shared((256,), T.float32)
             dst = T.alloc_shared((16,), T.float32)
-            ready = T.dist.signal()
             T.fill(src, T.float32(1))
-            T.dist.put(src[0:16], dst, (rank_id + 1) % world_size, signal=ready)
+            if data_only:
+                T.dist.put_data(src[0:16], dst, (rank_id + 1) % world_size)
+            else:
+                ready = T.dist.signal()
+                T.dist.put(src[0:16], dst, (rank_id + 1) % world_size, signal=ready)
             if submitted:
                 T.dist.submit()
             src[index] = T.float32(2)
             if not submitted:
                 T.dist.submit()
-            T.dist.wait_signal(ready)
+            if not data_only:
+                T.dist.wait_signal(ready)
 
     return main
 
@@ -261,6 +288,37 @@ def generate(factory, tmp_path, **kwargs):
     return result, source
 
 
+@pytest.mark.parametrize("cross_row", [False, True])
+def test_put_data_without_signals(tmp_path, cross_row):
+    result, source = generate(data_kernel, tmp_path, cross_row=cross_row)
+    puts = collect_dist_put_kinds(result.device_mod)
+    assert puts and all(kind is None for kind in puts)
+    assert not any(signal_counts(single_prim_func(result.device_mod)).values())
+    signature = _read_device_signature(result.device_mod)
+    assert signature.requires_sucomm and not signature.peer_writable_dram
+    assert not collect_calls(result.device_mod, "tl.dist_expect_")
+    assert "peer_writable" in source and "suvm.dist.init " in source
+    assert "suvm.dist.signal" not in source and "suvm.dist.batch_signal" not in source
+    assert source.count("suvm.dist.batch_put") == len(puts)
+    assert source.count("suvm.dist.batch_submit") == 1
+    assert ("suvm.mcast.submit" in source) == cross_row
+    assert source.rindex("suvm.dist.flush") > source.index("suvm.dist.batch_submit")
+
+
+def test_local_put_data_does_not_require_sucomm(tmp_path):
+    result, source = generate(data_kernel, tmp_path, local=True)
+    assert not collect_calls(result.device_mod, "tl.dist_put_")
+    assert "suvm.dist." not in source and "sucomm_heap_ctrl" not in source
+    assert not _read_device_signature(result.device_mod).requires_sucomm
+
+
+def test_put_data_single_notification(tmp_path):
+    result, source = generate(data_kernel, tmp_path, notify=True)
+    batches, events = trace_suvm_control_flow(result, source, rank_id=0)
+    assert [[item[:2] for item in batch] for batch in batches] == [[("data", 1), ("data", 1), ("signal", 1)]]
+    assert [event for event in events if event[0] == "wait"] == [("wait", 1)]
+
+
 @pytest.mark.parametrize("src_global,dst_global", [(False, False), (False, True), (True, False), (True, True)])
 def test_payload_scopes_and_destination_identity(tmp_path, src_global, dst_global):
     result, source = generate(payload_kernel, tmp_path, src_global=src_global, dst_global=dst_global)
@@ -383,15 +441,17 @@ def test_alignment_preserves_arithmetic_around_read_snapshots(tmp_path, mode, de
     assert (data[0][3], data[0][5]) == ((0, 32) if destination else (32, 0))
 
 
-def test_queued_source_rejects_scalar_write_to_same_physical_tile(tmp_path):
-    kernel = source_scalar_write_kernel.get_tir(submitted=False, world_size=4)
+@pytest.mark.parametrize("data_only", [False, True])
+def test_queued_source_rejects_scalar_write_to_same_physical_tile(tmp_path, data_only):
+    kernel = source_scalar_write_kernel.get_tir(submitted=False, data_only=data_only, world_size=4)
     write_sunmmio_codegen_logs(case_name=tmp_path.name, kernel=kernel)
     with pytest.raises(tvm.error.InternalError, match="before.*submit|unsubmitted"):
         lower_to_device_tir(kernel)
 
 
-def test_inflight_source_flushes_before_scalar_tile_write(tmp_path):
-    _, source = generate(source_scalar_write_kernel, tmp_path)
+@pytest.mark.parametrize("data_only", [False, True])
+def test_inflight_source_flushes_before_scalar_tile_write(tmp_path, data_only):
+    _, source = generate(source_scalar_write_kernel, tmp_path, data_only=data_only)
     submit = source.index("suvm.dist.batch_submit")
     store = source.index("suvm.tile.store", submit)
     assert "suvm.dist.flush" in source[submit:store]

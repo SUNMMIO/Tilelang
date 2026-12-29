@@ -435,9 +435,10 @@ protected:
                                             : Optional<PrimExpr>(active);
   }
 
-  void ValidateRouteExpression(const PrimExpr &expr, const char *name) {
+  void ValidateRouteExpression(const PrimExpr &expr, const char *name,
+                               const char *op_name = "T.dist.routed_put") {
     ICHECK(!RouteExprBufferLoadDetector().Detect(expr))
-        << "T.dist.put " << name
+        << op_name << " " << name
         << " cannot depend on BufferLoad in automatic row routing";
   }
 

@@ -1194,17 +1194,20 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
 
   const auto signal_counts = f->GetAttr<ffi::Map<ffi::String, Integer>>(
       tl::dist_transform::kDistSignalCountsAttr);
+  // A data-only peer write needs the SuComm heap even with zero signals.
   bool uses_dist =
-      signal_counts &&
-      std::any_of(signal_counts.value().begin(), signal_counts.value().end(),
-                  [](const auto &count) { return count.second->value > 0; });
+      !dist_destinations_.empty() ||
+      (signal_counts &&
+       std::any_of(signal_counts.value().begin(), signal_counts.value().end(),
+                   [](const auto &count) { return count.second->value > 0; }));
   DataType heap_dtype = DataType::UInt(64);
   SunMMIOValue heap_ctrl{heap_dtype, "%sucomm_heap_ctrl", MapType(heap_dtype)};
   if (uses_dist) {
     args.push_back({heap_ctrl.value, heap_ctrl.type});
     // Global memory signals are a single host-owned group. The planner
     // already assigned each logical signal its index within this group.
-    auto count = signal_counts.value().Get("dram_memory");
+    auto count = signal_counts ? signal_counts.value().Get("dram_memory")
+                               : Optional<Integer>();
     if (count && count.value()->value > 0) {
       SunMMIOType type;
       type.kind = SunMMIOType::Kind::kDistSignal;

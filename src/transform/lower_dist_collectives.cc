@@ -371,7 +371,8 @@ private:
       RegisterWrite(signal.value(), IsAggregate(signal.value()));
     } else if (call->op.same_as(DistPutOp::Get()) ||
                call->op.same_as(dist_rank_routed_put())) {
-      RegisterWrite(call->args[4], false);
+      if (!IsDistNoSignal(call->args[4]))
+        RegisterWrite(call->args[4], false);
     } else if (call->op.same_as(dist_routed_put())) {
       RegisterWrite(call->args[3], false);
     } else if (call->op.same_as(dist_signal_put()) ||

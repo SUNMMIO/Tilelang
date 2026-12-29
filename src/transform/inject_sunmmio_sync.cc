@@ -2304,7 +2304,7 @@ private:
     }
 
     if (call && call->op.same_as(dist_put_())) {
-      ICHECK_EQ(call->args.size(), 6U);
+      CheckDistPutArgs(call);
       std::vector<UnitAccess> argument_loads;
       CollectRegionArgumentLoads(call, {0, 1}, &argument_loads);
       SunmmioSyncUnits required = SynchronizeBeforeLoads(argument_loads);

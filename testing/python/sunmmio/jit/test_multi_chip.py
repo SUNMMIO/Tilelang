@@ -152,6 +152,61 @@ def put_to_dram(world_size: int = 2):
 
 
 @tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def put_data_ring(notify: bool, world_size: int = 2):
+    placement = T.placement.mesh_as_line(0)
+
+    @T.prim_func
+    def main(
+        src: T.MeshTensor((8192,), placement, T.int32),
+        inbox: T.MeshTensor((8192,), placement, T.int32),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            peer = (rank + 1) % world_size
+            if notify:
+                ready = T.dist.signal(kind=T.dist.SignalKind.DRAM_FLAGREG_INC)
+                T.dist.put_data(src[:256], inbox[:256], peer)
+                T.dist.put_data(src[256:512], inbox[256:512], peer)
+                T.dist.put_signal(ready, peer)
+                T.dist.submit()
+                T.dist.wait_signal(ready)
+                block = T.alloc_shared((512,), T.int32)
+                T.copy(inbox[:512], block)
+                T.copy(block, src[:512])
+            else:
+                T.dist.put_data(src, inbox, peer, submit=True)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def put_data_rows(mode: str, world_size: int = 2):
+    placement = T.placement.mesh_as_line(0)
+
+    @T.prim_func
+    def main(
+        src: T.MeshTensor((4096,), placement, T.int32),
+        dst: T.MeshTensor((4096,), placement, T.int32),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel() as core:
+            peer = (rank + 1) % world_size
+            row = core // T.mesh_ncols()
+            if mode == "shift":
+                T.dist.put_data(src, dst, peer, dst_row=(row + 1) % T.mesh_nrows(), submit=True)
+            elif mode == "first_row":
+                if row == 0:
+                    T.dist.put_data(src, dst, peer, submit=True)
+            else:
+                mask = T.alloc_shared((256,), T.int32)
+                T.copy(src[:256], mask)
+                if mask[0] > 0:
+                    T.dist.put_data(src, dst, peer, submit=True)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
 def dram_signal_ring(world_size: int = 2, members: int = 33):
     placement = T.placement.mesh_as_line(0)
 
@@ -803,6 +858,56 @@ def test_local_row_chain_preserves_bypass_rows(sunsim_runtime, tmp_path):
             expected = np.full((4, 4, 256), -1, np.int32)
             expected[row] = (rank * 100 + np.arange(4))[:, None]
             np.testing.assert_array_equal(output.result.reshape(expected.shape), expected)
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("notify", [False, True])
+def test_put_data_ring(sunsim_runtime, tmp_path, notify):
+    sunsim, compile_kernel = sunsim_runtime
+    kernel = compile_kernel(put_data_ring, notify=notify)
+    abi = kernel.adapter.abi
+    assert abi.requires_sucomm and abi.dram_memory_signal_count == 0
+    assert abi.peer_writable_dram_indices == (abi.device_param_names.index("inbox"),)
+    group = sunsim.CommGroup(devices=2)
+    inputs = [np.arange(8192, dtype=np.int32) + 10000 * rank for rank in range(2)]
+    args = [
+        tuple(group[rank].global_tensor(data=data, placement=sunsim.S16(0)) for data in (src.copy(), np.full_like(src, -1)))
+        for rank, src in enumerate(inputs)
+    ]
+    result = kernel(group=group, rank_args=args, timeout=120, working_dir=tmp_path / "gem5")
+    assert result.exit_code == 0
+    for rank, (src, inbox) in enumerate(args):
+        np.testing.assert_array_equal(inbox.result, inputs[1 - rank])
+        np.testing.assert_array_equal(src.result, inputs[1 - rank] if notify else inputs[rank])
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("mode", ["shift", "first_row", "mask"])
+def test_put_data_rows(tmp_path, mode):
+    sunsim = pytest.importorskip("sunsim")
+    kernel = put_data_rows.compile(mode=mode, world_size=2)
+    group = sunsim.CommGroup(devices=2)
+    inputs = [np.arange(4096, dtype=np.int32).reshape(4, 4, 256) + 10000 * rank + 1 for rank in range(2)]
+    args = []
+    for rank, src in enumerate(inputs):
+        # Vary the predicate across both rows and columns, independently per rank.
+        src.reshape(16, 256)[rank::3, 0] = -10
+        args.append(
+            tuple(group[rank].global_tensor(data=data, placement=sunsim.S16(0)) for data in (src.flatten(), np.full(4096, -1, np.int32)))
+        )
+    result = kernel(group=group, rank_args=args, timeout=120, working_dir=tmp_path / "gem5")
+    assert result.exit_code == 0
+    for rank, (_, dst) in enumerate(args):
+        expected = inputs[1 - rank].copy()
+        if mode == "shift":
+            expected = np.roll(expected, 1, axis=0)
+        elif mode == "first_row":
+            expected[1:] = -1
+        else:
+            expected[expected[:, :, 0] <= 0] = -1
+        np.testing.assert_array_equal(dst.result.reshape(expected.shape), expected)
 
 
 @pytest.mark.sunmmio_sunsim

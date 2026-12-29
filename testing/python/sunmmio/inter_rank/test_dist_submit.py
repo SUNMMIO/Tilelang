@@ -14,6 +14,39 @@ from testing.python.sunmmio.inter_rank.tir_test_utils import (
 
 
 @tilelang.jit(target="sunmmio")
+def batch_capacity_kernel(count, mode, world_size: int = 2):
+    placement = T.placement.replicated()
+
+    @T.prim_func
+    def main(
+        src: T.MeshTensor((16384,), placement, T.int32),
+        dst: T.MeshTensor((16384,), placement, T.int32),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            peer = (rank + 1) % world_size
+            if mode in ("put", "notify"):
+                ready = T.dist.signal(kind=T.dist.SignalKind.DRAM_FLAGREG_INC, expect="manual")
+            for i in T.serial(count):
+                start = 32 * i
+                if mode == "put":
+                    T.dist.put(src[start : start + 32], dst[start : start + 32], peer, signal=ready)
+                elif mode == "branch":
+                    if rank == 0:
+                        T.dist.put_data(src[start : start + 32], dst[start : start + 32], peer)
+                    else:
+                        reverse = 32 * (511 - i)
+                        T.dist.put_data(src[reverse : reverse + 32], dst[start : start + 32], peer)
+                else:
+                    T.dist.put_data(src[start : start + 32], dst[start : start + 32], peer)
+            if mode == "notify":
+                T.dist.put_signal(ready, peer)
+            T.dist.submit()
+
+    return main
+
+
+@tilelang.jit(target="sunmmio")
 def explicit_batch_kernel_factory(world_size: int = 1):
     placement = T.placement.replicated()
 
@@ -85,7 +118,7 @@ def barrier_arrive_submit_kernel_factory(world_size: int = 1):
 
 
 @tilelang.jit(target="sunmmio")
-def missing_submit_kernel_factory(world_size: int = 1):
+def missing_submit_kernel_factory(data_only=False, world_size: int = 1):
     placement = T.placement.replicated()
 
     @T.prim_func
@@ -95,8 +128,11 @@ def missing_submit_kernel_factory(world_size: int = 1):
         rank_id: T.dist.RankId,
     ):
         with T.Kernel():
-            signal = T.dist.signal()
-            T.dist.put(A, B, (rank_id + 1) % world_size, signal=signal)
+            if data_only:
+                T.dist.put_data(A, B, (rank_id + 1) % world_size)
+            else:
+                signal = T.dist.signal()
+                T.dist.put(A, B, (rank_id + 1) % world_size, signal=signal)
 
     return main
 
@@ -401,9 +437,17 @@ def test_collective_submit_true_submits_one_chain(factory, send_op, send_count):
     assert names.count("tl.dist_submit_") == 1
 
 
-def test_missing_submit_is_rejected():
+@pytest.mark.parametrize("mode,limit", [("data", 511), ("branch", 511), ("notify", 510), ("put", 255)])
+def test_static_batch_capacity(mode, limit):
+    lower_to_device_tir(batch_capacity_kernel.get_tir(count=limit, mode=mode, world_size=2))
+    with pytest.raises(tvm.error.InternalError, match="batch requires at least 512 .*SuComm limit of 511"):
+        lower_to_device_tir(batch_capacity_kernel.get_tir(count=limit + 1, mode=mode, world_size=2))
+
+
+@pytest.mark.parametrize("data_only", [False, True])
+def test_missing_submit_is_rejected(data_only):
     with pytest.raises(tvm.error.InternalError, match="send queue is not submitted"):
-        lower_to_device_tir(missing_submit_kernel_factory.get_tir(world_size=4))
+        lower_to_device_tir(missing_submit_kernel_factory.get_tir(data_only=data_only, world_size=4))
 
 
 def test_submit_true_rejects_a_nonempty_queue():
@@ -676,6 +720,96 @@ def _inject_queue_body(body, params=()):
     func = tvm.tir.PrimFunc(params, body).with_attr("tl.dist.world_size", 4)
     mod = tilelang.transform.LowerDistSync()(tvm.IRModule({"main": func}))
     return mod["main"]
+
+
+def _repeat(extent, body, step=None):
+    return tvm.tir.For(tvm.tir.Var("i", "int32"), 0, extent, tvm.tir.ForKind.SERIAL, body, step=step)
+
+
+def test_batch_capacity_respects_submits_and_nested_loops():
+    submit = _dist_leaf("dist_submit_")
+    half = _repeat(16, _repeat(16, _queued_signal_put()))
+    _inject_queue_body(_repeat(1024, tvm.tir.SeqStmt([half, submit])))
+    with pytest.raises(tvm.error.InternalError, match="batch requires at least 512"):
+        _inject_queue_body(tvm.tir.SeqStmt([_repeat(2, half), submit]))
+    # The suffix of iteration 0 and the prefix of iteration 1 share a batch.
+    with pytest.raises(tvm.error.InternalError, match="batch requires at least 512"):
+        _inject_queue_body(tvm.tir.SeqStmt([_repeat(2, tvm.tir.SeqStmt([half, submit, half])), submit]))
+
+
+def test_batch_capacity_only_counts_guaranteed_tasks():
+    n = tvm.tir.Var("n", "int32")
+    submit = _dist_leaf("dist_submit_")
+    full = _repeat(511, _queued_signal_put())
+    optional = tvm.tir.IfThenElse(n > 0, _queued_signal_put(), None)
+    _inject_queue_body(tvm.tir.SeqStmt([full, optional, _repeat(n, _queued_signal_put()), submit]), [n])
+    _inject_queue_body(tvm.tir.SeqStmt([full, tvm.tir.IfThenElse(n > 0, submit, None), full, submit]), [n])
+    with pytest.raises(tvm.error.InternalError, match="batch requires at least 512"):
+        _inject_queue_body(tvm.tir.SeqStmt([full, optional, _queued_signal_put(), submit]), [n])
+
+
+def test_batch_capacity_merges_branches_from_same_queue():
+    flag = tvm.tir.Var("flag", "int32")
+    submit = _dist_leaf("dist_submit_")
+    full = _repeat(511, _queued_signal_put())
+    one = _queued_signal_put()
+    both = tvm.tir.IfThenElse(flag > 0, one, _queued_signal_put())
+    with pytest.raises(tvm.error.InternalError, match="batch requires at least 512"):
+        _inject_queue_body(tvm.tir.SeqStmt([full, both, submit]), [flag])
+
+    # One path stays within capacity. Neither the other arm nor its submit
+    # may cause a diagnostic on the common path.
+    for alternative in (None, tvm.tir.SeqStmt([submit, one])):
+        branch = tvm.tir.IfThenElse(flag > 0, one, alternative)
+        _inject_queue_body(tvm.tir.SeqStmt([full, branch, submit]), [flag])
+
+
+def test_batch_capacity_uses_smaller_branch_count_per_iteration():
+    flag = tvm.tir.Var("flag", "int32")
+    submit = _dist_leaf("dist_submit_")
+    branch = tvm.tir.IfThenElse(flag > 0, _repeat(2, _queued_signal_put()), _queued_signal_put())
+    _inject_queue_body(tvm.tir.SeqStmt([_repeat(511, branch), submit]), [flag])
+    with pytest.raises(tvm.error.InternalError, match="batch requires at least 512"):
+        _inject_queue_body(tvm.tir.SeqStmt([_repeat(512, branch), submit]), [flag])
+
+
+def test_batch_capacity_preserves_branch_peaks_across_submit():
+    flag = tvm.tir.Var("flag", "int32")
+    submit = _dist_leaf("dist_submit_")
+    overflow = _repeat(512, _queued_signal_put())
+    left = tvm.tir.SeqStmt([overflow, submit])
+    right = tvm.tir.SeqStmt([submit, overflow])
+    with pytest.raises(tvm.error.InternalError, match="batch requires at least 512"):
+        _inject_queue_body(tvm.tir.SeqStmt([tvm.tir.IfThenElse(flag > 0, left, right), submit]), [flag])
+    _inject_queue_body(tvm.tir.IfThenElse(flag > 0, left, None), [flag])
+
+
+@pytest.mark.parametrize("overflow_first", [False, True])
+def test_batch_capacity_overflows_before_or_after_branch_join(overflow_first):
+    flag = tvm.tir.Var("flag", "int32")
+    submit = _dist_leaf("dist_submit_")
+    overflow = tvm.tir.SeqStmt([_repeat(512, _queued_signal_put()), submit])
+    full = _repeat(511, _queued_signal_put())
+    arms = (overflow, full) if overflow_first else (full, overflow)
+    branch = tvm.tir.IfThenElse(flag > 0, *arms)
+    with pytest.raises(tvm.error.InternalError, match="batch requires at least 512"):
+        _inject_queue_body(tvm.tir.SeqStmt([branch, _queued_signal_put(), submit]), [flag])
+
+
+def test_batch_capacity_branch_in_loop_can_exit_early():
+    flag = tvm.tir.Var("flag", "int32")
+    branch = tvm.tir.IfThenElse(flag > 0, _loop_jump("break"), _queued_signal_put())
+    _inject_queue_body(tvm.tir.SeqStmt([_repeat(512, branch), _dist_leaf("dist_submit_")]), [flag])
+
+
+def test_batch_capacity_uses_trip_count_and_respects_early_exit():
+    submit = _dist_leaf("dist_submit_")
+    put = _queued_signal_put()
+    _inject_queue_body(tvm.tir.SeqStmt([_repeat(1022, put, step=2), submit]))
+    with pytest.raises(tvm.error.InternalError, match="batch requires at least 512"):
+        _inject_queue_body(tvm.tir.SeqStmt([_repeat(1023, put, step=2), submit]))
+    first_only = _repeat(512, tvm.tir.SeqStmt([put, _loop_jump("break")]))
+    _inject_queue_body(tvm.tir.SeqStmt([first_only, submit]))
 
 
 @pytest.mark.parametrize("control_flow", ["if", "for", "while"])
