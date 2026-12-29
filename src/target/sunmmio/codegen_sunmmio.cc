@@ -2936,7 +2936,8 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
   };
   const auto config = tl::GetSunmmioTileProcessorConfig(target_);
   auto emit_row_field_copy = [&](const SunMMIOValue &src,
-                                 const SunMMIOValue &dst, DataType dtype) {
+                                 const SunMMIOValue &dst, DataType dtype,
+                                 bool pack_block_scales = false) {
     std::vector<int64_t> shape = ExtractStaticShape(src.type);
     ICHECK(shape == ExtractStaticShape(dst.type))
         << "MX field source/destination logical shapes must match";
@@ -2987,10 +2988,32 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
       std::vector<SunMMIOValue> indices{row, EmitConstIndex(full_tiles)};
       SunMMIOValue src_view =
           get_tile_view(src, dtype, indices, tiled_dims, access_shape);
-      SunMMIOValue dst_view =
-          get_tile_view(dst, dtype, indices, tiled_dims, access_shape);
       SunMMIOValue source = load_tile(src_view, dtype, access_shape);
-      SunMMIOValue previous = load_tile(dst_view, dtype, access_shape);
+      // Full blockwise packing owns the entire scale prefix. Keep its
+      // reserved bytes deterministic even when the SRAM allocation previously
+      // held payload. E8M0 has no numerical zero, so create raw zero bits.
+      std::vector<int64_t> dst_shape = access_shape;
+      if (pack_block_scales) {
+        ICHECK_EQ(full_tiles, 0);
+        ICHECK_EQ(dtype.bits(), 8);
+        dst_shape[1] = ExtractPhysicalExtents(dst.type)[1];
+      }
+      SunMMIOValue dst_view =
+          get_tile_view(dst, dtype, indices, tiled_dims, dst_shape);
+      SunMMIOType destination_type = MakeTileType(dtype, dst_shape);
+      SunMMIOValue previous;
+      if (pack_block_scales) {
+        DataType word = DataType::Int(32);
+        SunMMIOValue zero =
+            builder_->ConstantInt(NewValueName(), 0, MapType(word), word);
+        SunMMIOValue bits =
+            builder_->TileFill(NewValueName(), zero,
+                               MakeTileType(word, {1, dst_shape[1] / 4}), word);
+        previous = builder_->TileBitcast(NewValueName(), bits, destination_type,
+                                         dtype);
+      } else {
+        previous = load_tile(dst_view, dtype, access_shape);
+      }
       SunMMIOValue merged;
       int64_t valid_bits = tail_elems * dtype.bits();
       if (valid_bits % 32 == 0) {
@@ -2999,8 +3022,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
         SunMMIOValue slice =
             builder_->TileSlice(NewValueName(), source, zero_offsets,
                                 MakeTileType(dtype, {1, tail_elems}), dtype);
-        merged = builder_->TileInsertSlice(NewValueName(), previous, slice,
-                                           zero_offsets, access_type, dtype);
+        merged =
+            builder_->TileInsertSlice(NewValueName(), previous, slice,
+                                      zero_offsets, destination_type, dtype);
       } else {
         // Low-bit slice lowering requires whole i32 lanes. Preserve the
         // trailing padding bytes by merging the partial lane as raw bits.
@@ -3158,7 +3182,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
                   "tl.mx_pack/unpack";
     break;
   }
-  emit_row_field_copy(scale_src, scale_dst, scale_buffer->dtype);
+  emit_row_field_copy(scale_src, scale_dst, scale_buffer->dtype,
+                      is_pack && analysis->kind !=
+                                     tl::sunmmio::MXLayoutKind::kRowMajor);
 
   return SunMMIOValue{op->dtype, "", MapType(op->dtype)};
 }
