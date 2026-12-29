@@ -2165,6 +2165,14 @@ void CodeGenTileLangSunMMIO::VisitStmt_(const tir::BufferRealizeNode *op) {
 }
 
 void CodeGenTileLangSunMMIO::VisitStmt_(const tir::AssertStmtNode *op) {
+  // A symbolic mesh step can become a positive constant after lowering.
+  // Only a literal true assertion can be elided without runtime support.
+  if (is_one(op->condition) && op->message.as<tir::StringImmNode>()) {
+    MarkVisitedExprTree(op->condition);
+    MarkVisitedExprTree(op->message);
+    VisitStmtTracked(op->body);
+    return;
+  }
   if (!is_dist_kernel_) {
     UnsupportedStmt(
         op, "NPU-IR SUVM kernel input does not support runtime assertions");

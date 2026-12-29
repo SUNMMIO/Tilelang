@@ -152,6 +152,8 @@ def scoped_copy_body(scope, copy, slot):
     if scope == "thread_then_let":
         iv = tir.IterVar(tvm.ir.Range.from_min_extent(0, 1), v, tir.IterVar.ThreadIndex, "blockIdx.x")
         return tir.SeqStmt([tir.AttrStmt(iv, "thread_extent", 1, copy(v)), tir.LetStmt(v, 32, copy(v))])
+    if scope == "constant_true":
+        return tir.AssertStmt(tir.const(True, "bool"), tir.StringImm("positive mesh step"), copy(0))
     if scope == "assert":
         return tir.AssertStmt(slot % 32 == 0, tir.StringImm("aligned"), copy(slot))
     if scope == "ordered_facts":
@@ -184,6 +186,7 @@ def scoped_copy_body(scope, copy, slot):
         "loop_then_let",
         "block_then_let",
         "thread_then_let",
+        "constant_true",
         "assert",
         "ordered_facts",
         "unreachable",
