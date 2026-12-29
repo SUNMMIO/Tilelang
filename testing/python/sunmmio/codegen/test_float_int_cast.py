@@ -66,6 +66,14 @@ def test_other_casts_keep_conversion_semantics(src_dtype, dst_dtype, tmp_path):
         assert "llvm.riscv.sunmmio.vcvt.uint16.int32" not in lowered.stdout
 
 
+@pytest.mark.parametrize("count", [1024, 257])
+def test_uint16_to_bf16_uses_unsigned_conversion(count, tmp_path):
+    f = cast_kernel("bfloat16", count=count, src_dtype="uint16")
+    src = codegen_sunmmio_suvm_mlir(lower_sunmmio_kernel_to_device_tir(f))
+    lowered = validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+    assert "llvm.riscv.sunmmio.vcvt.bf16.uint16" in lowered.stdout
+
+
 @pytest.mark.sunmmio_closed_runtime
 @pytest.mark.sunmmio_toolchain
 @pytest.mark.sunmmio_sunsim

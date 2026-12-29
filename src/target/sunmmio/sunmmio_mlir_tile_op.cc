@@ -37,10 +37,15 @@ mlir::Value GetTileCastOp(SunmmioMlirContext &ctx, mlir::Value src_value,
   auto tile_type = mlir::dyn_cast<mlir::suvm::TileType>(dst_mlir_type);
   ICHECK(tile_type) << "Expected SUVM tile type for tile.cast result";
   auto src_tile_type = mlir::cast<mlir::suvm::TileType>(src_value.getType());
-  if (src_dtype == DataType::UInt(32) && tile_type.getElementType().isF32()) {
+  // Signless storage does not carry the numeric source signedness. Use
+  // the expression type for the two supported unsigned float conversions.
+  if ((src_dtype == DataType::UInt(32) && tile_type.getElementType().isF32()) ||
+      (src_dtype == DataType::UInt(16) &&
+       tile_type.getElementType().isBF16())) {
     auto unsigned_type = mlir::suvm::TileType::get(
         src_tile_type.getShape(),
-        mlir::IntegerType::get(&ctx.mlir_ctx, 32, mlir::IntegerType::Unsigned));
+        mlir::IntegerType::get(&ctx.mlir_ctx, src_dtype.bits(),
+                               mlir::IntegerType::Unsigned));
     src_value = mlir::suvm::TileBitCastOp::create(ctx.builder, loc,
                                                   unsigned_type, src_value)
                     .getResult();
