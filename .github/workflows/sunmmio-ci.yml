@@ -91,11 +91,6 @@ jobs:
     needs: [lint]
     runs-on: [self-hosted, Linux, CUDA-rtx3080]
     timeout-minutes: 180
-    container:
-      image: ubuntu:24.04
-      options: --ipc=host --cap-add NET_ADMIN --sysctl net.ipv4.tcp_mtu_probing=2
-      volumes:
-        - /opt/ci-cache/sunmmio:/ci-cache
     env:
       CLANG_TIDY_CMAKE_OPTIONS: "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DTILELANG_UPDATE_SUBMODULES=OFF"
       CMAKE_ARGS: "-DTILELANG_UPDATE_SUBMODULES=OFF -DUSE_CUDA=OFF -DUSE_ROCM=OFF -DUSE_METAL=OFF -DUSE_SUNMMIO=ON"
@@ -113,25 +108,97 @@ jobs:
       RUN_CLANG_TIDY_SCRIPT: /tmp/run-clang-tidy.py
     defaults:
       run:
-        shell: bash
+        shell: bash .github/scripts/sunmmio-container.sh exec "{0}"
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          set-safe-directory: true
+
+      - name: Checkout public submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          git submodule sync --recursive
+          git -c protocol.version=2 submodule update --init --force --recursive \
+            3rdparty/composable_kernel \
+            3rdparty/cutlass \
+            3rdparty/highs \
+            3rdparty/tvm
+
+      - name: Resolve pinned NPU-IR commit
+        id: npuir-ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          NPUIR_SHA="$(git ls-tree HEAD 3rdparty/NPU-IR | awk '{print $3}')"
+          if [[ -z "${NPUIR_SHA}" ]]; then
+            echo "::error::Could not determine the pinned NPU-IR commit from the superproject gitlink."
+            exit 1
+          fi
+          echo "sha=${NPUIR_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "Pinned NPU-IR commit: ${NPUIR_SHA}"
+
+      - name: Checkout private NPU-IR submodule
+        uses: actions/checkout@v6
+        with:
+          repository: SUNMMIO/NPU-IR
+          ref: ${{ steps.npuir-ref.outputs.sha }}
+          path: 3rdparty/NPU-IR
+          ssh-key: ${{ secrets.SUNMMIONPUIR }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Report submodule state
+        shell: bash
+        run: |
+          git submodule status --recursive
+
+      - name: Start SunMMIO CI container
+        id: start-container
+        shell: bash
+        env:
+          TILELANG_CI_ENABLE_SUNSIM: ${{ vars.TILELANG_CI_ENABLE_SUNSIM }}
+          SUNSIM_IMAGE: sunmmio-ci-tilelang:latest
+        run: bash .github/scripts/sunmmio-container.sh start
+
       - name: Prepare persistent cache
         run: |
           mkdir -p "${PIP_CACHE_DIR}" "${UV_CACHE_DIR}" "${PRE_COMMIT_HOME}" "${NPUIR_CACHE_ROOT}"
           echo "Cache mount: /ci-cache"
-          du -sh /ci-cache/* 2>/dev/null || echo "Cache is empty (first run)"
 
       - name: Install system dependencies
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          set -euo pipefail
+          . /etc/os-release
+          apt_cache="/ci-cache/apt/$VERSION_CODENAME-$(dpkg --print-architecture)"
+          mkdir -p "$apt_cache"
+          exec 8>"$apt_cache/cache.lock"
+          flock 8
+          mkdir -p "$apt_cache/lists/partial" "$apt_cache/archives/partial"
+          # Keep debs outside the image's /var/cache/apt cleanup hooks.
+          apt=(apt-get -o "Dir::State::lists=$apt_cache/lists"
+                       -o "Dir::Cache::archives=$apt_cache/archives"
+                       -o Acquire::Retries=3 -o Acquire::http::Timeout=30)
+          if [[ ! -f "$apt_cache/updated" ]] ||
+             (( $(date +%s) - $(stat -c %Y "$apt_cache/updated") >= 86400 )) ||
+             ! compgen -G "$apt_cache/lists/*_InRelease" >/dev/null; then
+            "${apt[@]}" -o APT::Update::Error-Mode=any update
+            "${apt[@]}" autoclean
+            touch "$apt_cache/updated"
+          fi
+          DEBIAN_FRONTEND=noninteractive "${apt[@]}" install -y --no-install-recommends \
             python3.12 python3.12-venv python3.12-dev python3-pip wget \
             clang-tidy cmake ninja-build git curl ca-certificates file \
             build-essential pkg-config libprotobuf-dev \
             protobuf-compiler libgflags-dev libsqlite3-dev \
             zlib1g-dev libedit-dev libtinfo-dev libxml2-dev libzstd-dev \
-            iproute2 iptables curl dnsutils openssh-client procps util-linux
+            iproute2 iptables dnsutils openssh-client procps util-linux
           ln -sf /usr/bin/python3.12 /usr/local/bin/python
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/3rdparty/NPU-IR"
 
       - name: Fix container networking
         run: |
@@ -171,60 +238,15 @@ jobs:
               || echo "::warning::${host}: FAILED"
           done
 
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          set-safe-directory: true
-
-      - name: Checkout public submodules
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
-          git submodule sync --recursive
-          git -c protocol.version=2 submodule update --init --force --recursive \
-            3rdparty/composable_kernel \
-            3rdparty/cutlass \
-            3rdparty/highs \
-            3rdparty/tvm
-
-      - name: Resolve pinned NPU-IR commit
-        id: npuir-ref
-        run: |
-          set -euo pipefail
-          NPUIR_SHA="$(git ls-tree HEAD 3rdparty/NPU-IR | awk '{print $3}')"
-          if [[ -z "${NPUIR_SHA}" ]]; then
-            echo "::error::Could not determine the pinned NPU-IR commit from the superproject gitlink."
-            exit 1
-          fi
-          echo "sha=${NPUIR_SHA}" >> "${GITHUB_OUTPUT}"
-          echo "Pinned NPU-IR commit: ${NPUIR_SHA}"
-
-      - name: Checkout private NPU-IR submodule
-        uses: actions/checkout@v6
-        with:
-          repository: SUNMMIO/NPU-IR
-          ref: ${{ steps.npuir-ref.outputs.sha }}
-          path: 3rdparty/NPU-IR
-          ssh-key: ${{ secrets.SUNMMIONPUIR }}
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Report submodule state
-        run: |
-          git submodule status --recursive
-
       - name: Install uv
         run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          bash .github/scripts/sunmmio-deps.sh uv
 
       - name: Install clang-tidy toolchain
         run: |
           # Keep clang-tidy aligned with requirements-lint.txt instead of the base image.
           uv venv "${CLANG_TIDY_VENV}" --python /usr/bin/python3.12
-          uv pip install --python "${CLANG_TIDY_VENV}/bin/python" -v -r requirements-lint.txt
+          bash .github/scripts/sunmmio-deps.sh pip --python "${CLANG_TIDY_VENV}/bin/python" -v -r requirements-lint.txt
 
       - name: Read LLVM pin from NPU-IR
         run: |
@@ -247,7 +269,7 @@ jobs:
             exit 1
           fi
 
-          echo "NPUIR_LLVM_COMMIT=${NPUIR_LLVM_COMMIT}" >> "${GITHUB_ENV}"
+          echo "NPUIR_LLVM_COMMIT=${NPUIR_LLVM_COMMIT}" >> "${SUNMMIO_ENV_FILE}"
           echo "Using NPU-IR LLVM pin ${NPUIR_LLVM_COMMIT}"
 
       - name: Prepare cached LLVM SDK for NPU-IR
@@ -267,7 +289,7 @@ jobs:
             echo "NPUIR_LLVM_BUILD_DIR=${NPUIR_LLVM_BUILD_DIR}"
             echo "NPUIR_LLVM_INSTALL_DIR=${NPUIR_LLVM_INSTALL_DIR}"
             echo "TILELANG_SUNMMIO_CMAKE_ARGS=-DUSE_SUNMMIO=ON -DUSE_Z3=ON -DNPUIR_USE_LLVM_INSTALL_DIR=${NPUIR_LLVM_INSTALL_DIR}"
-          } >> "${GITHUB_ENV}"
+          } >> "${SUNMMIO_ENV_FILE}"
 
           lock_file="${NPUIR_CACHE_ROOT}/llvm-project.lock"
           exec 9>"${lock_file}"
@@ -406,8 +428,6 @@ jobs:
             printf '%s\n' "${NPUIR_LLVM_COMMIT}" > "${NPUIR_LLVM_INSTALL_MARKER_FILE}"
           fi
 
-          du -sh "${NPUIR_CACHE_DIR}" 2>/dev/null || true
-
       - name: Run clang-tidy
         id: clang-tidy
         run: |
@@ -418,10 +438,7 @@ jobs:
           echo "Using Sunmmio CMake args: ${TILELANG_SUNMMIO_CMAKE_ARGS}"
           echo "Using clang-tidy parallel jobs: ${CLANG_TIDY_JOBS}"
 
-          # Run clang-tidy before provisioning the Python test environment.
-          RCT_URL=https://raw.githubusercontent.com/llvm/llvm-project/refs/heads/release/21.x/clang-tools-extra/clang-tidy/tool/run-clang-tidy.py
-          echo "Downloading run-clang-tidy script from ${RCT_URL}"
-          curl -LsSf "${RCT_URL}" -o "${RUN_CLANG_TIDY_SCRIPT}"
+          bash .github/scripts/sunmmio-deps.sh tidy
           CLANG_TIDY=("${CLANG_TIDY_PYTHON}" "${RUN_CLANG_TIDY_SCRIPT}" -j "${CLANG_TIDY_JOBS}")
           if [[ -x "${CLANG_APPLY_REPLACEMENTS_BIN}" ]]; then
             echo "Using clang-apply-replacements from ${CLANG_APPLY_REPLACEMENTS_BIN}"
@@ -457,7 +474,6 @@ jobs:
           rm -rf "${CLANG_TIDY_BUILD_DIR}" "${RUN_CLANG_TIDY_SCRIPT}"
           if (( rc != 0 )); then
             echo "::error::clang-tidy found issues (exit code: ${rc}). Please run 'clang-tidy --fix' locally to fix them."
-            git config --global --add safe.directory "$GITHUB_WORKSPACE"
             git diff --color=always || true
             exit "${rc}"
           fi
@@ -465,20 +481,33 @@ jobs:
       - name: Setup Python environment
         run: |
           uv venv "${TEST_VENV}" --python /usr/bin/python3.12
-          uv pip install --python "${TEST_VENV}/bin/python" -v --upgrade pip setuptools wheel
-          uv pip install \
+          bash .github/scripts/sunmmio-deps.sh pip --python "${TEST_VENV}/bin/python" -v --upgrade pip setuptools wheel
+          bash .github/scripts/sunmmio-deps.sh pip \
             --python "${TEST_VENV}/bin/python" \
             --index-url https://download.pytorch.org/whl/cpu \
             torch
-          uv pip install --python "${TEST_VENV}/bin/python" -v "pytest>=6.2.4"
+          bash .github/scripts/sunmmio-deps.sh pip --python "${TEST_VENV}/bin/python" -v "pytest>=6.2.4"
 
       - name: Install project (wheel form)
         run: |
           export CMAKE_ARGS="${CMAKE_ARGS} ${TILELANG_SUNMMIO_CMAKE_ARGS}"
+          sunsim="${{ steps.start-container.outputs.sunsim }}"
+          if [[ "$sunsim" == true ]]; then
+            # SuComm kernels need the device library packaged alongside npuir-compile.
+            source /opt/sunmmio/env.sh
+            export CMAKE_ARGS="$CMAKE_ARGS -DSUNMMIO_TOOLCHAIN=${SUNMMIO_TOOLCHAIN:?}"
+          fi
           lock_file="${NPUIR_CACHE_ROOT}/llvm-project.lock"
           exec 9>"${lock_file}"
           flock 9
-          uv pip install --python "${TEST_VENV}/bin/python" -v .
+          bash .github/scripts/sunmmio-deps.sh pip --python "${TEST_VENV}/bin/python" -v .
+          if [[ "$sunsim" == true ]]; then
+            platlib=$("$TEST_VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
+            if [[ ! -s build/bin/suvm_device.ll || ! -s "$platlib/tilelang/bin/suvm_device.ll" ]]; then
+              echo "::error::The A4E build and wheel must both include suvm_device.ll."
+              exit 1
+            fi
+          fi
 
       - name: Run SunMMIO Python tests
         run: |
@@ -492,29 +521,49 @@ jobs:
             -m "not sunmmio_closed_runtime" \
             testing/python/sunmmio
 
+      - name: Run SunMMIO A4E sunsim tests
+        if: steps.start-container.outputs.sunsim == 'true'
+        run: |
+          source /opt/sunmmio/env.sh
+          py="$TEST_VENV/bin/python"
+          uv pip install --offline --no-index --find-links /opt/sunmmio/wheels \
+            --python "$py" /opt/sunmmio/wheels/sunsim-0.0.7-py3-none-any.whl
+          /opt/sunmmio/check.sh "$py"
+          # JIT tests check kernel.elf reuse. Start cold without disabling the cache.
+          export TILELANG_DISABLE_CACHE=0
+          export TILELANG_CACHE_DIR="$RUNNER_TEMP/sunmmio-sunsim-cache"
+          "$py" -m pytest -c testing/pytest.ini -v -ra \
+            -m "sunmmio_closed_runtime and sunmmio_sunsim" \
+            --junitxml="$RUNNER_TEMP/sunmmio-sunsim.xml" testing/python/sunmmio
+          "$py" - "$RUNNER_TEMP/sunmmio-sunsim.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          executed = sum(case.find("skipped") is None for case in cases)
+          if not executed:
+              raise SystemExit("No sunsim cases executed")
+          print(f"Executed {executed} of {len(cases)} A4E sunsim cases")
+          PY
+
       - name: List generated files
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.start-container.outcome == 'success' }}
         run: |
           find . -type f -name '*.py[co]' -delete
           find . -depth -type d -name "__pycache__" -exec rm -r "{}" +
           git status --ignored --short | grep -vE '/$' || true
 
       - name: Prune caches (disk space management)
-        if: always()
+        if: always() && steps.start-container.outcome == 'success'
         run: |
-          echo "=== Cache usage before pruning ==="
-          du -sh /ci-cache/* 2>/dev/null || true
           # Keep warm prebuilt wheels on this persistent self-hosted runner.
           uv cache prune 2>/dev/null || true
-          echo "=== Cache usage after pruning ==="
-          du -sh /ci-cache/* 2>/dev/null || true
 
       - name: Restore runner directory ownership
-        if: always()
+        if: always() && steps.start-container.outcome == 'success'
         run: |
           set -euo pipefail
-          RUNNER_UID="$(stat -c '%u' "${RUNNER_TEMP}")"
-          RUNNER_GID="$(stat -c '%g' "${RUNNER_TEMP}")"
+          mkdir -p "${NPUIR_CACHE_ROOT}"
           lock_file="${NPUIR_CACHE_ROOT}/llvm-project.lock"
           exec 9>"${lock_file}"
           flock 9
@@ -524,3 +573,8 @@ jobs:
           fi
           flock -u 9
           chown -R "${RUNNER_UID}:${RUNNER_GID}" "${GITHUB_WORKSPACE}"
+
+      - name: Stop SunMMIO CI container
+        if: always() && steps.start-container.outcome == 'success'
+        shell: bash
+        run: bash .github/scripts/sunmmio-container.sh stop

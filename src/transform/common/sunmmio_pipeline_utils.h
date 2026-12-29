@@ -1,6 +1,8 @@
 #ifndef SUNMMIO_PIPELINE_UTILS_H
 #define SUNMMIO_PIPELINE_UTILS_H
 
+#include <limits>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -39,9 +41,9 @@ BuildPipelineIterZeroSubstitutionMap(const PrimExpr &expr,
   return vmap;
 }
 
-inline int DetectPipelineIterOffsetFromExpr(const PrimExpr &expr,
-                                            const tir::Var &pipeline_loop_var,
-                                            arith::Analyzer *analyzer) {
+inline std::optional<int> TryDetectPipelineIterOffsetFromExpr(
+    const PrimExpr &expr, const tir::Var &pipeline_loop_var,
+    arith::Analyzer *analyzer, bool ignore_other_vars = false) {
   if (!pipeline_loop_var.defined() ||
       !tir::UsesVar(expr,
                     [v = pipeline_loop_var.get()](const tir::VarNode *node) {
@@ -51,61 +53,85 @@ inline int DetectPipelineIterOffsetFromExpr(const PrimExpr &expr,
   }
 
   PrimExpr loop_only = expr;
-  ffi::Map<tir::Var, PrimExpr> vmap =
-      BuildPipelineIterZeroSubstitutionMap(expr, pipeline_loop_var);
-  if (!vmap.empty()) {
-    loop_only = tir::Substitute(loop_only, vmap);
+  if (ignore_other_vars) {
+    auto vmap = BuildPipelineIterZeroSubstitutionMap(expr, pipeline_loop_var);
+    if (!vmap.empty()) {
+      loop_only = tir::Substitute(loop_only, vmap);
+    }
   }
   loop_only = analyzer->Simplify(loop_only);
 
   ffi::Array<PrimExpr> coeffs = arith::DetectLinearEquation(
       loop_only, ffi::Array<tir::Var>{pipeline_loop_var});
   if (coeffs.size() != 2) {
-    return 0;
+    return std::nullopt;
   }
 
   PrimExpr coeff = analyzer->Simplify(coeffs[0]);
   PrimExpr base = analyzer->Simplify(coeffs[1]);
   const auto *coeff_int = coeff.as<IntImmNode>();
   if (coeff_int == nullptr || coeff_int->value == 0) {
-    return 0;
+    return std::nullopt;
   }
 
   PrimExpr offset_expr = analyzer->Simplify(floordiv(base, coeff));
   PrimExpr remainder = analyzer->Simplify(floormod(base, coeff));
   if (!analyzer->CanProveEqual(remainder, tir::make_zero(remainder.dtype()))) {
-    return 0;
+    return std::nullopt;
   }
 
   const auto *offset_int = offset_expr.as<IntImmNode>();
-  return offset_int == nullptr ? 0 : static_cast<int>(offset_int->value);
+  if (!offset_int || offset_int->value < std::numeric_limits<int>::min() ||
+      offset_int->value > std::numeric_limits<int>::max()) {
+    return std::nullopt;
+  }
+  return static_cast<int>(offset_int->value);
 }
 
-inline int DetectPipelineIterOffsetFromRegion(const tir::BufferRegion &region,
-                                              const tir::Var &pipeline_loop_var,
-                                              arith::Analyzer *analyzer) {
-  int result = 0;
-  bool found = false;
+inline int DetectPipelineIterOffsetFromExpr(const PrimExpr &expr,
+                                            const tir::Var &pipeline_loop_var,
+                                            arith::Analyzer *analyzer) {
+  return TryDetectPipelineIterOffsetFromExpr(expr, pipeline_loop_var, analyzer,
+                                             true)
+      .value_or(0);
+}
+
+inline std::optional<int> TryDetectPipelineIterOffsetFromRegion(
+    const tir::BufferRegion &region, const tir::Var &pipeline_loop_var,
+    arith::Analyzer *analyzer, bool ignore_other_vars = false) {
+  std::optional<int> result;
   for (const Range &range : region->region) {
+    PrimExpr minimum = range->min;
+    if (!ignore_other_vars) {
+      if (const auto *ramp = minimum.as<tir::RampNode>()) {
+        minimum = ramp->base;
+      }
+    }
     bool uses_loop_var =
         pipeline_loop_var.defined() &&
-        tir::UsesVar(range->min,
+        tir::UsesVar(minimum,
                      [v = pipeline_loop_var.get()](const tir::VarNode *node) {
                        return node == v;
                      });
     if (!uses_loop_var) {
       continue;
     }
-    int dim_offset = DetectPipelineIterOffsetFromExpr(
-        range->min, pipeline_loop_var, analyzer);
-    if (!found) {
-      result = dim_offset;
-      found = true;
-    } else if (result != dim_offset) {
-      return 0;
+    auto dim_offset = TryDetectPipelineIterOffsetFromExpr(
+        minimum, pipeline_loop_var, analyzer, ignore_other_vars);
+    if (!dim_offset || (result && result != dim_offset)) {
+      return std::nullopt;
     }
+    result = dim_offset;
   }
-  return found ? result : 0;
+  return result.value_or(0);
+}
+
+inline int DetectPipelineIterOffsetFromRegion(const tir::BufferRegion &region,
+                                              const tir::Var &pipeline_loop_var,
+                                              arith::Analyzer *analyzer) {
+  return TryDetectPipelineIterOffsetFromRegion(region, pipeline_loop_var,
+                                               analyzer, true)
+      .value_or(0);
 }
 
 } // namespace tl

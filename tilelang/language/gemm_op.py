@@ -6,6 +6,7 @@ from tilelang._typing import BufferLikeType, BarrierType
 from tilelang.tileop.base import GemmWarpPolicy
 import tilelang.language as T
 from tvm import tir
+from tvm.tir.expr import CallEffectKind, EqualOp, NotEqualOp
 from tilelang.utils.language import (
     to_buffer_region,
     retrieve_shape,
@@ -13,6 +14,7 @@ from tilelang.utils.language import (
     retrieve_offset,
     prim_expr_equal,
     prim_expr_equal_or_mesh_symbolic,
+    side_effect,
 )
 from tilelang.language.utils import (
     buffer_region_to_tile_region,
@@ -32,11 +34,17 @@ def _gemm_impl(
     k_pack: int = 1,
     wg_wait: int = 0,
     mbar: BarrierType | None = None,
+    *,
+    final_out: BufferLikeType | None = None,
+    write_final_out: bool | tir.PrimExpr | None = None,
 ) -> tir.PrimExpr:
     """Shared GEMM implementation.
 
     Returns a call_intrin handle for the given op key.
     """
+
+    if (final_out is None) != (write_final_out is None):
+        raise ValueError("T.gemm requires final_out and write_final_out together")
 
     def legalize_arguments(arg: BufferLikeType | tir.Var) -> BufferLikeType:
         """Convert let-bound variables to their corresponding buffers.
@@ -64,6 +72,39 @@ def _gemm_impl(
     A_shape = retrieve_shape(A_region)
     B_shape = retrieve_shape(B_region)
     C_shape = retrieve_shape(C_region)
+
+    final_out_args = ()
+    if final_out is not None:
+        if isinstance(write_final_out, (EqualOp, NotEqualOp)):
+            write_final_out = write_final_out.asobject()
+        if isinstance(write_final_out, bool):
+            write_final_out = tir.const(write_final_out, "bool")
+        if not isinstance(write_final_out, tir.PrimExpr) or write_final_out.dtype != "bool":
+            raise ValueError("T.gemm write_final_out must be a scalar bool")
+        if side_effect(write_final_out) > CallEffectKind.Pure.value:
+            raise ValueError("T.gemm write_final_out must be a scalar expression without memory effects")
+
+        final_out_region = to_buffer_region(legalize_arguments(final_out))
+        final_out_shape = retrieve_shape(final_out_region)
+        if any(len(shape) != 2 for shape in (A_shape, B_shape, C_shape, final_out_shape)):
+            raise ValueError("T.gemm final_out requires rank-2 A, B, C, and final_out regions")
+        if any(not prim_expr_equal_or_mesh_symbolic(c, out) for c, out in zip(C_shape, final_out_shape)):
+            raise ValueError("T.gemm final_out shape must match C")
+        if (
+            A_region.buffer.dtype != "bfloat16"
+            or B_region.buffer.dtype != "bfloat16"
+            or C_region.buffer.dtype != "float32"
+            or final_out_region.buffer.dtype != "bfloat16"
+        ):
+            raise ValueError("T.gemm final_out requires BF16 A and B, FP32 C, and BF16 final_out")
+        if C_region.buffer.data.same_as(final_out_region.buffer.data):
+            raise ValueError("T.gemm final_out and C must have separate storage")
+        final_out_args = (
+            tir.const(0, "int32"),
+            buffer_region_to_tile_region(final_out_region, "w", final_out_shape),
+            write_final_out,
+            tir.const(0, "int32"),
+        )
 
     A_stride = retrieve_stride(A_region)
     B_stride = retrieve_stride(B_region)
@@ -148,6 +189,7 @@ def _gemm_impl(
         mbar_arg,
         C_coords[-2],
         C_coords[-1],
+        *final_out_args,
     )
 
 
@@ -163,8 +205,13 @@ def gemm_v1(
     k_pack: int = 1,
     wg_wait: int = 0,
     mbar: BarrierType | None = None,
+    *,
+    final_out: BufferLikeType | None = None,
+    write_final_out: bool | tir.PrimExpr | None = None,
 ) -> tir.PrimExpr:
     """GEMM v1: use op tl.gemm."""
+    if final_out is not None or write_final_out is not None:
+        raise ValueError("T.gemm final_out requires GEMM v2 on SunMMIO A4E")
     return _gemm_impl(
         "tl.tileop.gemm",
         A,
@@ -192,6 +239,9 @@ def gemm_v2(
     k_pack: int = 1,
     wg_wait: int = 0,
     mbar: BarrierType | None = None,
+    *,
+    final_out: BufferLikeType | None = None,
+    write_final_out: bool | tir.PrimExpr | None = None,
 ) -> tir.PrimExpr:
     """GEMM v2: use op tl.gemm_py."""
     return _gemm_impl(
@@ -206,6 +256,8 @@ def gemm_v2(
         k_pack,
         wg_wait,
         mbar,
+        final_out=final_out,
+        write_final_out=write_final_out,
     )
 
 
@@ -224,6 +276,9 @@ def gemm(
     k_pack: int = 1,
     wg_wait: int = 0,
     mbar: BarrierType | None = None,
+    *,
+    final_out: BufferLikeType | None = None,
+    write_final_out: bool | tir.PrimExpr | None = None,
 ) -> tir.PrimExpr:
     """TileLang GEMM operator.
 
@@ -238,10 +293,31 @@ def gemm(
         k_pack (int): Numbers of packed matrix cores, for ROCm only. Defaults to 1.
         wg_wait (int): Int identifier of the warpgroup MMA batch to wait on.. Defaults to 0.
         mbar (BarrierType, i.e. Buffer | BufferLoad, or Var, optional): Mbarrier in Blackwell. Defaults to None.
+        final_out (BufferLikeType, optional): Separate BF16 output tile for SunMMIO A4E GEMM v2
+            with BF16 inputs and an FP32 accumulator. Supply with write_final_out.
+            When selected, the output region must cover its entire buffer.
+        write_final_out (bool or tir.PrimExpr, optional): Selects the result destination.
+            True writes final_out, and false writes C. clear_accum controls whether
+            the operation reads the existing FP32 accumulator in C. The predicate
+            is a scalar expression without memory effects. For pipelined K loops,
+            select the last logical iteration and consume final_out after the loop.
 
     Returns:
         tir.Call: A handle to the GEMM operation.
     """
 
     impl = gemm_v1 if _env.use_gemm_v1() else gemm_v2
-    return impl(A, B, C, transpose_A, transpose_B, policy, clear_accum, k_pack, wg_wait, mbar)
+    return impl(
+        A,
+        B,
+        C,
+        transpose_A,
+        transpose_B,
+        policy,
+        clear_accum,
+        k_pack,
+        wg_wait,
+        mbar,
+        final_out=final_out,
+        write_final_out=write_final_out,
+    )

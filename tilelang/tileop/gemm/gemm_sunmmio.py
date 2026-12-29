@@ -93,11 +93,18 @@ class GemmSunmmio(GemmBase):
             # C (RSRAM): ZZ with block shape from GetSunmmioLayoutBlockShape
             c_block = _sunmmio_block_shape(self.C.dtype)
             c_layout = make_zz_layout(self.C, block_shape=c_block)
-            return {
+            layouts = {
                 self.A: a_layout,
                 self.B: b_layout,
                 self.C: c_layout,
             }
+            final_out_region = self.gemm_node.finalOutRegion
+            if final_out_region is not None:
+                final_out = final_out_region.buffer
+                if final_out.scope() != "shared.rsram":
+                    raise ValueError("SunMMIO T.gemm final_out must be in RSRAM")
+                layouts[final_out] = make_zz_layout(final_out, block_shape=_sunmmio_block_shape(final_out.dtype))
+            return layouts
         else:
             raise ValueError(f"Unsupported gemm combination of Sunmmio, A: {self.A.scope()}, B: {self.B.scope()}, C: {self.C.scope()}")
 
@@ -111,6 +118,10 @@ class GemmSunmmio(GemmBase):
             C_arg = buffer_region_to_tile_region(self.CRegion, "rw", [r for r in C_shape])
 
             args = [A_arg, B_arg, C_arg, self.trans_A, self.trans_B, self.clear_accum, self.acc_offset_byte]
+            final_out_region = self.gemm_node.finalOutRegion
+            if final_out_region is not None:
+                out_arg = buffer_region_to_tile_region(final_out_region, "w", retrieve_shape(final_out_region))
+                args.extend([out_arg, self.gemm_node.writeFinalOut, self.gemm_node.finalOutOffsetByte])
 
             @T.prim_func
             def _gemm_sss() -> None:

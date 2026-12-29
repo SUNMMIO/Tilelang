@@ -2,6 +2,7 @@ import tilelang.testing
 import tilelang
 import tilelang.language as T
 from itertools import product
+import pytest
 import torch
 
 
@@ -218,7 +219,7 @@ def test_jit2_return():
         assert torch.equal(A[:, 0, :, 0], B)
 
 
-def test_jit2_compile_with_consts():
+def _transpose_with_consts():
     @tilelang.jit
     def transpose(X, Y, block_M, block_N):
         M, N = T.const("M N")
@@ -234,7 +235,23 @@ def test_jit2_compile_with_consts():
                 Y_tile[j, i] = X_tile[i, j]
             T.copy(Y_tile, Y[by * block_N, bx * block_M])
 
-    transpose.compile(M=1024, N=1024, block_M=64, block_N=64)
+    return transpose
+
+
+def test_jit2_compile_with_consts():
+    _transpose_with_consts().compile(M=1024, N=1024, block_M=64, block_N=64)
+
+
+@pytest.mark.parametrize("pass_tensors", [False, True], ids=["constexprs", "tensors"])
+def test_jit2_get_tir_with_consts(pass_tensors):
+    transpose = _transpose_with_consts()
+    if pass_tensors:
+        func = transpose.get_tir(torch.empty((32, 64)), torch.empty((64, 32)), 16, 16)
+    else:
+        func = transpose.get_tir(M=32, N=64, block_M=16, block_N=16)
+
+    assert [tuple(int(dim) for dim in func.buffer_map[param].shape) for param in func.params] == [(32, 64), (64, 32)]
+    assert func.attrs is None or "tl.dist.world_size" not in func.attrs
 
 
 if __name__ == "__main__":

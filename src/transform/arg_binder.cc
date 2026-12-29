@@ -447,6 +447,26 @@ void ArgBinder::BindDLTensors(
     shape_buffer_map[arg_name] = buf_shape;
   }
 
+  // A direct shape source takes precedence over solving a derived dimension
+  // such as ceildiv(m, world_size), independent of parameter order. Keep
+  // the original nullable guard and solve any remaining unknowns as usual.
+  struct DeferredShape {
+    PrimExpr dim, value;
+    std::string name;
+    PrimExpr is_null;
+  };
+  std::vector<DeferredShape> deferred_shapes;
+  auto bind_derived_shape = [&](PrimExpr dim, PrimExpr value, std::string name,
+                                PrimExpr is_null) {
+    for (const Var &var : getUndefVars({dim})) {
+      if (shape_var_sources.count(var.get())) {
+        deferred_shapes.push_back({dim, value, name, is_null});
+        return;
+      }
+    }
+    BindNullable(dim, value, name, true, is_null);
+  };
+
   // Now process each buffer fully
   for (const auto &[handle, buffer] : buffer_def) {
     bool is_used = used_param_buffers.count(handle.get());
@@ -684,9 +704,8 @@ void ArgBinder::BindDLTensors(
                             is_null);
           }
         } else {
-          // Constant or expression dimension, bind/assert via BindNullable
-          BindNullable(buffer->shape[k], logical_shape_val,
-                       shape_element_name(k), true, is_null);
+          bind_derived_shape(buffer->shape[k], logical_shape_val,
+                             shape_element_name(k), is_null);
         }
       }
     } else {
@@ -810,9 +829,8 @@ void ArgBinder::BindDLTensors(
                             is_null);
           }
         } else {
-          // Constant dimension, just add assertion
-          BindNullable(buffer->shape[k], shape_val, shape_element_name(k), true,
-                       is_null);
+          bind_derived_shape(buffer->shape[k], shape_val, shape_element_name(k),
+                             is_null);
         }
       }
     }
@@ -1121,6 +1139,9 @@ void ArgBinder::BindDLTensors(
 
       def_handle_dtype_.Set(vptr, tir::TypeAnnotation(buffer->dtype));
     }
+  }
+  for (const auto &shape : deferred_shapes) {
+    BindNullable(shape.dim, shape.value, shape.name, true, shape.is_null);
   }
 }
 

@@ -226,26 +226,53 @@ Call ReissueWriter(const CallNode *writer, Array<PrimExpr> args, int offset) {
   return Call(writer->dtype, Downcast<Op>(writer->op), args, annotations);
 }
 
-// Clone a Gemm/GemmPy Call, setting the accOffsetByte positional arg
-// (index 19 — appended after cCoords at 17/18). The Gemm and GemmPy
-// constructors both read args[19] as accOffsetByte_ when present,
-// defaulting to 0 otherwise.
-Call CloneGemmCallWithAccOffset(const CallNode *call, int acc_offset_byte) {
-  constexpr int kAccOffsetArgIndex = 19;
-  Array<PrimExpr> new_args;
-  new_args.reserve(std::max<size_t>(call->args.size(), kAccOffsetArgIndex + 1));
-  for (size_t i = 0; i < call->args.size() && i < kAccOffsetArgIndex; ++i) {
-    new_args.push_back(call->args[i]);
-  }
-  while (static_cast<int>(new_args.size()) < kAccOffsetArgIndex) {
+// Clone a GEMM for the second activation stripe. The accumulator and final
+// output use the same row stripe, with independent offsets in bytes.
+Call CloneGemmCallForSecondStripe(const CallNode *call, Target target,
+                                  DataType c_dtype) {
+  Array<PrimExpr> new_args = call->args;
+  while (new_args.size() <= kGemmPyArgAccOffset) {
     new_args.push_back(IntImm(DataType::Int(32), 0));
   }
-  new_args.push_back(IntImm(DataType::Int(32), acc_offset_byte));
-  for (size_t i = kAccOffsetArgIndex + 1; i < call->args.size(); ++i) {
-    new_args.push_back(call->args[i]);
+  new_args.Set(
+      kGemmPyArgAccOffset,
+      IntImm(DataType::Int(32), ComputeAccOffsetBytes(target, c_dtype)));
+  if (GemmPyHasFinalOut(call)) {
+    auto out_region = NormalizeToBufferRegion(call->args[kGemmPyArgFinalOut]);
+    int out_offset = ComputeAccOffsetBytes(target, out_region->buffer->dtype);
+    new_args.Set(kGemmPyArgFinalOutOffset,
+                 IntImm(DataType::Int(32), out_offset));
   }
   return Call(call->dtype, Downcast<Op>(call->op), new_args, call->annotations);
 }
+
+class CanonicalizeFinalOut : public StmtExprMutator {
+private:
+  PrimExpr VisitExpr_(const CallNode *call) final {
+    if (GemmPyHasFinalOut(call)) {
+      if (auto ordinary = FoldDisabledGemmFinalOut(call, &analyzer_)) {
+        return ordinary.value();
+      }
+      BufferRegion output =
+          NormalizeToBufferRegion(call->args[kGemmPyArgFinalOut]);
+      const auto &shape = output->buffer->shape;
+      const bool covers_entire_buffer = std::equal(
+          output->region.begin(), output->region.end(), shape.begin(),
+          shape.end(), [&](const Range &range, const PrimExpr &extent) {
+            return analyzer_.CanProveEqual(range->min, 0) &&
+                   analyzer_.CanProveEqual(range->extent, extent);
+          });
+      ICHECK(covers_entire_buffer)
+          << "T.gemm final_out must cover its entire buffer. Use a separate "
+             "full output tile. Got region "
+          << output->region << " for " << output->buffer->name << " with shape "
+          << shape;
+    }
+    return StmtExprMutator::VisitExpr_(call);
+  }
+
+  arith::Analyzer analyzer_;
+};
 
 bool IsHardwareBatchedRegion(const PrimExpr &region_expr) {
   BufferRegion region = NormalizeToBufferRegion(region_expr);
@@ -615,6 +642,7 @@ struct Action {
   Buffer shadow_buffer;
   Array<Range> shadow_range;
   bool gathered_shadow = false;
+  Layout shadow_layout;
 };
 
 // Walks the body and records the enclosing IR ancestor path for each
@@ -640,12 +668,23 @@ public:
   using Path = std::vector<Scope>;
 
   explicit ScopePathCollector(
-      const std::unordered_set<const CallNode *> &interesting)
-      : interesting_(interesting) {}
+      const std::unordered_set<const CallNode *> &interesting,
+      const PrimFunc &func = PrimFunc())
+      : interesting_(interesting) {
+    if (!func.defined())
+      return;
+    for (const char *key : {attr::kGlobalLayoutMap, attr::kLayoutMap})
+      if (auto layouts = func->GetAttr<Map<Buffer, Layout>>(key))
+        for (const auto &[buffer, layout] : layouts.value())
+          active_layouts_.Set(buffer, layout);
+  }
 
   void Run(const Stmt &body) { VisitStmt(body); }
 
   std::unordered_map<const CallNode *, Path> paths;
+  // Capture the actual source layout in the writer's lexical scope. Block
+  // annotations can refine function-level layout maps; do not guess a format.
+  std::unordered_map<const CallNode *, Layout> source_layouts;
   std::unordered_set<const CallNode *> conditional_calls;
   std::unordered_map<const VarNode *, std::unordered_set<const ForNode *>>
       binding_loops;
@@ -653,6 +692,7 @@ public:
 private:
   const std::unordered_set<const CallNode *> &interesting_;
   Path current_path_;
+  Map<Buffer, Layout> active_layouts_;
   std::vector<const ForNode *> loop_stack_;
   int conditional_depth_ = 0;
 
@@ -679,11 +719,18 @@ private:
   }
 
   void VisitStmt_(const BlockNode *op) final {
+    auto saved_layouts = active_layouts_;
+    for (const char *key : {attr::kGlobalLayoutMap, attr::kLayoutMap})
+      if (auto layouts = op->annotations.Get(key))
+        for (const auto &[buffer, layout] :
+             Downcast<Map<Buffer, Layout>>(layouts.value()))
+          active_layouts_.Set(buffer, layout);
     for (const Buffer &buffer : op->alloc_buffers)
       RecordBinding(buffer->data);
     for (const IterVar &iter : op->iter_vars)
       RecordBinding(iter->var);
     VisitStmt(op->body);
+    active_layouts_ = std::move(saved_layouts);
   }
   void VisitStmt_(const BlockRealizeNode *op) final { VisitStmt(op->block); }
 
@@ -702,6 +749,9 @@ private:
     const auto *call = op->value.as<CallNode>();
     if (call && interesting_.count(call)) {
       paths[call] = current_path_;
+      Buffer source = NormalizeToBufferRegion(call->args[0])->buffer;
+      if (auto layout = active_layouts_.Get(source))
+        source_layouts.emplace(call, layout.value());
       if (conditional_depth_ != 0)
         conditional_calls.insert(call);
     }
@@ -749,6 +799,8 @@ bool CallMayWriteSource(const CallNode *call, const BufferNode *source) {
            (node->mbar_.defined() && writes(node->mbar_->buffer));
   if (const auto *node = tile_op.as<GemmPyNode>())
     return writes(node->c_) ||
+           (node->finalOutRegion_.defined() && !is_zero(node->writeFinalOut_) &&
+            writes(node->finalOutRegion_->buffer)) ||
            (node->mbar_.defined() && writes(node->mbar_->buffer));
   if (const auto *node = tile_op.as<GemmSPNode>())
     return writes(node->c_);
@@ -886,6 +938,21 @@ bool ExprUsesStorage(const PrimExpr &expr, const BufferNode *buffer) {
   return finder.found();
 }
 
+// A logical GEMM evaluates clear_accum before either stripe writes back.
+bool ClearReadsOutput(const PrimExpr &clear, const CallNode *gemm) {
+  if (SideEffect(clear) == CallEffectKind::kPure)
+    return false;
+  auto reads = [&](size_t i) {
+    return ExprUsesStorage(
+        clear, NormalizeToBufferRegion(gemm->args[i])->buffer.get());
+  };
+  if (!GemmPyHasFinalOut(gemm))
+    return reads(2);
+  const PrimExpr &write = gemm->args[kGemmPyArgWriteFinalOut];
+  return (!is_one(write) && reads(2)) ||
+         (!is_zero(write) && reads(kGemmPyArgFinalOut));
+}
+
 bool CallReadsStorage(const CallNode *call, const BufferNode *buffer,
                       bool ignore_gemm_a) {
   auto arg_reads = [&](size_t index) {
@@ -899,8 +966,19 @@ bool CallReadsStorage(const CallNode *call, const BufferNode *buffer,
     }
     return ExprUsesStorage(arg, buffer);
   };
-  auto trailing_args_read = [&](size_t start) {
+  auto trailing_args_read = [&](size_t start, std::optional<size_t> write_arg =
+                                                  std::nullopt) {
     for (size_t i = start; i < call->args.size(); ++i) {
+      if (write_arg == i) {
+        auto region = NormalizeToBufferRegion(call->args[i]);
+        for (const Range &range : region->region) {
+          if (ExprUsesStorage(range->min, buffer) ||
+              ExprUsesStorage(range->extent, buffer)) {
+            return true;
+          }
+        }
+        continue;
+      }
       if (arg_reads(i))
         return true;
     }
@@ -924,6 +1002,8 @@ bool CallReadsStorage(const CallNode *call, const BufferNode *buffer,
     // args[9] for both frontends; a dynamic value is conservatively a read.
     if (arg_reads(2) && (call->args.size() <= 9 || !is_one(call->args[9])))
       return true;
+    if (GemmPyHasFinalOut(call))
+      return trailing_args_read(3, kGemmPyArgFinalOut);
     return trailing_args_read(3);
   }
 
@@ -1135,11 +1215,14 @@ private:
         continue;
       }
       ICHECK(core_id_ && !allocations_.empty());
+      // Keep both stripes under one guard when the predicate needs a
+      // snapshot. The staged path lets the regular GEMM expansion bind it.
+      bool twice = twice_ && !ClearReadsOutput(gemm->args[9], gemm);
       int peers = ncols;
       Array<Range> compact = MakeCompactRegion(src->region);
       Array<Range> gathered = compact;
       gathered.Set(0, Range::FromMinExtent(0, compact[0]->extent * peers));
-      if (twice_)
+      if (twice)
         gathered = CollectiveAsramRegion(compact, peers);
       std::string name =
           info->a_dist->name + "_put_" + std::to_string(next_id_++);
@@ -1147,7 +1230,7 @@ private:
                                           kSunmmioScopeRSRAM, name + "_send");
       Buffer receive = MakeCompactBufferLike(
           src->buffer, gathered,
-          twice_ ? kSunmmioScopeASRAM : kSunmmioScopeRSRAM, name + "_gather");
+          twice ? kSunmmioScopeASRAM : kSunmmioScopeRSRAM, name + "_gather");
       allocations_.back().push_back(send);
       allocations_.back().push_back(receive);
 
@@ -1164,13 +1247,13 @@ private:
           Call(DataType::Handle(), AllgatherOp::Get(),
                {send_read, receive_write, IntImm(DataType::Int(32), 0),
                 IntImm(DataType::Int(32), -1),
-                IntImm(DataType::Int(32), twice_ ? -1 : 0), core_id_.value()},
+                IntImm(DataType::Int(32), twice ? -1 : 0), core_id_.value()},
                {}));
 
       arith::Analyzer slot_analyzer;
       PrimExpr source_col = slot_analyzer.Simplify(
           floormod(put->src_core, IntImm(DataType::Int(32), ncols)));
-      if (twice_) {
+      if (twice) {
         ICHECK_EQ(buffer_uses_[info->a_dist.get()], 2)
             << "Two-communication guarded Put requires an A buffer used "
                "only by its writer and GEMM; use the default staged strategy";
@@ -1185,10 +1268,9 @@ private:
         out.push_back(Evaluate(ReissueWriter(AsEvaluatedCall(gather),
                                              AsEvaluatedCall(gather)->args,
                                              cfg_.asram_bank_stripe_bytes)));
-        out.push_back(IfThenElse(
-            guard->condition,
-            Evaluate(CloneGemmCallWithAccOffset(
-                first.get(), ComputeAccOffsetBytes(target_, info->c_dtype)))));
+        out.push_back(IfThenElse(guard->condition,
+                                 Evaluate(CloneGemmCallForSecondStripe(
+                                     first.get(), target_, info->c_dtype))));
         ++i;
         continue;
       }
@@ -1448,7 +1530,7 @@ private:
 // If every gemm in `consumers` is a consecutive run of siblings within one
 // SeqStmt, return them in program order; otherwise std::nullopt.
 //
-// Adjacency is the whole groupability test. In the grouped emit
+// In the grouped emit
 // [G1..Gn, W', G1'..Gn'] each gemm pair touches only its own C accumulator
 // (pass-1 / pass-2 write disjoint stripe rows), so nothing between the
 // pairs observes a half-formed C. Requiring the gemms to be strictly
@@ -1469,6 +1551,19 @@ FindGroupableRun(const Stmt &body,
     for (int i = 0; i < static_cast<int>(seq->seq.size()); ++i) {
       const CallNode *call = AsEvaluatedCall(seq->seq[i]);
       if (call != nullptr && consumers.count(call)) {
+        // The ordinary group rule assumes each GEMM only updates its C
+        // stripes. Keep conditional stores and predicates ordered with
+        // respect to other GEMMs until their independence can be established.
+        const PrimExpr &clear = call->args[9];
+        if (GemmPyHasFinalOut(call) ||
+            (SideEffect(clear) > CallEffectKind::kPure &&
+             std::any_of(consumers.begin(), consumers.end(),
+                         [&](const CallNode *other) {
+                           return ClearReadsOutput(clear, other);
+                         }))) {
+          conflict = true;
+          return;
+        }
         hits.emplace_back(i, call);
       }
     }
@@ -1504,6 +1599,7 @@ struct ReissueSource {
   Buffer shadow;
   Array<Range> shadow_range;
   bool gathered = false;
+  Layout layout;
 };
 
 // Share the same staging decision across every consumer of a writer.
@@ -1538,7 +1634,7 @@ ReissueSource AnalyzeReissueSource(
         auto shadow =
             MakeCompactBufferLike(dst->buffer, storage, kSunmmioScopeRSRAM,
                                   a_dist_name + "_gathered");
-        return {false, shadow, region, true};
+        return {false, shadow, region, true, Layout()};
       }
     }
   }
@@ -1550,6 +1646,19 @@ ReissueSource AnalyzeReissueSource(
         MakeCompactBufferLike(src->buffer, src->region, kSunmmioScopeRSRAM,
                               a_dist_name + "_legalize_stage");
     r.shadow_range = MakeCompactRegion(src->region);
+    auto source_layout = paths.source_layouts.find(writer);
+    ICHECK(source_layout != paths.source_layouts.end())
+        << "LegalizeSunmmioGemm: missing source layout for replay snapshot of "
+        << src->buffer->name;
+    // This is a fresh allocation with region-sized logical extents, not an
+    // alias of the parent. Preserve layout structure and dtype-specific
+    // storage semantics while recomputing strides for the compact snapshot.
+    auto layout = DeriveLayoutLikeForDType(source_layout->second,
+                                           r.shadow->shape, r.shadow->dtype);
+    ICHECK(layout.defined())
+        << "LegalizeSunmmioGemm: cannot derive replay snapshot layout for "
+        << src->buffer->name;
+    r.layout = layout.value();
   }
   return r;
 }
@@ -1614,6 +1723,7 @@ Action MakeReissueAction(const GemmReachingDef &g, const CallNode *writer,
   entry.shadow_buffer = src.shadow;
   entry.shadow_range = src.shadow_range;
   entry.gathered_shadow = src.gathered;
+  entry.shadow_layout = src.layout;
   return entry;
 }
 
@@ -1924,8 +2034,11 @@ public:
       if (e.kind == ActionKind::ReissueFromShadow &&
           added_shadows.insert(e.shadow_buffer.get()).second) {
         shadows_by_a_dist_[e.a_dist.get()].push_back(e.shadow_buffer);
-        if (e.gathered_shadow)
-          gathered_shadows_.insert(e.shadow_buffer.get());
+        auto layout = e.gathered_shadow
+                          ? sunmmio::MakeZZ(e.shadow_buffer->shape, {Integer(0), Integer(1)},
+                               GetSunmmioLayoutBlockShape(target_, e.shadow_buffer->dtype))
+                          : e.shadow_layout;
+        shadow_layouts_.Set(e.shadow_buffer, layout);
       }
       if (e.restore_after_loop != nullptr) {
         auto &restores = loop_restores_[e.restore_after_loop];
@@ -1950,7 +2063,7 @@ private:
   // A_dist → one snapshot per reaching writer with a contested source.
   // All snapshots belong to the Block that owns the reused A_dist.
   std::unordered_map<const BufferNode *, Array<Buffer>> shadows_by_a_dist_;
-  std::unordered_set<const BufferNode *> gathered_shadows_;
+  Map<Buffer, Layout> shadow_layouts_;
   std::unordered_map<const ForNode *, std::vector<const Action *>>
       loop_restores_;
 
@@ -1970,19 +2083,15 @@ private:
     if (to_add.empty())
       return block;
     Array<Buffer> alloc_buffers = block->alloc_buffers;
+    for (const Buffer &b : to_add)
+      alloc_buffers.push_back(b);
+    block.CopyOnWrite()->alloc_buffers = std::move(alloc_buffers);
     Map<Buffer, Layout> layouts;
     if (auto existing = block->annotations.Get(attr::kLayoutMap))
       layouts = Downcast<Map<Buffer, Layout>>(existing.value());
-    for (const Buffer &b : to_add) {
-      alloc_buffers.push_back(b);
-      if (gathered_shadows_.count(b.get()))
-        layouts.Set(
-            b, sunmmio::MakeZZ(b->shape, {Integer(0), Integer(1)},
-                               GetSunmmioLayoutBlockShape(target_, b->dtype)));
-    }
-    block.CopyOnWrite()->alloc_buffers = std::move(alloc_buffers);
-    if (!layouts.empty())
-      block.CopyOnWrite()->annotations.Set(attr::kLayoutMap, layouts);
+    for (const Buffer &shadow : to_add)
+      layouts.Set(shadow, shadow_layouts_[shadow]);
+    block.CopyOnWrite()->annotations.Set(attr::kLayoutMap, layouts);
     return block;
   }
 
@@ -2090,20 +2199,29 @@ private:
       out->push_back(Evaluate(CloneWriterFromShadow(entry, /*offset=*/0)));
     }
 
-    // pass-1: the original gemm, untouched.
-    out->push_back(orig_gemm);
-
-    // restage A_dist to stripe-1.
-    if (entry.kind == ActionKind::ReissueFromShadow) {
-      out->push_back(Evaluate(CloneWriterFromShadow(entry, /*offset=*/stripe)));
-    } else {
-      // InPlace and ReissueFromSource re-issue the writer with the offset.
-      out->push_back(Evaluate(CloneWriter(entry.writer, /*offset=*/stripe)));
+    // Bind a conflicting load once, at the original call site. Both
+    // stripes must use the same scalar even if the first updates its source.
+    const PrimExpr &clear = entry.gemm->args[9];
+    const bool snapshot = ClearReadsOutput(clear, entry.gemm);
+    Var saved;
+    Stmt first = orig_gemm;
+    if (snapshot) {
+      saved = Var("gemm_clear", clear.dtype());
+      first = Evaluate(CloneGemmCallWithClearAccum(entry.gemm, saved));
     }
 
-    // pass-2: cloned gemm carrying accOffsetByte.
-    int acc_off = ComputeAccOffsetBytes(target_, entry.c_dtype);
-    out->push_back(Evaluate(CloneGemmCallWithAccOffset(entry.gemm, acc_off)));
+    Stmt restage = Evaluate(entry.kind == ActionKind::ReissueFromShadow
+                                ? CloneWriterFromShadow(entry, stripe)
+                                : CloneWriter(entry.writer, stripe));
+    Stmt second = Evaluate(CloneGemmCallForSecondStripe(
+        AsEvaluatedCall(first), target_, entry.c_dtype));
+    if (snapshot) {
+      out->push_back(LetStmt(saved, clear, SeqStmt({first, restage, second})));
+    } else {
+      out->push_back(first);
+      out->push_back(restage);
+      out->push_back(second);
+    }
 
     if (entry.restore_after) {
       EmitStripeZeroRestore(entry, out);
@@ -2136,8 +2254,8 @@ private:
       const CallNode *g = entry.group_gemms[j];
       auto info = GetBf16AsramGemmInfo(g, cfg_);
       ICHECK(info.has_value());
-      int acc_off = ComputeAccOffsetBytes(target_, info->c_dtype);
-      out->push_back(Evaluate(CloneGemmCallWithAccOffset(g, acc_off)));
+      out->push_back(
+          Evaluate(CloneGemmCallForSecondStripe(g, target_, info->c_dtype)));
     }
     if (entry.restore_after) {
       EmitStripeZeroRestore(entry, out);
@@ -2208,7 +2326,9 @@ PrimFunc Run(PrimFunc f, bool twice) {
   SunmmioTileProcessorConfig cfg =
       GetSunmmioTileProcessorConfig(target.value());
 
-  Stmt body = f->body;
+  // Drop disabled writes and validate active output regions before grouping
+  // GEMMs and forming physical tile views.
+  Stmt body = CanonicalizeFinalOut()(f->body);
   auto original_gemms = Bf16AsramOperandFlow::Analyze(body, cfg);
   if (!original_gemms.empty()) {
     // Select the reaching A/B broadcasts before guarded Put expansion marks
@@ -2270,7 +2390,7 @@ PrimFunc Run(PrimFunc f, bool twice) {
   for (const auto &reader : all_gemm_readers) {
     interesting.insert(reader.gemm);
   }
-  ScopePathCollector path_collector(interesting);
+  ScopePathCollector path_collector(interesting, f);
   path_collector.Run(fp->body);
 
   // Phase 3: per-gemm action plan.

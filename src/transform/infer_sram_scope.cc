@@ -19,8 +19,8 @@
 
 #include "../layout/utils.h"
 #include "../op/builtin.h"
-#include "../op/comm.h"
 #include "../op/copy.h"
+#include "../op/gemm_py.h"
 #include "../op/parallel.h"
 #include "../op/region.h"
 #include "../op/utils.h"
@@ -90,11 +90,31 @@ public:
     InferSramScopePass substituter(&analyzer, target.value());
     auto *fptr = f.CopyOnWrite();
 
+    // An operand or view can precede the GEMM naming it as final_out.
+    // Index the allocation without claiming a bank for a dead writeback.
+    PostOrderVisit(fptr->body, [&](const ObjectRef &node) {
+      const auto *call = node.as<CallNode>();
+      if (call && GemmPyHasFinalOut(call)) {
+        Buffer out =
+            NormalizeToBufferRegion(call->args[kGemmPyArgFinalOut])->buffer;
+        if (out.scope() == "shared" || out.scope() == "shared.dyn") {
+          substituter.final_outputs_.Set(out->data, out);
+        }
+      }
+    });
+
     // Phase 1 collects buffer usage info and initial scope decisions from the
-    // original IR without rewriting it.
+    // original IR and removes statically disabled GEMM writebacks.
     substituter.phase_ = Phase::kCollectInfo;
     fptr->body = substituter.VisitStmt(f->body);
 
+    // A gathered panel used in different operand banks needs readable
+    // storage. Stage each use from the live panel, including after partial
+    // or conditional gathers, instead of replaying a prior copy.
+    for (const Buffer &panel : substituter.gather_destinations_) {
+      if (substituter.conflicting_operands_.count(panel->data))
+        substituter.copy_source_buffers_.insert(panel);
+    }
     substituter.PinCopySourcesToRsram();
     substituter.InferUnspecifiedBuffer();
 
@@ -115,6 +135,23 @@ public:
   }
 
 private:
+  Stmt VisitStmt(const Stmt &stmt) final {
+    // A write in a branch or a possibly empty loop need not reach a later
+    // GEMM. A syntactically complete copy alone does not prove that it does.
+    if (InInfoCollectionPhase() && !final_outputs_.empty() &&
+        !conditional_write_) {
+      const auto *block = stmt.as<BlockRealizeNode>();
+      if (stmt.as<IfThenElseNode>() || stmt.as<WhileNode>() ||
+          stmt.as<ForNode>() || (block && !is_one(block->predicate))) {
+        conditional_write_ = true;
+        Stmt result = IRMutatorWithAnalyzer::VisitStmt(stmt);
+        conditional_write_ = false;
+        return result;
+      }
+    }
+    return IRMutatorWithAnalyzer::VisitStmt(stmt);
+  }
+
   Stmt VisitStmt_(const LetStmtNode *op) final {
     if (IsMXFieldHandle(op->value) || HasMXShapePlaceholder(op->value)) {
       // Scope inference revisits the body while replacing allocation handles.
@@ -298,7 +335,9 @@ private:
 
     std::unordered_map<const VarNode *, Buffer> remapped_buffers_by_var;
     for (const auto &it : buffer_remap_) {
-      if (original_alloc_buffers_.count(it.first)) {
+      // Views of a final output share the original allocation.
+      if (original_alloc_buffers_.count(it.first) ||
+          final_outputs_.count(it.first->data)) {
         continue;
       }
       remapped_buffers_by_var[it.second->data.get()] = it.second;
@@ -339,6 +378,19 @@ private:
     if ((buffer.scope() == "shared") || (buffer.scope() == "shared.dyn")) {
       if (!buffer_remap_.count(buffer)) {
         buffer_remap_.Set(buffer, RemapBufferScope(buffer, expected_scope));
+      }
+      bool conflict = buffer_remap_[buffer].scope() != expected_scope;
+      if (conflict) {
+        conflicting_operands_.insert(buffer->data);
+      }
+      // Changing operand banks must stage from the live value. The recorded
+      // copy source can have been overwritten or belong to a later copy.
+      // Without a preceding copy to this exact view, the writer may be
+      // missing or hidden behind an alias.
+      if (auto out = final_outputs_.Get(buffer->data);
+          out && (conflict || !buffer.same_as(out.value()) ||
+                  !buffer_source_map_.count(buffer))) {
+        PinFinalOutputToRsram(buffer);
       }
       return;
     }
@@ -407,13 +459,40 @@ private:
         {operand_key, MakeRegionExpr(transfer_buffer, transfer_region, 1)});
   }
 
-  void CollectGemmScopes(const CallNode *call) {
+  Stmt CollectGemmScopes(const EvaluateNode *stmt, const CallNode *call) {
     CollectOperandScope(NormalizeToBufferRegion(call->args[0]),
                         kSunmmioScopeASRAM);
     CollectOperandScope(NormalizeToBufferRegion(call->args[1]),
                         kSunmmioScopeWSRAM);
-    CollectOperandScope(NormalizeToBufferRegion(call->args[2]),
-                        kSunmmioScopeRSRAM);
+    BufferRegion c_region = NormalizeToBufferRegion(call->args[2]);
+    CollectOperandScope(c_region, kSunmmioScopeRSRAM);
+    if (GemmPyHasFinalOut(call)) {
+      BufferRegion out_region =
+          NormalizeToBufferRegion(call->args[kGemmPyArgFinalOut]);
+      // The frontend defers comparisons involving mesh symbols. Check the
+      // resolved logical regions before SRAM layouts can pad their extents.
+      auto extent = [&](const Range &range) {
+        return analyzer_->Simplify(range->extent);
+      };
+      auto c_shape = c_region->region.Map(extent);
+      auto out_shape = out_region->region.Map(extent);
+      ICHECK(std::equal(c_shape.begin(), c_shape.end(), out_shape.begin(),
+                        out_shape.end(),
+                        [&](const PrimExpr &lhs, const PrimExpr &rhs) {
+                          return analyzer_->CanProveEqual(lhs, rhs);
+                        }))
+          << "T.gemm final_out shape must match C: C=" << c_shape
+          << ", final_out=" << out_shape;
+      if (auto ordinary = FoldDisabledGemmFinalOut(call, analyzer_)) {
+        return Evaluate(ordinary.value(), stmt->span);
+      }
+      CollectOperandScope(out_region, kSunmmioScopeRSRAM);
+      const Buffer &buffer = out_region->buffer;
+      if (buffer.scope() == "shared" || buffer.scope() == "shared.dyn") {
+        PinFinalOutputToRsram(buffer);
+      }
+    }
+    return tvm::ffi::GetRef<Stmt>(stmt);
   }
 
   Stmt ResolveGemmConflicts(const CallNode *call) {
@@ -435,18 +514,18 @@ private:
       return Evaluate(tvm::ffi::GetRef<Call>(call));
     }
 
-    ICHECK_EQ(call->args.size(), 19U) << "GEMM should have 19 parameters.";
-    Array<PrimExpr> new_gemm_args;
-    new_gemm_args.push_back(new_args.count("A") ? new_args.at("A")
-                                                : call->args[0]);
-    new_gemm_args.push_back(new_args.count("B") ? new_args.at("B")
-                                                : call->args[1]);
-    new_gemm_args.push_back(new_args.count("C") ? new_args.at("C")
-                                                : call->args[2]);
-    for (size_t i = 3; i < call->args.size(); ++i) {
-      new_gemm_args.push_back(call->args[i]);
+    Array<PrimExpr> new_gemm_args = call->args;
+    if (new_args.count("A")) {
+      new_gemm_args.Set(0, new_args.at("A"));
     }
-    seq.push_back(Evaluate(Call(DataType::Handle(), call->op, new_gemm_args)));
+    if (new_args.count("B")) {
+      new_gemm_args.Set(1, new_args.at("B"));
+    }
+    if (new_args.count("C")) {
+      new_gemm_args.Set(2, new_args.at("C"));
+    }
+    seq.push_back(Evaluate(
+        Call(call->dtype, call->op, new_gemm_args, call->annotations)));
     return SeqStmt::Flatten(seq);
   }
 
@@ -481,8 +560,7 @@ private:
       if (const auto *call = op->value.as<CallNode>()) {
         if (call->op.same_as(Op::Get("tl.tileop.gemm")) ||
             call->op.same_as(Op::Get("tl.tileop.gemm_py"))) {
-          CollectGemmScopes(call);
-          return tvm::ffi::GetRef<Stmt>(op);
+          return CollectGemmScopes(op, call);
         }
       }
     }
@@ -513,6 +591,9 @@ private:
     if (InInfoCollectionPhase()) {
       auto buffer = load->buffer;
       if ((buffer.scope() == "shared") || (buffer.scope() == "shared.dyn")) {
+        if (final_outputs_.count(buffer->data)) {
+          PinFinalOutputToRsram(buffer);
+        }
         if (buffer_remap_.count(buffer)) {
           if (buffer_remap_[buffer].scope() != kSunmmioScopeRSRAM) {
             LOG(FATAL) << "Invalid scope " << buffer_remap_[buffer].scope()
@@ -568,6 +649,9 @@ private:
       // Phase 2 (ResolveGemmConflicts).
       auto buffer = store->buffer;
       if ((buffer.scope() == "shared") || (buffer.scope() == "shared.dyn")) {
+        if (final_outputs_.count(buffer->data)) {
+          PinFinalOutputToRsram(buffer);
+        }
         if (buffer_remap_.count(buffer)) {
           // Already bound: RSRAM is consistent; ASRAM/WSRAM means a GEMM
           // operand use was collected first, i.e. the consuming GEMM
@@ -603,30 +687,61 @@ private:
     return store;
   }
 
+  // BF16 ASRAM legalization replays a single writer for the second stripe.
+  // A full, unconditional overwrite replaces the previous definition.
+  // Otherwise preserve the assembled value in RSRAM.
+  bool CanReplayFinalOutputCopy(const CopyNode *copy) const {
+    if (conditional_write_) {
+      return false;
+    }
+    const auto &shape = copy->dst->shape;
+    return std::equal(copy->dst_range.begin(), copy->dst_range.end(),
+                      shape.begin(), shape.end(),
+                      [&](const Range &range, const PrimExpr &extent) {
+                        return analyzer_->CanProveEqual(range->min, 0) &&
+                               analyzer_->CanProveEqual(range->extent, extent);
+                      });
+  }
+
   PrimExpr VisitExpr_(const CallNode *op) final {
     if (InInfoCollectionPhase()) {
-      if (op->op.same_as(AllgatherOp::Get())) {
-        // The destination region describes a write. Its address marker must
-        // not be diagnosed as a scalar read of an explicit A/W panel.
+      if (op->op.same_as(Op::Get("tl.tileop.comm_allgather"))) {
+        // The destination is an address descriptor, not an on-chip load.
+        // Keep real source reads and descriptor-index reads checked normally.
         VisitExpr(op->args[0]);
         BufferRegion dst = NormalizeToBufferRegion(op->args[1]);
+        bool forward_from_dst = Downcast<IntImm>(op->args[2])->value == 2;
+        if (forward_from_dst) {
+          ICHECK(dst->buffer.scope() != kSunmmioScopeASRAM &&
+                 dst->buffer.scope() != kSunmmioScopeWSRAM)
+              << "Full-mesh AllGather forwards data from the destination; "
+                 "gather into RSRAM before copying to a GEMM operand";
+        }
         if (dst->buffer.scope() == "shared" ||
             dst->buffer.scope() == "shared.dyn") {
+          gather_destinations_.insert(dst->buffer);
+          if (forward_from_dst || final_outputs_.count(dst->buffer->data)) {
+            copy_source_buffers_.insert(dst->buffer);
+          }
           buffers_to_infer.insert(dst->buffer);
         }
-        for (const auto &range : dst->region) {
+        for (const Range &range : dst->region) {
           VisitExpr(range->min);
           VisitExpr(range->extent);
         }
-        for (size_t i = 2; i < op->args.size(); ++i) {
+        for (size_t i = 2; i < op->args.size(); ++i)
           VisitExpr(op->args[i]);
-        }
-        return ffi::GetRef<Call>(op);
+        return tvm::ffi::GetRef<Call>(op);
       }
       auto tile_op = ParseOperator(tvm::ffi::GetRef<Call>(op));
       if (auto *copy = tile_op.as<CopyNode>()) {
         if (copy->dst.defined() && copy->src.defined() &&
             copy->dst.scope() != "global") {
+          if (auto out = final_outputs_.Get(copy->dst->data);
+              out && (!copy->dst.same_as(out.value()) ||
+                      !CanReplayFinalOutputCopy(copy))) {
+            PinFinalOutputToRsram(copy->dst);
+          }
           buffer_source_map_[copy->dst] =
               BufferSourceInfo{copy->src, copy->src_range, copy->dst_range};
         }
@@ -671,6 +786,36 @@ private:
                   buffer->offset_factor, buffer->buffer_type);
   }
 
+  void PinFinalOutputToRsram(const Buffer &buffer) {
+    const Var &data = buffer->data;
+    if (!buffer_remap_.count(buffer)) {
+      buffer_remap_.Set(buffer, RemapBufferScope(buffer, kSunmmioScopeRSRAM));
+    }
+    const Var &mapped = var_remap_.at(data);
+    const auto *ptr_type =
+        TVM_TYPE_AS(mapped->type_annotation, PointerTypeNode);
+    if (ptr_type->storage_scope == kSunmmioScopeRSRAM) {
+      return;
+    }
+    Var rsram(data->name_hint,
+              PointerType(ptr_type->element_type, kSunmmioScopeRSRAM));
+    // Earlier GEMM operands may already have a bank-specific remap.
+    // Give every view of this allocation the same RSRAM pointer.
+    var_remap_.Set(data, rsram);
+
+    Array<Buffer> aliases;
+    for (const auto &[original, replacement] : buffer_remap_) {
+      if (original->data.same_as(data)) {
+        aliases.push_back(original);
+      }
+    }
+    for (const Buffer &alias : aliases) {
+      Buffer replacement = buffer_remap_.at(alias);
+      replacement.CopyOnWrite()->data = rsram;
+      buffer_remap_.Set(alias, replacement);
+    }
+  }
+
   bool FeedsGemmOperand(const Buffer &buffer) const {
     for (const auto &[dst, info] : buffer_source_map_) {
       if (info.src_buffer->data.same_as(buffer->data) &&
@@ -683,6 +828,16 @@ private:
 
   void PinCopySourcesToRsram() {
     for (const Buffer &buffer : copy_source_buffers_) {
+      // A copy may read a view even when the writeback was folded.
+      if (auto out = final_outputs_.Get(buffer->data)) {
+        PinFinalOutputToRsram(out.value());
+        if (!buffer_remap_.count(buffer)) {
+          Buffer replacement = buffer;
+          replacement.CopyOnWrite()->data = var_remap_.at(buffer->data);
+          buffer_remap_.Set(buffer, replacement);
+        }
+        continue;
+      }
       if (buffer.scope() == kSunmmioScopeRSRAM)
         continue;
       bool inferred_scope =
@@ -720,7 +875,12 @@ private:
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       copy_source_buffers_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> gemm_operand_vars_;
+  Map<Var, Buffer> final_outputs_;
+  bool conditional_write_ = false;
 
+  std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
+      gather_destinations_;
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> conflicting_operands_;
   std::set<Buffer> buffers_to_infer;
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       original_alloc_buffers_;

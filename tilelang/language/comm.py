@@ -1008,8 +1008,10 @@ def put(
     On Sunmmio, dynamic routes require ``src_core == cid`` and a bijective
     destination mapping over the active cores. Every route must be a single
     row or column hop, and all routes in one call must use the same direction.
-    An explicit ``if`` is supported only when its condition depends on ``cid``
-    and compile-time constants and is uniform within each permutation cycle.
+    Each hop synchronizes all cores in its physical row or column. Control
+    flow around a put must be uniform within every line used by the route.
+    For a dynamic route, an explicit ``if`` must also be resolvable from
+    ``cid`` and compile-time constants.
     Dynamic puts inside ``for`` or ``while`` loops are rejected. ``T.where``
     and non-trivial block predicates are unsupported by the Sunmmio frontend.
     """
@@ -1063,6 +1065,14 @@ def all_gather(
     -------
     tir.Call
         The TIR intrinsic call handle for `tl.tileop.comm_allgather`.
+
+    Notes
+    -----
+    On SunMMIO, a horizontal gather can write an ASRAM panel directly and a
+    vertical gather can write a WSRAM panel directly. A full-mesh gather
+    forwards from its destination in the second phase and requires readable
+    storage. Gather into RSRAM before copying to an explicit operand bank.
+
     Examples
     --------
     >>> all_gather(A_local, C_local, direction="horizontal")
