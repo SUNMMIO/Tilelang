@@ -11,6 +11,7 @@ from tilelang.layout import CuteLayout, make_aligned_row_major, make_mx_row_majo
 from tilelang.utils import target as target_utils
 
 from testing.python.sunmmio.common.codegen_validation import (
+    codegen_sunmmio_suvm_mlir,
     lower_sunmmio_kernel_to_device_tir,
     validate_sunmmio_codegen_with_npuir_opt,
     validate_suvm_mlir_with_npuir_opt,
@@ -1110,6 +1111,32 @@ def test_mx_copy_pipeline_keeps_dma_dependencies(tmp_path, dtype, mode):
     assert "suvm.copy_async" in source
     assert "suvm.sync" in source
     validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
+@target("Sunmmio")
+def _mesh_local_row_panel():
+    shape = (32, 320 * T.mesh_nrows())
+
+    @T.prim_func
+    def main(
+        X: T.MeshTensor(shape, T.placement.replicated(), "bfloat16", layout=make_zz_layout(shape)),
+        Y: T.MeshTensor(shape, T.placement.replicated(), "bfloat16", layout=make_zz_layout(shape)),
+    ):
+        with T.Kernel(T.mesh_ncores()) as core:
+            tile = T.alloc_shared((32, 320), "bfloat16", scope="shared.rsram")
+            start = core // T.mesh_ncols() * 320
+            T.copy(X[0:32, start : start + 320], tile)
+            T.copy(tile, Y[0:32, 0:320])
+
+    return main
+
+
+def test_core_row_panel_exact_partition(tmp_path):
+    kernel = lower_sunmmio_kernel_to_device_tir(_mesh_local_row_panel())
+    src = codegen_sunmmio_suvm_mlir(kernel)
+    assert "suvm.get_core_id" in src
+    assert "suvm.copy_async" in src
+    validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each",))
 
 
 if __name__ == "__main__":
