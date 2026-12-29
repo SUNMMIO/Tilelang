@@ -301,8 +301,9 @@ Stmt ReduceOpNode::MakeSunmmioTileReduce(const LowerArgs &T,
 
   ReduceTileViewPlan plan = PlanReduceTileViews(
       this->srcRegion_, this->dstRegion_, this->dim,
-      {opt_tv_src, opt_tv_dst, allow_tiled_reduction}, T.layout_map,
-      GetSunmmioTileProcessorConfig(T.target), analyzer);
+      {opt_tv_src, opt_tv_dst, allow_tiled_reduction,
+       T.match_reduction_producer},
+      T.layout_map, GetSunmmioTileProcessorConfig(T.target), analyzer);
 
   TileView tv_src = plan.src_tileview;
   TileView tv_dst = plan.dst_tileview;

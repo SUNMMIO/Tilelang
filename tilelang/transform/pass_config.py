@@ -140,6 +140,14 @@ class PassConfigKey(str, Enum):
     TL_SUNMMIO_PIPELINE_MODE = "tl.sunmmio_pipeline_mode"
     """Select Sunmmio pipeline implementation. Accepts: "greedy", "ilp". Default: "greedy"."""
 
+    TL_SUNMMIO_MATCH_REDUCTION_TILES = "tl.sunmmio_match_reduction_tiles"
+    """Try to match a full-block T.Tiles producer with its row reduction.
+
+    This option defaults to False. Only a direct full-region producer with
+    an explicit physical block tile can request a larger group of independent
+    rows. Manual TileViews, reduction strip width and tail handling are preserved.
+    """
+
     TL_SUNMMIO_DELEGATE_TILE_WAITS = "tl.sunmmio_delegate_tile_waits"
     """Let SUVM place eligible Vector and RSRAM waits for ordinary tile accesses.
 

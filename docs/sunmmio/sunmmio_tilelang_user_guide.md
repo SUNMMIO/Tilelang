@@ -886,6 +886,12 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 When the loop body contains accumulation, reduction, or cross-iteration dependencies, do not set `parallel` to `True`.
 `unroll` does not request fast math and does not guarantee that the final backend will unroll the loop. Downstream optimization may preserve, change, or ignore the hint, so the optimized LLVM IR and final ELF can remain unchanged. Treat it as a kernel tuning parameter and validate correctness, code size, register/stack use, and cycles for the selected workload.
 
+#### Matching row reductions to producer tiles
+
+Set `pass_configs={"tl.sunmmio_match_reduction_tiles": True}` to let a row reduction reuse the row grouping of an immediately preceding `T.Tiles` loop with an explicit full-block `tile_size`. This option defaults to `False`. The producer must write the entire two-dimensional input region unconditionally. The reduction must clear its accumulator and reduce the last axis.
+
+The planner checks both layouts, alignment and tail constraints. It preserves manual TileViews, the reduction width and the order of accumulation. Compare both settings with the same input and loop hints. A larger group of independent rows can reduce temporary accesses or increase register pressure. Retune the loop hints separately for each setting.
+
 #### Experimental communication barriers
 
 Use `pass_configs={"tl.sunmmio_mesh_barriers": "whole"}` to request a single static mesh barrier for uniform full-line transfers. The default `"lines"` preserves the original participants. The compiler keeps the data routes and link waits unchanged. If the cores can take different paths, it keeps the original barrier groups. Waiting for the entire mesh can slow independent rows or columns.

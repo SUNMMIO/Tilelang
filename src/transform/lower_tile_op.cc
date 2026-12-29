@@ -18,9 +18,12 @@
 #include "../op/gemm.h"
 #include "../op/gemm_sp.h"
 #include "../op/operator.h"
+#include "../op/reduce.h"
 #include "../op/utils.h"
+#include "../target/sunmmio_utils.h"
 #include "../target/utils.h"
 #include "../tileview/tileview.h"
+#include "common/attr.h"
 #include "common/remap_buffer_rewriter.h"
 
 #include "arith/ir_mutator_with_analyzer.h"
@@ -112,6 +115,42 @@ private:
   Map<Buffer, Layout> layout_remap_;
 };
 
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_match_reduction_tiles", Bool);
+
+// Use the producer's requested block only for its direct consumer. Keep manual
+// views and layout legality in PlanReduceTileViews. Reusing an earlier buffer
+// name or finding the same extent in a different branch is insufficient.
+static bool WritesReductionInput(const For &outer, const ReduceOpNode *reduce,
+                                 const Target &target,
+                                 arith::Analyzer *analyzer) {
+  if (!reduce || !reduce->clear || reduce->dim != 1 ||
+      reduce->srcRegion_->region.size() != 2)
+    return false;
+  auto shape =
+      Downcast<Array<PrimExpr>>(outer->annotations.at(attr::tile_tile_size));
+  const auto *inner = outer->body.as<ForNode>();
+  const auto config = GetSunmmioTileProcessorConfig(target);
+  if (shape.size() != 2 || !inner ||
+      !analyzer->CanProveEqual(shape[0], Integer(config.block_height)) ||
+      !analyzer->CanProveEqual(shape[1], Integer(config.block_width)))
+    return false;
+  Stmt body = inner->body;
+  while (const auto *let = body.as<LetStmtNode>())
+    body = let->body;
+  const auto *store = body.as<BufferStoreNode>();
+  if (!store || store->predicate.defined() ||
+      !store->buffer->data.same_as(reduce->src->data) ||
+      store->indices.size() != 2 ||
+      !store->indices[0].same_as(outer->loop_var) ||
+      !store->indices[1].same_as(inner->loop_var))
+    return false;
+  const auto &region = reduce->srcRegion_->region;
+  return is_zero(outer->min) && is_zero(inner->min) &&
+         is_zero(region[0]->min) && is_zero(region[1]->min) &&
+         analyzer->CanProveEqual(outer->extent, region[0]->extent) &&
+         analyzer->CanProveEqual(inner->extent, region[1]->extent);
+}
+
 class LowerTileOpPass : arith::IRMutatorWithAnalyzer {
 public:
   static PrimFunc Substitute(PrimFunc f) {
@@ -133,6 +172,10 @@ public:
     substituter.target_ = target.value();
     dist_transform::BindRankIdAccessBounds(f, &analyzer);
     if (TargetIsSunmmio(target.value())) {
+      substituter.match_reductions_ =
+          tvm::transform::PassContext::Current()
+              ->GetConfig<Bool>("tl.sunmmio_match_reduction_tiles", Bool(false))
+              .value();
       if (auto layouts = f->GetAttr<Map<Buffer, Layout>>(attr::kLayoutMap))
         substituter.layout_map_ = layouts.value();
       if (auto layouts =
@@ -836,6 +879,19 @@ private:
     return load;
   }
 
+  Stmt VisitStmt_(const SeqStmtNode *op) final {
+    if (match_reductions_) {
+      for (size_t i = 1; i < op->seq.size(); ++i) {
+        const auto *prev = op->seq[i - 1].as<ForNode>();
+        const auto *next = op->seq[i].as<EvaluateNode>();
+        if (prev && next && prev->annotations.count(attr::kTileDomain) &&
+            prev->annotations.count(attr::tile_tile_size))
+          producers_.emplace(next, tvm::ffi::GetRef<For>(prev));
+      }
+    }
+    return IRMutatorWithAnalyzer::VisitStmt_(op);
+  }
+
   Stmt VisitStmt_(const BufferStoreNode *op) final {
     auto store = Downcast<BufferStore>(IRMutatorWithAnalyzer::VisitStmt_(op));
     auto buffer = store->buffer;
@@ -978,10 +1034,15 @@ private:
       let_var_to_expr.Set(var, expr);
     }
 
+    auto producer = producers_.find(op);
+    bool match =
+        producer != producers_.end() &&
+        WritesReductionInput(producer->second, tile_op.as<ReduceOpNode>(),
+                             target_, analyzer_);
     auto lowered = tile_op->Lower(
         LowerArgs{target_, thread_bounds, thread_var_->var, block_var_,
                   callback, layout_map_, buffer_remap_, let_var_to_expr,
-                  global_layout_map_, tileview_map_, register_scratch},
+                  global_layout_map_, tileview_map_, register_scratch, match},
         analyzer_);
     return IRMutatorWithAnalyzer::VisitStmt(lowered);
   }
@@ -1188,6 +1249,8 @@ private:
   Map<Buffer, Buffer> buffer_remap_;
   Map<Buffer, Layout> global_layout_map_;
   Map<Var, TileView> tileview_map_;
+  bool match_reductions_{false};
+  std::unordered_map<const EvaluateNode *, For> producers_;
   // This is a workaround for cpu backend,
   // we need to define a thread_var for the serial loop.
   IterVar thread_var_ = IterVar(Range::FromMinExtent(0, 1), Var("v_thread"),

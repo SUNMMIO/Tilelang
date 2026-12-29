@@ -873,6 +873,12 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 当循环体中存在累加、归约或跨迭代依赖时，不要把 `parallel` 设为 `True`。
 `unroll` 不会启用 fast-math，也不保证最终后端一定展开循环。后续优化可以保留、修改或忽略该提示，因此优化后的 LLVM IR 和最终 ELF 可能完全不变。应把它作为 kernel 调优参数，并针对目标 workload 检查正确性、代码尺寸、寄存器/栈使用量和 cycle 数。
 
+#### 让行归约匹配上游循环的分块
+
+通过 `pass_configs={"tl.sunmmio_match_reduction_tiles": True}`，可以让行归约尝试沿用紧邻的上一个 `T.Tiles` 循环的行分组。该选项默认关闭。上游循环需要显式指定完整物理块的 `tile_size`，并无条件写满二维输入区域。归约沿最后一维进行，且需要清空累加器。
+
+规划器会检查输入和输出布局、对齐及尾块条件，保留手动指定的 TileView、归约宽度和累加顺序。一次处理更多行可能减少临时读写，也可能增加寄存器压力。建议先固定输入和循环提示对比开关效果，再分别调优两种配置下的循环提示。
+
 #### 实验性通信屏障优化
 
 通过 `pass_configs={"tl.sunmmio_mesh_barriers": "whole"}` 请求静态全核屏障。默认值 `"lines"` 保留原分组。只有能证明所有核按相同顺序参与整行或整列通信时，编译器才会复用一个全核屏障。数据路由和各链路的完成等待保持不变。全核屏障可能让独立的行或列互相等待。

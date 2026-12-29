@@ -469,7 +469,40 @@ PlanReduceTileViews(const BufferRegion &src_region,
         return a.execution_domain_axes < b.execution_domain_axes;
       });
 
-  const ReduceTileCandidate &best = compatible_candidates.front();
+  ReduceTileCandidate best = compatible_candidates.front();
+  // A narrow projected result can require a read/modify/write of a whole
+  // RSRAM sector. When reducing a long row, try grouping independent rows
+  // within one physical block. Retain the selected K strip and order, so the
+  // floating-point reduction tree is unchanged. Explicit TileViews win.
+  const int height = tile_processor_config.block_height;
+  const int width = tile_processor_config.block_width;
+  if (hints.match_producer && hints.allow_tiled_reduction &&
+      !hints.src_tileview.defined() && !hints.dst_tileview.defined() &&
+      src_rank == 2 && dst_rank == 1 && reduce_dim == 1 &&
+      best.reduce_tile_axis == 1 && best.reduce_tile_extent == width &&
+      K_static > width && K_static % width == 0 && rsram_alignment > 0 &&
+      dst_region->buffer.scope() == kSunmmioScopeRSRAM &&
+      best.dst_tileview->TileDim() == 1 && !has_aligned_result(best) &&
+      CanProveDivisible(analyzer, source_domain[0], height) &&
+      CanProveDivisible(analyzer, dst_region->region[0]->min, height)) {
+    // Layout feasibility, source offsets and destination projection are
+    // checked just as for ordinary candidates. Do not enlarge tail blocks.
+    for (const auto &candidate : EnumerateInferredCandidates(
+             src_region, dst_region, source_domain, dst_domain,
+             src_dim_to_dst_dim, reduce_dim, layout_map, tile_processor_config,
+             analyzer, TileExtentPolicy::kLayoutBounded)) {
+      if (candidate.reduce_tile_axis == best.reduce_tile_axis &&
+          candidate.reduce_tile_extent == best.reduce_tile_extent &&
+          candidate.dst_tile_elems == height &&
+          candidate.dst_tileview->TileDim() == 1 &&
+          has_aligned_result(candidate) &&
+          IsLegalProjectedDstTileView(dst_region, candidate, layout_map,
+                                      tile_processor_config, analyzer)) {
+        best = candidate;
+        break;
+      }
+    }
+  }
   return {source_domain,      best.src_tileview,
           best.dst_tileview,  best.execution_domain_axes,
           src_dim_to_dst_dim, best.reduce_tile_axis};
