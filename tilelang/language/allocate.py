@@ -66,6 +66,10 @@ def alloc_shared(
         bank (str, optional): Select the physical ping or pong bank for an
             explicit SunMMIO ASRAM/WSRAM allocation. For a pipeline-versioned
             buffer, this selects the bank used by logical iteration zero.
+            Greedy repeats the bank sequence every pipeline cycle. With
+            three stages and a single writer, a ping anchor gives ping,
+            pong, ping, then ping again at the start of the next cycle.
+            A panel accessed outside its owning loop keeps a single slot.
 
     Returns:
         T.Buffer: A TVM buffer object allocated in shared memory
