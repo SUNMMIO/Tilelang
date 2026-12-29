@@ -172,19 +172,54 @@ def dram_slice_kernel(submitted, overlap, dynamic=False, world_size: int = 2):
     return main
 
 
+def _check_dram_source_reuse(kernel, tmp_path, submitted, expect_overlap, **kwargs):
+    if expect_overlap and not submitted:
+        with pytest.raises(tvm.error.InternalError, match="source is modified"):
+            generate(kernel, tmp_path, submitted=submitted, **kwargs)
+        return
+    result, source = generate(kernel, tmp_path, submitted=submitted, **kwargs)
+    tir = result.device_mod.script()
+    assert (tir.index("T.dist_wait_send()") < tir.index("T.dma_copy")) == expect_overlap
+    assert (source.index("suvm.dist.flush") < source.index("suvm.copy_async")) == expect_overlap
+
+
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
 @pytest.mark.parametrize("submitted", [False, True], ids=["queued", "submitted"])
 @pytest.mark.parametrize("overlap", [False, True], ids=["disjoint", "overlap"])
 def test_compact_dram_slices(tmp_path, submitted, overlap, dynamic):
-    opts = dict(submitted=submitted, overlap=overlap, dynamic=dynamic)
-    if overlap and not submitted:
-        with pytest.raises(tvm.error.InternalError, match="source is modified"):
-            generate(dram_slice_kernel, tmp_path, **opts)
-        return
-    result, source = generate(dram_slice_kernel, tmp_path, **opts)
-    tir = result.device_mod.script()
-    assert (tir.index("T.dist_wait_send()") < tir.index("T.dma_copy")) == overlap
-    assert (source.index("suvm.dist.flush") < source.index("suvm.copy_async")) == overlap
+    _check_dram_source_reuse(dram_slice_kernel, tmp_path, submitted, overlap, overlap=overlap, dynamic=dynamic)
+
+
+@tilelang.jit(target="sunmmio")
+def dynamic_matrix_kernel(row, col, submitted, world_size: int = 2):
+    m = T.dynamic("m")
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor((m, 64), T.placement.replicated(), T.float32),
+        B: T.MeshTensor((32, 32), T.placement.replicated(), T.float32),
+        rank: T.dist.RankId,
+    ):
+        with T.Kernel():
+            T.assume(m >= 64)
+            ready = T.dist.signal()
+            scratch = T.alloc_shared((32, 32), T.float32)
+            T.fill(scratch, T.float32(23))
+            T.dist.put(A[:32, :32], B, (rank + 1) % world_size, signal=ready)
+            if submitted:
+                T.dist.submit()
+            T.copy(scratch, A[row : row + 32, col : col + 32])
+            if not submitted:
+                T.dist.submit()
+            T.dist.wait_signal(ready)
+
+    return main
+
+
+@pytest.mark.parametrize("submitted", [False, True], ids=["queued", "submitted"])
+@pytest.mark.parametrize("row,col", [(32, 0), (0, 32), (0, 0)], ids=["next-row", "next-column", "same-tile"])
+def test_dynamic_matrix_send_source(tmp_path, row, col, submitted):
+    _check_dram_source_reuse(dynamic_matrix_kernel, tmp_path, submitted, row == col == 0, row=row, col=col)
 
 
 @tilelang.jit(target="sunmmio")

@@ -249,8 +249,13 @@ bool HasInjectiveSunmmioLayout(const Layout &layout) {
       !modes[0].as<IntImmNode>())
     return is_one(cute->GetModeStride()[0]);
   std::vector<int64_t> shape, strides;
-  for (const auto &extent : modes)
-    shape.push_back(GetStaticIntValue(extent));
+  for (const auto &extent : modes) {
+    // Prove separation for the largest possible runtime extent. For the
+    // highest-stride mode this only affects the int64 span check. A dynamic
+    // inner mode must still fit entirely below the next stride.
+    shape.push_back(GetStaticIntValue(
+        extent.as<IntImmNode>() ? extent : tvm::max_value(extent.dtype())));
+  }
   for (const auto &stride : cute->GetModeStride())
     strides.push_back(GetStaticIntValue(stride));
   return HasDisjointModes(shape, strides);

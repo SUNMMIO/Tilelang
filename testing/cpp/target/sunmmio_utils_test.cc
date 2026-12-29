@@ -153,6 +153,20 @@ TEST(SunmmioStoreRegionTest, LayoutProofUsesCoveredModeSpan) {
       HasInjectiveSunmmioLayout(CuteLayout({5, 32}, {5, 64}, {32, 1}, {1, 1})));
 }
 
+TEST(SunmmioStoreRegionTest, DynamicTileRowsMustCoverInnerSpan) {
+  tir::Var rows("rows"), stride("stride");
+  auto layout = [&](PrimExpr step) {
+    return CuteLayout({rows * 32, 64}, {32, rows, 32, 2}, {32, step, 1, 1024},
+                      {2, 2});
+  };
+  EXPECT_TRUE(HasInjectiveSunmmioLayout(layout(2048)));
+  EXPECT_TRUE(HasInjectiveSunmmioLayout(layout(2176)));
+  EXPECT_FALSE(HasInjectiveSunmmioLayout(layout(1920)));
+  EXPECT_FALSE(HasInjectiveSunmmioLayout(layout(stride)));
+  EXPECT_FALSE(HasInjectiveSunmmioLayout(
+      layout(IntImm(DataType::Int(64), int64_t{1} << 34))));
+}
+
 TEST(SunmmioStoreRegionTest, DynamicVectorRequiresKnownUnitStride) {
   tir::Var n("n"), stride("stride");
   auto vector = [&](PrimExpr step) {
