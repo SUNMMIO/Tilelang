@@ -413,7 +413,7 @@ private:
 };
 
 // Each MeshTensor parameter describes a separate per-core DRAM allocation.
-// A small contiguous rank-1 shard needs a complete 1 KiB physical carrier,
+// A small contiguous vector shard needs a complete 1 KiB physical carrier,
 // even when its global layout was explicitly compact row-major. Apply this
 // after mesh specialization, without changing logical shape or valid indices.
 PrimFunc PadSmallDramShards(PrimFunc func) {
@@ -423,7 +423,9 @@ PrimFunc PadSmallDramShards(PrimFunc func) {
   auto tensor_meta = meta_opt.value();
   bool changed = false;
   for (const auto &[param, buffer] : func->buffer_map) {
-    if (buffer.scope() != "global" || buffer->shape.size() != 1 ||
+    const size_t rank = buffer->shape.size();
+    const bool column = rank == 2 && is_one(buffer->shape[1]);
+    if (buffer.scope() != "global" || (rank != 1 && !column) ||
         sunmmio::IsMXDType(buffer->dtype) || buffer->dtype.bits() % 8 != 0 ||
         !is_zero(buffer->elem_offset) || !tensor_meta.count(buffer->name))
       continue;
@@ -433,10 +435,14 @@ PrimFunc PadSmallDramShards(PrimFunc func) {
     auto entry = entry_opt.value();
     auto obj = entry.Get("sharded_layout");
     const auto *layout = obj ? obj.value().as<CuteLayoutNode>() : nullptr;
-    if (!layout || layout->GetModeShape().size() != 1 ||
-        layout->GetDimLevels().size() != 1 ||
+    if (!layout || layout->GetModeShape().size() != rank ||
+        layout->GetDimLevels().size() != rank ||
         layout->GetDimLevels()[0].IntValue() != 1 ||
         !is_one(layout->GetModeStride()[0]))
+      continue;
+    if (column && (layout->GetDimLevels()[1].IntValue() != 1 ||
+                   !is_one(layout->GetModeShape()[1]) ||
+                   !is_one(layout->GetModeStride()[1])))
       continue;
     const auto *logical = buffer->shape[0].as<IntImmNode>();
     const auto *covered = layout->GetModeShape()[0].as<IntImmNode>();
@@ -444,8 +450,16 @@ PrimFunc PadSmallDramShards(PrimFunc func) {
     if (!logical || !covered || logical->value <= 0 ||
         logical->value >= carrier_elems || covered->value >= carrier_elems)
       continue;
-    entry.Set("sharded_layout",
-              sunmmio::MakeAlignedRowMajor(buffer->shape, buffer->dtype, 1024));
+    if (column) {
+      // A compact [N, 1] is one contiguous vector. Its allocation rounds up
+      // once, not once per row. Only widen physical coverage along axis 0.
+      entry.Set("sharded_layout",
+                CuteLayout(buffer->shape, {I32Imm(carrier_elems), I32Imm(1)},
+                           {I32Imm(1), I32Imm(1)}, {Integer(1), Integer(1)}));
+    } else {
+      entry.Set("sharded_layout", sunmmio::MakeAlignedRowMajor(
+                                      buffer->shape, buffer->dtype, 1024));
+    }
     if (auto explicit_layout = entry.Get("layout_explicit");
         explicit_layout &&
         !is_zero(Downcast<PrimExpr>(explicit_layout.value()))) {

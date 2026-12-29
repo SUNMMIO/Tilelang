@@ -217,3 +217,23 @@ def test_small_reduction_output_device(dtype, axis, tmp_path):
         actual = np.fromfile(tmp_path / "outputs" / f"arg{idx}" / f"core{core}.dat", np.float32)
         # Cancellation has the same small RDU error in the pre-fix padded control.
         np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-5)
+
+
+def test_compact_column_uses_one_carrier_for_the_whole_shard(tmp_path):
+    shape = (1024, 1)
+    layout = make_row_major(shape)
+    placement = T.placement.row_shard(0)
+
+    @T.prim_func
+    def column(
+        x: T.MeshTensor((256,), T.placement.replicated(), T.bfloat16),
+        y: T.MeshTensor(shape, placement, T.bfloat16, layout=layout),
+    ):
+        with T.Kernel(T.mesh_ncores()):
+            tmp = T.alloc_shared((256,), T.bfloat16, scope="shared.rsram")
+            T.copy(x, tmp)
+            T.copy(tmp, y[0:256, 0:1])
+
+    _, layouts = infer(column)
+    assert layouts["y"] == (256, 512)
+    validate_sunmmio_codegen_with_npuir_opt(column, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
