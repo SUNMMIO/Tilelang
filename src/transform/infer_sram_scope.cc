@@ -16,6 +16,9 @@
 #include <memory>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "../layout/utils.h"
 #include "../op/builtin.h"
@@ -173,10 +176,10 @@ private:
   class LocalBufferUseCollector : public StmtExprVisitor {
   public:
     /** @brief Collect buffers referenced directly in the current block body. */
-    static std::unordered_set<const VarNode *> Collect(const Stmt &stmt) {
+    static std::vector<const VarNode *> Collect(const Stmt &stmt) {
       LocalBufferUseCollector collector;
       collector.VisitStmt(stmt);
-      return collector.used_buffer_vars_;
+      return std::move(collector.used_buffer_vars_);
     }
 
   private:
@@ -186,27 +189,35 @@ private:
     }
 
     void VisitStmt_(const BufferStoreNode *op) final {
-      used_buffer_vars_.insert(op->buffer->data.get());
+      Remember(op->buffer->data.get());
       StmtExprVisitor::VisitStmt_(op);
     }
 
     void VisitExpr_(const BufferLoadNode *op) final {
-      used_buffer_vars_.insert(op->buffer->data.get());
+      Remember(op->buffer->data.get());
       StmtExprVisitor::VisitExpr_(op);
     }
 
-    void VisitExpr_(const VarNode *op) final { used_buffer_vars_.insert(op); }
+    void VisitExpr_(const VarNode *op) final { Remember(op); }
 
     void VisitExpr_(const CallNode *op) final {
       if (op->op.same_as(RegionOp::Get())) {
         BufferRegion region =
             NormalizeToBufferRegion(tvm::ffi::GetRef<Call>(op));
-        used_buffer_vars_.insert(region->buffer->data.get());
+        Remember(region->buffer->data.get());
       }
       StmtExprVisitor::VisitExpr_(op);
     }
 
-    std::unordered_set<const VarNode *> used_buffer_vars_;
+    // Allocation order determines the SUVM bank layout. Pointer hashes may
+    // test membership, but must not choose the order of staging buffers.
+    void Remember(const VarNode *var) {
+      if (seen_.insert(var).second)
+        used_buffer_vars_.push_back(var);
+    }
+
+    std::unordered_set<const VarNode *> seen_;
+    std::vector<const VarNode *> used_buffer_vars_;
   };
 
   bool InInfoCollectionPhase() const { return phase_ == Phase::kCollectInfo; }
@@ -343,7 +354,7 @@ private:
       remapped_buffers_by_var[it.second->data.get()] = it.second;
     }
 
-    std::unordered_set<const VarNode *> used_buffer_vars =
+    const auto used_buffer_vars =
         LocalBufferUseCollector::Collect((*block_ptr)->body);
     for (const VarNode *buf_var : used_buffer_vars) {
       auto it = remapped_buffers_by_var.find(buf_var);

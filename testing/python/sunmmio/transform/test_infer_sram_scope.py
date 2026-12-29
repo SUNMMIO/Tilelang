@@ -1072,6 +1072,44 @@ def test_tilelang_insert_copy_uses_compact_region_shape(kernel):
             assert int(compact_region.args[3]) == 16
 
 
+def test_generated_buffers_follow_first_use_order():
+    """Two independent tile producers require distinct, ordered ASRAM staging."""
+
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), "bfloat16"), B: T.Tensor((32, 32), "bfloat16"), C: T.Tensor((32, 32), "float32")):
+        with T.Kernel(1, threads=128):
+            a = T.alloc_shared((32, 32), T.bfloat16)
+            first = T.alloc_shared((32, 32), T.bfloat16)
+            second = T.alloc_shared((32, 32), T.bfloat16)
+            w = T.alloc_shared((32, 32), T.bfloat16)
+            acc = T.alloc_shared((32, 32), T.float32)
+            T.copy(A, a)
+            T.copy(B, w)
+            for i, j in T.Tiles((32, 32)):
+                first[i, j] = a[i, j]
+                second[i, j] = a[i, j] + a[i, j]
+            T.gemm(second, w, acc, clear_accum=True)
+            T.gemm(first, w, acc)
+            T.copy(acc, C)
+
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        mod = tl.transform.InferSramScope()(mod)
+    func = mod["main"]
+    temporaries = []
+
+    def visit(node):
+        if isinstance(node, Block):
+            temporaries.extend(b.data for b in node.alloc_buffers if b.scope() == "shared.asram")
+
+    post_order_visit(func.body, visit)
+    gemms = extract_gemm_from_kernel(func)
+    assert len(temporaries) == len(gemms) == 2
+    for temporary, gemm in zip(temporaries, gemms):
+        assert temporary.same_as(gemm.args[0].args[0].buffer.data)
+
+
 def tile_store_feeds_gemm_a(M, N, K, block_M, block_N, block_K, dtype="float16", accum_dtype="float"):
     """A shared buffer written by a Tile-unit elementwise loop and then
     consumed as a GEMM A operand.
