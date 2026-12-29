@@ -3920,10 +3920,12 @@ private:
     } else if (!(kind.same_as(dma_copy()) ||
                  kind.same_as(sunmmio_layout_transform()) ||
                  kind.same_as(sunmmio_transpose()) ||
-                 kind.same_as(mma_sunmmio()) || kind.same_as(broadcast_()) ||
+                 kind.same_as(mma_sunmmio()) ||
                  kind.same_as(vector_core_in_tile_reduce()) ||
                  (kind.same_as(builtin::ret()) && at_exit_))) {
-      // Includes user barriers, dist protocols, loop jumps and early returns.
+      // broadcast_ (including a lowered put) emits a launch barrier before
+      // submit. SUVM only sees its memory effects at submit, too late to
+      // protect a receiver from a peer that has already crossed the barrier.
       protected_ = true;
     }
     for (const auto &arg : call->args)

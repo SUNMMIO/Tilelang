@@ -89,3 +89,53 @@ def test_topk_completion_is_not_delegated(tmp_path, in_tiles):
     tail = source.split("suvm.device_lib.topk", 1)[1]
     assert tail.index("suvm.sync vector,rsram") < tail.index("suvm.copy_async")
     validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--suvm-to-llvm-pipeline", "--verify-each"))
+
+
+@target("sunmmio")
+def _reuse_receive_buffer(put, inplace):
+    p = T.placement.replicated()
+    shape = (32, 32) if put else (32, 128)
+    layout = make_zz_layout(shape)
+
+    @T.prim_func
+    def main(
+        X: T.MeshTensor((32, 32), p, T.float32, layout=make_zz_layout((32, 32))),
+        A: T.MeshTensor(shape, p, T.float32, layout=layout),
+        Y: T.MeshTensor(shape, p, T.float32, layout=layout),
+        Z: T.MeshTensor(shape, p, T.float32, layout=layout),
+    ):
+        with T.Kernel() as cid:
+            x = T.alloc_shared((32, 32), T.float32, scope="shared.rsram")
+            z = T.alloc_shared(shape, T.float32, scope="shared.rsram")
+            y = z if inplace else T.alloc_shared(shape, T.float32, scope="shared.rsram")
+            T.copy(X, x)
+            T.copy(A, z)
+            for i, j in T.Tiles(shape, parallel=True):
+                y[i, j] = z[i, j] + T.float32(1)
+            if put:
+                T.comm.put(x, z, cid, (cid // 2) * 2 + 1 - cid % 2)
+            else:
+                T.comm.all_gather(x, z, direction="horizontal", axis=1)
+            T.copy(y, Y)
+            T.copy(z, Z)
+
+    return main
+
+
+@pytest.mark.parametrize("put", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("mode", ["lines", "batch"])
+def test_receiver_finishes_tile_access_before_multicast_launch(tmp_path, put, inplace, mode):
+    config = {"tl.sunmmio_delegate_tile_waits": True, "tl.sunmmio_mesh_barriers": mode}
+    _, mod = compile_test(
+        _reuse_receive_buffer(put, inplace), target=tvm.target.Target(SUNMMIO_TARGET_DESC), remove_header=True, pass_configs=config
+    )
+    result = validate_suvm_mlir_with_npuir_opt(
+        codegen_sunmmio_suvm_mlir(mod),
+        tmp_path,
+        opt_args=("--suvm-to-llvm-pipeline", "--verify-each", "--mlir-disable-threading", "--mlir-print-ir-after=suvm-insert-syncs"),
+    )
+    # A wait inserted just before submit cannot order remote writes on a peer.
+    launch = result.stderr[: result.stderr.index("suvm.mcast.submit")]
+    tile = launch.rindex("suvm.tile.store")
+    assert launch.index("suvm.sync vector,rsram", tile) < launch.index("suvm.barrier.arrive_and_wait", tile)
