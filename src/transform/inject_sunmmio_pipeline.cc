@@ -152,6 +152,7 @@ private:
       return;
     }
 
+    RecordBankVersionAxes(f, var_remap_, bank_peer_buffers_);
     for (const char *key :
          {attr::kSunmmioAllocPingPong, attr::kSunmmioAllocReuseGroup}) {
       auto values = f->GetAttr<Map<Var, String>>(key);

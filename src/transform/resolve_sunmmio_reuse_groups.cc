@@ -10,6 +10,7 @@
 #include <tvm/tir/transform.h>
 
 #include <map>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -18,8 +19,10 @@
 #include "../layout/cute_layout.h"
 #include "../op/builtin.h"
 #include "../op/comm.h"
+#include "../op/region.h"
 #include "../op/utils.h"
 #include "../target/sunmmio_utils.h"
+#include "common/sunmmio_alloc_metadata.h"
 
 namespace tvm::tl {
 namespace {
@@ -35,6 +38,14 @@ struct Group {
 struct Member {
   int group;
   Array<PrimExpr> shape;
+  bool versioned;
+
+  int64_t Slot(const PrimExpr &index) const {
+    auto slot = as_const_int(index);
+    ICHECK(slot && *slot >= 0 && *slot < *as_const_int(shape[0]))
+        << "reuse_group requires a known in-bounds pipeline slot";
+    return *slot;
+  }
 };
 using Members = std::unordered_map<const VarNode *, Member>;
 
@@ -83,7 +94,25 @@ public:
         mesh_(mesh) {}
 
 private:
-  using State = std::vector<const VarNode *>;
+  // Switching members invalidates every old slot: two layouts need not
+  // agree on the byte range of a given slot number.
+  struct Owner {
+    const VarNode *var{nullptr};
+    std::set<int64_t> filled;
+    bool Has(const VarNode *member, int64_t slot) const {
+      return var == member && filled.count(slot);
+    }
+    void SwitchTo(const VarNode *member) {
+      if (var != member) {
+        var = member;
+        filled.clear();
+      }
+    }
+    bool operator==(const Owner &other) const {
+      return var == other.var && filled == other.filled;
+    }
+  };
+  using State = std::vector<Owner>;
   const Members &members_;
   const std::vector<Group> &groups_;
   State owners_;
@@ -93,7 +122,8 @@ private:
 
   // Each core of an all-gather writes a different slice. Prove coverage
   // symbolically along the collective axis, including the participant masks.
-  bool FullGather(const CallNode *call, const BufferRegion &dst) {
+  bool FullGather(const CallNode *call, const BufferRegion &dst,
+                  size_t first_axis) {
     if (!core_.defined() || call->args.size() != kBroadcastArgCount + 1 ||
         !ParseSunmmioOdmaUnitExpr(call->args.back())) {
       return false;
@@ -115,7 +145,7 @@ private:
     PrimExpr lane =
         row ? floormod(core_, mesh_.ncol) : floordiv(core_, mesh_.ncol);
     int slices = 0;
-    for (size_t i = 0; i < dst->region.size(); ++i) {
+    for (size_t i = first_axis; i < dst->region.size(); ++i) {
       const auto &r = dst->region[i];
       const PrimExpr &size = dst->buffer->shape[i];
       if (is_zero(r->min) && analyzer_.CanProveEqual(r->extent, size))
@@ -141,9 +171,10 @@ private:
                  const Member &member) {
     if (!IsPanel(dst, member))
       return false;
+    size_t first_axis = member.versioned ? 1 : 0;
     if (call->op.same_as(broadcast_()))
-      return FullGather(call, dst);
-    for (size_t i = 0; i < dst->region.size(); ++i) {
+      return FullGather(call, dst, first_axis);
+    for (size_t i = first_axis; i < dst->region.size(); ++i) {
       const auto &r = dst->region[i];
       if (!is_zero(r->min) ||
           !analyzer_.CanProveEqual(r->extent, dst->buffer->shape[i]))
@@ -180,16 +211,21 @@ private:
       auto dst = NormalizeToBufferRegion(first->args[1]);
       const auto *var = dst->buffer->data.get();
       auto it = members_.find(var);
-      if (it == members_.end() || owners_[it->second.group] == var ||
-          it->second.shape.size() != 3 || !IsPanel(dst, it->second) ||
-          !is_one(dst->region[0]->extent)) {
+      if (it == members_.end() || !IsPanel(dst, it->second)) {
         VisitStmt(seq->seq[i]);
         continue;
       }
       const auto &member = it->second;
-      size_t batch = *as_const_int(member.shape[0]);
+      size_t axis = member.versioned ? 1 : 0;
       auto &owner = owners_[member.group];
-      owner = nullptr;
+      int64_t slot = member.versioned ? member.Slot(dst->region[0]->min) : 0;
+      if (owner.Has(var, slot) || member.shape.size() != axis + 3 ||
+          !is_one(dst->region[axis]->extent)) {
+        VisitStmt(seq->seq[i]);
+        continue;
+      }
+      size_t batch = *as_const_int(member.shape[axis]);
+      owner.SwitchTo(var);
       for (size_t b = 0; b < batch; ++b) {
         const auto *call = i + b < seq->seq.size() ? dma(i + b) : nullptr;
         ICHECK(call) << "reuse_group needs a full write before switching to "
@@ -197,17 +233,21 @@ private:
         auto slice = NormalizeToBufferRegion(call->args[1]);
         ICHECK(
             slice->buffer.same_as(dst->buffer) &&
-            is_const_int(slice->region[0]->min, b) &&
-            is_one(slice->region[0]->extent) &&
-            is_zero(slice->region[1]->min) && is_zero(slice->region[2]->min) &&
-            analyzer_.CanProveEqual(slice->region[1]->extent,
-                                    member.shape[1]) &&
-            analyzer_.CanProveEqual(slice->region[2]->extent, member.shape[2]))
+            (!member.versioned || (is_const_int(slice->region[0]->min, slot) &&
+                                   is_one(slice->region[0]->extent))) &&
+            is_const_int(slice->region[axis]->min, b) &&
+            is_one(slice->region[axis]->extent) &&
+            is_zero(slice->region[axis + 1]->min) &&
+            is_zero(slice->region[axis + 2]->min) &&
+            analyzer_.CanProveEqual(slice->region[axis + 1]->extent,
+                                    member.shape[axis + 1]) &&
+            analyzer_.CanProveEqual(slice->region[axis + 2]->extent,
+                                    member.shape[axis + 2]))
             << "reuse_group needs a full write before switching to "
             << var->name_hint;
         VisitTransferInputs(call, slice);
       }
-      owner = var;
+      owner.filled.insert(slot);
       i += batch - 1;
     }
   }
@@ -222,12 +262,32 @@ private:
       if (it != members_.end()) {
         VisitTransferInputs(call, dst);
         int id = it->second.group;
-        ICHECK(owners_[id] == var || FullWrite(call, dst, it->second))
+        auto &owner = owners_[id];
+        const auto &member = it->second;
+        if (member.versioned) {
+          ICHECK(IsPanel(dst, member) && is_one(dst->region[0]->extent))
+              << "reuse_group expects a single pipeline slot per access";
+        }
+        int64_t slot = member.versioned ? member.Slot(dst->region[0]->min) : 0;
+        ICHECK(owner.Has(var, slot) || FullWrite(call, dst, it->second))
             << "reuse_group '" << groups_[id].name << "' bank "
             << groups_[id].bank << " needs a full write before switching to "
             << var->name_hint;
-        owners_[id] = var;
+        owner.SwitchTo(var);
+        owner.filled.insert(slot);
         return;
+      }
+    }
+    // A region's carrier load identifies only its first slot. Reject a
+    // read spanning further slots whose contents have not been proven.
+    if (call->op.same_as(RegionOp::Get())) {
+      const auto *load = call->args[0].as<BufferLoadNode>();
+      if (load) {
+        auto it = members_.find(load->buffer->data.get());
+        if (it != members_.end() && it->second.versioned) {
+          ICHECK(is_one(call->args[2]))
+              << "reuse_group expects a single pipeline slot per access";
+        }
       }
     }
     StmtExprVisitor::VisitExpr_(call);
@@ -238,11 +298,18 @@ private:
     auto it = members_.find(var);
     if (it != members_.end()) {
       int id = it->second.group;
-      ICHECK(owners_[id] == var)
+      const auto &owner = owners_[id];
+      const auto &member = it->second;
+      ICHECK(!member.versioned ||
+             (op->indices.size() == member.shape.size() &&
+              is_zero(op->buffer->elem_offset) &&
+              StructuralEqual()(member.shape, op->buffer->shape)))
+          << "reuse_group requires a complete pipeline slot descriptor";
+      ICHECK(owner.Has(var, member.versioned ? member.Slot(op->indices[0]) : 0))
           << "reuse_group '" << groups_[id].name << "' bank "
           << groups_[id].bank << " read of " << var->name_hint
           << " without a full refill; current owner: "
-          << (owners_[id] ? owners_[id]->name_hint : String("unknown"));
+          << (owner.var ? owner.var->name_hint : String("unknown"));
     }
     StmtExprVisitor::VisitExpr_(op);
   }
@@ -271,9 +338,20 @@ private:
   }
 
   static State Join(State a, const State &b) {
-    for (size_t i = 0; i < a.size(); ++i)
-      if (a[i] != b[i])
-        a[i] = nullptr;
+    // A slot is definite only when both incoming paths filled it for the same
+    // member.
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (a[i].var != b[i].var) {
+        a[i] = {};
+        continue;
+      }
+      auto &slots = a[i].filled;
+      for (auto it = slots.begin(); it != slots.end();)
+        if (b[i].filled.count(*it))
+          ++it;
+        else
+          it = slots.erase(it);
+    }
     return a;
   }
 
@@ -360,7 +438,9 @@ public:
       if (added)
         groups_.push_back({name, phase});
       int id = pos->second;
-      const bool unique = members_.emplace(var, Member{id, op->extents}).second;
+      const bool versioned = op->annotations.count(kSunmmioBankVersionAxis);
+      const bool unique =
+          members_.emplace(var, Member{id, op->extents, versioned}).second;
       ICHECK(unique) << "reuse_group requires a unique allocation for "
                      << var->name_hint;
       Group &group = groups_[id];

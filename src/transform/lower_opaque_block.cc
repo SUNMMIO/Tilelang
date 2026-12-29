@@ -32,6 +32,7 @@
 
 #include "../op/builtin.h"
 #include "common/attr.h"
+#include "common/sunmmio_alloc_metadata.h"
 #include "tir/transforms/ir_utils.h"
 
 namespace tvm {
@@ -59,8 +60,12 @@ public:
             tl::attr::kSunmmioAllocReuseGroup)) {
       lower.alloc_reuse_groups_ = existing.value();
     }
+    if (auto axes = f->GetAttr<Map<Var, Integer>>(kSunmmioBankVersionAxis))
+      lower.bank_version_axes_ = axes.value();
     lower.storage_align_ = CollectStorageAlignAnnotation(fptr->body);
     fptr->body = lower(std::move(fptr->body));
+    if (!lower.bank_version_axes_.empty())
+      f = WithoutAttr(std::move(f), kSunmmioBankVersionAxis);
     if (!lower.local_var_init_map_.empty()) {
       f = WithAttr(std::move(f), tl::attr::kLocalVarInit,
                    lower.local_var_init_map_);
@@ -128,6 +133,8 @@ private:
             << "reuse_group requires explicit bank for " << buffer->name;
         allocate_annotations.Set(tl::attr::kSunmmioAllocReuseGroup,
                                  group.value());
+        if (auto axis = bank_version_axes_.Get(buffer->data))
+          allocate_annotations.Set(kSunmmioBankVersionAxis, axis.value());
       }
       body = Allocate(buffer->data, buffer->dtype, allocation_shape,
                       const_true(), std::move(body), allocate_annotations);
@@ -356,6 +363,7 @@ private:
   /*! \brief SunMMIO alloc ping-pong attrs collected from function attrs. */
   Map<Var, String> alloc_ping_pong_map_;
   Map<Var, String> alloc_reuse_groups_;
+  Map<Var, Integer> bank_version_axes_;
 
   /*! \brief SunMMIO reduction role transferred to Allocate annotations. */
   Map<Var, Integer> reduce_register_temp_role_map_;

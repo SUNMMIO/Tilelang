@@ -751,12 +751,16 @@ access, but cannot restore overwritten values. The planner checks full
 transfers and regular full-mesh all-gathers and rejects reads with no
 definite owner. Unit synchronization accounts for aliases in the group.
 
+A pipeline may allocate several slots in one bank. Each slot must be filled
+before its first read. Switching members invalidates all slots of the previous
+member because the two panels can have different physical strides.
+
 For a batched weight copy, consecutive whole-matrix DMAs in batch order
 count as one refill. All matrices must arrive before a read or another
 handoff. A single participant can also refill a panel with a full all-gather.
 
 When a two-pass BF16 GEMM reuses an activation gathered outside a loop
-with a dynamic trip count, the compiler keeps the gather at its original
+with a dynamic trip count (including a `while` loop), the compiler keeps the gather at its original
 site and replays local copies from RSRAM. Include the gathered matrix and
 one trailing ZZ block row in the RSRAM budget. The second copy starts one
 stripe into the matrix and transfers the same number of bytes as the first.

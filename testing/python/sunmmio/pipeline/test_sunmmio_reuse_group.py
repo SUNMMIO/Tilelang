@@ -174,7 +174,7 @@ def _gemm(a, w, out):
     )
 
 
-def _panels(body, *, bank="ping", group="w", shape=(64, 32), layout=None):
+def _panels(body, *, bank="ping", group="w", shape=(64, 32), layout=None, versioned=False):
     def buf(name, scope, dims=(32, 32)):
         return tir.decl_buffer(dims, "bfloat16", name=name, scope=scope)
 
@@ -188,6 +188,8 @@ def _panels(body, *, bank="ping", group="w", shape=(64, 32), layout=None):
         attrs = {BANK: phase}
         if label is not None:
             attrs[GROUP] = label
+        if panel is d and versioned:
+            attrs["tl.sunmmio_bank_version_axis"] = 0
         stmt = tir.Allocate(panel.data, panel.dtype, panel.shape, True, tir.DeclBuffer(panel, stmt), annotations=attrs)
     f = tir.PrimFunc([x.data, a.data, c.data], stmt).with_attr("tir.is_global_func", True)
     if layout is not None:
@@ -434,3 +436,59 @@ def test_single_participant_gather(vertical, partial, tmp_path):
         src = lower(main, target=target).kernel_source
     assert "suvm.reinterpret_cast" in src
     validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
+@pytest.mark.parametrize("mode", ["greedy", "ilp"])
+@pytest.mark.parametrize("stages", [2, 3, 4])
+def test_pipeline_slots_are_independent_of_batch(mode, stages, tmp_path):
+    p = T.placement.replicated()
+    tile = (32, 32)
+    weights = (256, 32)
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(tile, p, T.bfloat16, layout=make_zz_layout(tile)),
+        W: T.MeshTensor(weights, p, T.bfloat16, layout=make_zz_layout(weights)),
+        Y: T.MeshTensor(tile, p, T.float32, layout=make_zz_layout(tile)),
+    ):
+        with T.Kernel():
+            a = T.alloc_shared(tile, T.bfloat16, scope="shared.asram")
+            b = T.alloc_shared(tile, T.bfloat16, scope="shared.wsram", bank="ping", reuse_group="w")
+            d = T.alloc_shared(tile, T.bfloat16, scope="shared.wsram", bank="ping", reuse_group="w")
+            c = T.alloc_shared(tile, T.float32, scope="shared.rsram")
+            T.copy(A, a)
+            for i in T.Pipelined(8, num_stages=stages):
+                T.copy(W[i * 32, 0], b)
+                T.gemm(a, b, c, clear_accum=i == 0)
+            for j in T.Pipelined(8, num_stages=stages):
+                T.copy(W[j * 32, 0], d)
+                T.gemm(a, d, c)
+            T.copy(c, Y)
+
+    with tvm.transform.PassContext(config={"tl.sunmmio_pipeline_mode": mode}):
+        src = lower(main, target="sunmmio").kernel_source
+    assert src.count("suvm.reinterpret_cast ") == 4
+    validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
+@pytest.mark.parametrize("case", ["unfilled", "switch", "branch", "partial", "span"])
+def test_versioned_panel_requires_refill_of_each_read_slot(case):
+    def body(x, a, w, d, c):
+        def region(buf, mode, slot, rows=32, slots=1):
+            return tir.Call("handle", tvm.ir.Op.get("tl.tileop.region"), [tir.BufferLoad(buf, [slot, 0, 0]), mode, slots, rows, 32])
+
+        def fill(slot, rows=32):
+            return tir.Evaluate(tir.Call("handle", tvm.ir.Op.get("tl.dma_copy"), [region(x, 1, slot, rows), region(d, 2, slot, rows), 0]))
+
+        ops = [fill(0)]
+        if case == "switch":
+            ops.extend([fill(1), _copy(a, w), fill(0)])
+        elif case == "branch":
+            ops.append(tir.IfThenElse(tir.Var("flag", "bool"), fill(1), None))
+        elif case == "partial":
+            ops.append(fill(1, 16))
+        read = region(d, 1, 0, slots=2) if case == "span" else region(d, 1, 1)
+        return tir.SeqStmt([*ops, tir.Evaluate(read)])
+
+    with pytest.raises(tvm.error.InternalError, match="full refill|full write|single pipeline slot"):
+        _resolve(_panels(body, shape=(2, 32, 32), versioned=True))
