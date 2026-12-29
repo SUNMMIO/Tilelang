@@ -775,6 +775,12 @@ class TestDeriveLayoutLike:
         assert ms[1] == 8  # QM = 256/32
         assert ms[3] == 2  # QN = 64/32
 
+    @pytest.mark.parametrize("shape,shard", [((1024, 1), (256, 1)), ((256, 1, 32), (64, 1, 32)), ((64, 1, 1), (16, 1, 1))])
+    def test_derive_row_major_retains_minor_stride(self, shape, shard):
+        result = derive_layout_like(make_row_major(_imms(*shape)), _imms(*shard), None)
+        expected = make_row_major(_imms(*shard))
+        assert [int(x) for x in get_mode_stride(result)] == [int(x) for x in get_mode_stride(expected)]
+
     def test_derive_row_major(self):
         src = make_row_major(_imms(128, 64))
         dst = derive_layout_like(src, _imms(256, 32), None)
