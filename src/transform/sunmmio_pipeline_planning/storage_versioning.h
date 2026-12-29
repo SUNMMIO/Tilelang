@@ -63,7 +63,7 @@ public:
     PostOrderVisit(func->body, [&](const ObjectRef &node) {
       if (const auto *block = node.as<BlockNode>()) {
         for (const Buffer &buffer : block->alloc_buffers) {
-          if (IsOrdinaryRsram(buffer)) {
+          if (IsOrdinaryStorage(buffer)) {
             auto [it, inserted] =
                 allocations_.emplace(buffer->data.get(), buffer.get());
             if (!inserted && it->second != buffer.get()) {
@@ -77,7 +77,7 @@ public:
       } else if (const auto *allocate = node.as<AllocateNode>()) {
         const auto *pointer =
             allocate->buffer_var->type_annotation.as<PointerTypeNode>();
-        if (pointer && pointer->storage_scope == kSunmmioScopeRSRAM &&
+        if (pointer && IsSramScope(pointer->storage_scope) &&
             allocate->dtype.code() < DataType::kCustomBegin &&
             !mx_storage_.count(allocate->buffer_var.get())) {
           // The injectors remap Block allocations. A raw allocation still
@@ -119,9 +119,7 @@ public:
   }
 
   bool IsOrdinaryRsram(const Buffer &buffer) const {
-    return buffer.scope() == kSunmmioScopeRSRAM &&
-           buffer->dtype.code() < DataType::kCustomBegin &&
-           !mx_storage_.count(buffer->data.get());
+    return buffer.scope() == kSunmmioScopeRSRAM && IsOrdinaryStorage(buffer);
   }
 
   const PipelineStorageRoots &FixedStorage() const { return fixed_; }
@@ -134,7 +132,11 @@ public:
   Validate(const PipelineBufferRemaps &remaps) const {
     for (const auto &[loop, buffers] : remaps) {
       for (const Buffer &buffer : buffers) {
-        if (!IsOrdinaryRsram(buffer)) {
+        // ILP also remaps resident inputs, initialized in both banks before
+        // the loop. Their accesses do not select an iteration version.
+        if (!IsOrdinaryStorage(buffer) ||
+            (ilp_ && !IsOrdinaryRsram(buffer) &&
+             !ListsBuffer(loop, "versioned_buffers", buffer))) {
           continue;
         }
         const auto *data = buffer->data.get();
@@ -143,9 +145,9 @@ public:
             it->second.owner != loop || it->second.buffer != buffer.get() ||
             HasUnsupportedAlias(loop) ||
             !ScheduleContains(loop, it->second.commands) ||
-            !UsesBuffer(loop, buffer)) {
+            !ListsBuffer(loop, "used_buffers", buffer)) {
           return "cannot establish the command and iteration for versioned "
-                 "RSRAM buffer " +
+                 "SRAM buffer " +
                  std::string(buffer->name);
         }
       }
@@ -154,6 +156,21 @@ public:
   }
 
 private:
+  // Only accesses owned by the same pipeline get a physical version.
+  // An external reader would otherwise see the default ping slot, regardless
+  // of the last writer. Keep such panels on their original bank and include
+  // their hazards in the planners' single-slot dependencies.
+  static bool IsSramScope(const String &scope) {
+    return scope == kSunmmioScopeRSRAM || scope == kSunmmioScopeASRAM ||
+           scope == kSunmmioScopeWSRAM;
+  }
+
+  bool IsOrdinaryStorage(const Buffer &buffer) const {
+    return IsSramScope(buffer.scope()) &&
+           buffer->dtype.code() < DataType::kCustomBegin &&
+           !mx_storage_.count(buffer->data.get());
+  }
+
   struct StorageUse {
     const ForNode *owner{nullptr};
     const BufferNode *buffer{nullptr};
@@ -362,7 +379,7 @@ private:
   void Record(const Buffer &buffer, const Array<PrimExpr> &indices) {
     const auto *data = buffer->data.get();
     for (const auto *root : ResolveRoots(data)) {
-      if (!allocations_.count(root) && !IsOrdinaryRsram(buffer)) {
+      if (!allocations_.count(root) && !IsOrdinaryStorage(buffer)) {
         continue;
       }
       auto &entry = uses_[root];
@@ -405,8 +422,9 @@ private:
     }
   }
 
-  static bool UsesBuffer(const ForNode *loop, const Buffer &buffer) {
-    auto used = loop->annotations.Get("used_buffers");
+  static bool ListsBuffer(const ForNode *loop, const char *key,
+                          const Buffer &buffer) {
+    auto used = loop->annotations.Get(key);
     if (!used) {
       return false;
     }
