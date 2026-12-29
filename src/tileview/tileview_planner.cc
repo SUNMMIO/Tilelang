@@ -1036,6 +1036,7 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
 
   ExecutionTileRequest request{GetDefaultTileElements(tile_processor_config),
                                {}};
+  bool has_manual_view = false;
   const auto &annotations = scope_loops.front()->annotations;
   if (auto size = annotations.Get(attr::tile_tile_size)) {
     request.tile_size = Downcast<Array<PrimExpr>>(size.value());
@@ -1046,9 +1047,11 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
     // registers.
     for (const auto &access : accesses) {
       auto hint = manual_tileviews.find(access.buffer->data);
-      if (hint != manual_tileviews.end())
+      if (hint != manual_tileviews.end()) {
+        has_manual_view = true;
         request.max_elements = std::max(
             request.max_elements, TileElements(hint->second->TileShape()));
+      }
     }
   }
 
@@ -1079,11 +1082,22 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
         &warned_unsupported_bridge_buffers);
     if (!candidates)
       return std::nullopt;
-    for (auto mode : {AlignmentMode::kStrict, AlignmentMode::kRelaxed}) {
-      if (auto plan = TrySelectPlan(domain, *candidates, domain_rank, rank,
-                                    mode, request, axes.front()))
-        return plan;
-    }
+    auto select =
+        [&](const ExecutionTileRequest &limit) -> std::optional<TileViewPlan> {
+      for (auto mode : {AlignmentMode::kStrict, AlignmentMode::kRelaxed}) {
+        if (auto plan = TrySelectPlan(domain, *candidates, domain_rank, rank,
+                                      mode, limit, axes.front()))
+          return plan;
+      }
+      return std::nullopt;
+    };
+    if (auto plan = select(request))
+      return plan;
+    // A projected vector view can constrain a matrix height while the
+    // layout fixes its width. Retry the same legal candidates before
+    // dropping an axis. Explicit loop sizes never enter this path.
+    if (has_manual_view && rank == 2)
+      return select({std::numeric_limits<int64_t>::max(), {}});
     return std::nullopt;
   };
 
@@ -1110,6 +1124,10 @@ std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
 
   if (domain_rank > 1) {
     for (int axis = domain_rank - 1; axis >= 0; --axis) {
+      // A rank-one plan serializes every other axis with extent one.
+      if (!request.tile_size.empty() &&
+          GetStaticIntValue(request.tile_size[axis]) != request.max_elements)
+        continue;
       if (auto reduced =
               search({loop_vars[axis]}, {axis}, /*reduce_rank=*/true))
         return reduced;

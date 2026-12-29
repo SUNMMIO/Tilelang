@@ -34,6 +34,10 @@ beta software, minor releases may still contain explicitly documented compatibil
 
 ### Fixed
 
+- SunMMIO narrow matrix tiles pack rows for broadcasts in either direction.
+  Rank-reduced loops retain their vector axis after a logical axis swap.
+- Automatic tile selection honors projected vector TileViews that require
+  a matrix tile larger than the default budget.
 - SunMMIO tile planning checks ZZ block boundaries for offset accesses.
 - GEMM initialization preserves the accumulator clear when a loop bound reads
   mutable storage.
