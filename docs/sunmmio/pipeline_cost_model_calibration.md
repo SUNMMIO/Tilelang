@@ -74,6 +74,12 @@ broadcast_delay = 52 + ceil(bytes / 512)
 
 ### VectorCore
 
+The default `heuristic` estimator assigns two scoring units to `tir.exp`.
+The existing three-unit `tir.exp2` cost includes one multiply by ln(2) in
+the tile emitter. Both estimates visit the input expression and include its
+load cost. These scores are independent of the experimental per-chunk cycle
+values below. The calibrated profile already supports both calls.
+
 The experimental analyzer counted expression-tree operations and charged the
 following latency per 4096-bit vector chunk:
 
