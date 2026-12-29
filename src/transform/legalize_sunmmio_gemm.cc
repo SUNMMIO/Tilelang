@@ -336,8 +336,7 @@ class BatchReductionAccumulatorRewriter : public StmtExprMutator {
 //
 // MULTIPLE is absorbing under JOIN — once a buffer's reaching def becomes
 // MULTIPLE on any path, no further analysis can promote it back. This
-// property is what lets us iterate For-loop bodies exactly twice (see the
-// ForNode handling) instead of running to fixed point.
+// property lets us visit loop bodies twice (see VisitLoop).
 struct ReachingDef {
   enum class Kind { NONE, UNIQUE, MULTIPLE };
   Kind kind = Kind::NONE;
@@ -428,7 +427,7 @@ private:
   // reading these are skipped entirely.
   std::unordered_set<const BufferNode *> legalized_a_dists_;
 
-  // For each For body: two passes are equivalent to fixed-point because
+  // Two passes over a loop body are equivalent to fixed-point because
   // (1) the lattice (per-buffer: UNIQUE writer or MULTIPLE) is finite,
   // (2) MULTIPLE is absorbing under JOIN, and (3) body evaluation is
   // monotone — more polluted inputs produce more or equal pollution out.
@@ -439,12 +438,21 @@ private:
   // This argument breaks if a future change adds a non-absorbing lattice
   // value or a non-monotone analysis step. In that case, switch to a true
   // fixed-point loop here.
-  void VisitStmt_(const ForNode *op) final {
+  void VisitLoop(const Stmt &body, bool may_skip) {
     ReachingDefMap entry = state_;
-    VisitStmt(op->body);
-    ReachingDefMap after_iter1 = state_;
-    state_ = JoinMaps(entry, after_iter1);
-    VisitStmt(op->body);
+    VisitStmt(body);
+    state_ = JoinMaps(entry, state_);
+    VisitStmt(body);
+    if (may_skip)
+      state_ = JoinMaps(entry, state_);
+  }
+
+  void VisitStmt_(const ForNode *op) final {
+    VisitLoop(op->body, /*may_skip=*/false);
+  }
+
+  void VisitStmt_(const WhileNode *op) final {
+    VisitLoop(op->body, /*may_skip=*/true);
   }
 
   void VisitStmt_(const IfThenElseNode *op) final {
@@ -653,12 +661,13 @@ struct Action {
 class ScopePathCollector : public StmtVisitor {
 public:
   struct Scope {
-    enum class Kind { kLoop, kThen, kElse };
+    enum class Kind { kFor, kWhile, kThen, kElse };
     const Object *node;
     Kind kind;
 
-    const ForNode *AsLoop() const {
-      return kind == Kind::kLoop ? static_cast<const ForNode *>(node) : nullptr;
+    bool IsLoop() const { return kind == Kind::kFor || kind == Kind::kWhile; }
+    const ForNode *AsFor() const {
+      return kind == Kind::kFor ? static_cast<const ForNode *>(node) : nullptr;
     }
     bool operator==(const Scope &other) const {
       return node == other.node && kind == other.kind;
@@ -697,11 +706,17 @@ private:
   int conditional_depth_ = 0;
 
   void VisitStmt_(const ForNode *op) final {
-    current_path_.push_back({op, Scope::Kind::kLoop});
+    current_path_.push_back({op, Scope::Kind::kFor});
     loop_stack_.push_back(op);
     RecordBinding(op->loop_var);
     VisitStmt(op->body);
     loop_stack_.pop_back();
+    current_path_.pop_back();
+  }
+
+  void VisitStmt_(const WhileNode *op) final {
+    current_path_.push_back({op, Scope::Kind::kWhile});
+    VisitStmt(op->body);
     current_path_.pop_back();
   }
 
@@ -1617,8 +1632,9 @@ ReissueSource AnalyzeReissueSource(
       const auto &path = paths.paths.at(consumer);
       ICHECK(IsPathPrefix(origin, path));
       for (size_t i = origin.size(); i < path.size(); ++i) {
-        const auto *loop = path[i].AsLoop();
-        if (!loop || (as_const_int(loop->extent) && loop->HasTrivialStep()))
+        const auto *loop = path[i].AsFor();
+        if (!path[i].IsLoop() ||
+            (loop && as_const_int(loop->extent) && loop->HasTrivialStep()))
           continue;
         auto dst = NormalizeToBufferRegion(writer->args[1]);
         auto region = MakeCompactRegion(dst->region);
@@ -1752,7 +1768,7 @@ bool StmtCallPrecedes(const Stmt &body, const CallNode *first,
 bool SharesEnclosingLoop(const ScopePathCollector::Path &a,
                          const ScopePathCollector::Path &b) {
   for (const auto &scope : a) {
-    if (!scope.AsLoop())
+    if (!scope.IsLoop())
       continue;
     if (std::find(b.begin(), b.end(), scope) != b.end())
       return true;
@@ -1765,10 +1781,11 @@ FindOutermostExclusiveLoop(const ScopePathCollector::Path &gemm_path,
                            const ScopePathCollector::Path &reader_path) {
   for (size_t i = 0; i < gemm_path.size(); ++i) {
     const auto &scope = gemm_path[i];
-    if (const ForNode *loop = scope.AsLoop();
-        loop && std::find(reader_path.begin(), reader_path.end(), scope) ==
-                    reader_path.end()) {
-      return {loop, i};
+    if (scope.IsLoop() && std::find(reader_path.begin(), reader_path.end(),
+                                    scope) == reader_path.end()) {
+      // While loops can execute zero times. A null For keeps the restore
+      // inline.
+      return {scope.AsFor(), i};
     }
   }
   return {nullptr, 0};
@@ -1786,12 +1803,12 @@ bool RestoreCanMoveAfterLoop(const CallNode *writer,
   // uninitialized shadow). This includes inner loops when exiting an outer one.
   arith::Analyzer analyzer;
   for (size_t i = loop_depth; i < gemm_path.size(); ++i) {
-    const ForNode *loop = gemm_path[i].AsLoop();
+    const ForNode *loop = gemm_path[i].AsFor();
     if (!loop || !analyzer.CanProve(loop->extent > 0))
       return false;
   }
 
-  const auto *escaped_loop = gemm_path[loop_depth].AsLoop();
+  const auto *escaped_loop = gemm_path[loop_depth].AsFor();
   for (const PrimExpr &arg : writer->args) {
     if (UsesVar(arg, [&](const VarNode *var) {
           auto it = scopes.binding_loops.find(var);
@@ -1823,7 +1840,7 @@ BuildPlan(const Stmt &body, const std::vector<GemmReachingDef> &gemms,
           const ScopePathCollector &paths,
           const std::unordered_set<const BufferNode *> &externally_read_storage,
           const SunmmioTileProcessorConfig &cfg) {
-  // Dedup: the two-pass For traversal records loop gemms twice. Keep the
+  // Dedup: the two-pass loop traversal records loop gemms twice. Keep the
   // last (pass-2 = converged) reaching def per distinct gemm, in first-seen
   // (program) order.
   std::unordered_map<const CallNode *, GemmReachingDef> rd_of;
@@ -2034,10 +2051,12 @@ public:
       if (e.kind == ActionKind::ReissueFromShadow &&
           added_shadows.insert(e.shadow_buffer.get()).second) {
         shadows_by_a_dist_[e.a_dist.get()].push_back(e.shadow_buffer);
-        auto layout = e.gathered_shadow
-                          ? sunmmio::MakeZZ(e.shadow_buffer->shape, {Integer(0), Integer(1)},
-                               GetSunmmioLayoutBlockShape(target_, e.shadow_buffer->dtype))
-                          : e.shadow_layout;
+        Layout layout = e.shadow_layout;
+        if (e.gathered_shadow) {
+          layout = sunmmio::MakeZZ(
+              e.shadow_buffer->shape, {Integer(0), Integer(1)},
+              GetSunmmioLayoutBlockShape(target_, e.shadow_buffer->dtype));
+        }
         shadow_layouts_.Set(e.shadow_buffer, layout);
       }
       if (e.restore_after_loop != nullptr) {

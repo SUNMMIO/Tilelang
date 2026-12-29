@@ -2712,7 +2712,7 @@ def test_legalize_sunmmio_gemm_rejects_hoisted_collective_in_one_sided_branch():
         apply_pipeline_up_to_legalize_gemm(tvm.IRModule({"main": main}))
 
 
-def _dynamic_gather_loop(vary_rows=False, grouped=True, repeated=False):
+def _dynamic_gather_loop(vary_rows=False, grouped=True, repeated=False, use_while=False, uniform=False):
     from tilelang.layout import make_zz_layout
 
     p = T.placement.replicated()
@@ -2733,8 +2733,14 @@ def _dynamic_gather_loop(vary_rows=False, grouped=True, repeated=False):
             T.comm.all_gather(W, b, direction="vertical", axis=0)
             T.comm.all_gather(X, a, direction="horizontal", axis=-1)
             lane = bx // T.mesh_ncols() if vary_rows else bx
-            for i in T.serial(1 + lane % 2):
-                T.gemm(a, b, c, clear_accum=i == 0)
+            if use_while:
+                idx = T.alloc_var(T.int32, init=0)
+                while idx < (2 if uniform else 1 + lane % 2):
+                    T.gemm(a, b, c, clear_accum=idx == 0)
+                    idx = idx + 1
+            else:
+                for i in T.serial(1 + lane % 2):
+                    T.gemm(a, b, c, clear_accum=i == 0)
             if repeated:
                 T.gemm(a, b, c)
             T.copy(c, Y[0:32, 0:32])
@@ -2743,8 +2749,9 @@ def _dynamic_gather_loop(vary_rows=False, grouped=True, repeated=False):
 
 
 @pytest.mark.parametrize("vary_rows,grouped,repeated", [(False, True, False), (False, False, True), (True, True, False)])
-def test_dynamic_gemm_replays_only_local_copies(vary_rows, grouped, repeated):
-    f = _dynamic_gather_loop(vary_rows, grouped, repeated)
+@pytest.mark.parametrize("use_while", [False, True])
+def test_dynamic_gemm_replays_only_local_copies(vary_rows, grouped, repeated, use_while):
+    f = _dynamic_gather_loop(vary_rows, grouped, repeated, use_while)
     mod = apply_pipeline_up_to_legalize_gemm(tvm.IRModule({"main": f}))
     gathers = find_call_args(mod, "tl.tileop.comm_allgather")
     assert len(gathers) == 2
@@ -2757,19 +2764,23 @@ def test_dynamic_gemm_replays_only_local_copies(vary_rows, grouped, repeated):
     assert [int(ann.get("src_offset_byte", 0)) for ann in copies] == [0, 1024] * (2 if repeated else 1)
     src = tl.lower(f, target="sunmmio").kernel_source
     assert src.count("suvm.mcast.submit") == 2
-    assert src.rindex("suvm.mcast.submit") < src.index("scf.for")
+    assert src.rindex("suvm.mcast.submit") < src.index("scf.while" if use_while else "scf.for")
 
 
 @pytest.mark.sunmmio_toolchain
 @pytest.mark.sunmmio_sunsim
 @pytest.mark.sunmmio_closed_runtime
-@pytest.mark.parametrize("vary_rows", [False, True])
-def test_divergent_gemm_trip_counts_after_gather(tmp_path, vary_rows):
+@pytest.mark.parametrize(
+    "vary_rows,use_while,uniform", [(False, False, False), (True, False, False), (False, True, False), (False, True, True)]
+)
+def test_gemm_trip_counts_after_gather(tmp_path, vary_rows, use_while, uniform):
     import numpy as np
 
     sunsim = pytest.importorskip("sunsim")
     bf = pytest.importorskip("ml_dtypes").bfloat16
-    kernel = tl.compile(_dynamic_gather_loop(vary_rows), target="sunmmio", execution_backend="sunmmio_sunsim")
+    kernel = tl.compile(
+        _dynamic_gather_loop(vary_rows, use_while=use_while, uniform=uniform), target="sunmmio", execution_backend="sunmmio_sunsim"
+    )
     zz = sunsim.layout.blockwise(dims=(0, 1))
     x = np.arange(32, dtype=np.float32)[:, None].repeat(32, axis=1).astype(bf)
     w = np.ones((32, 32), dtype=bf)
@@ -2777,8 +2788,43 @@ def test_divergent_gemm_trip_counts_after_gather(tmp_path, vary_rows):
     status = kernel(sunsim.Input(x, layout=zz), sunsim.Input(w, layout=zz), y, working_dir=tmp_path, timeout=60)
     assert status.exit_code == 0
     i, j = np.indices(y.data.shape)
-    trips = 1 + ((i if vary_rows else j) // 32) % 2
+    trips = 2 if uniform else 1 + ((i if vary_rows else j) // 32) % 2
     np.testing.assert_array_equal(y.data, (i % 32) * 128 * trips)
+
+
+@pytest.mark.parametrize("read_inside", [False, True])
+def test_while_gemm_rejects_ambiguous_writer(read_inside):
+    from tilelang.layout import make_zz_layout
+
+    shape = (32, 32)
+    p = T.placement.replicated()
+    layout = make_zz_layout(shape)
+
+    @T.prim_func
+    def main(
+        A: T.MeshTensor(shape, p, T.bfloat16, layout=layout),
+        B: T.MeshTensor(shape, p, T.bfloat16, layout=layout),
+        C: T.MeshTensor(shape, p, T.float32, layout=layout),
+    ):
+        with T.Kernel(T.mesh_ncores()) as cid:
+            a = T.alloc_shared(shape, T.bfloat16, scope="shared.asram")
+            b = T.alloc_shared(shape, T.bfloat16, scope="shared.wsram")
+            c = T.alloc_shared(shape, T.float32, scope="shared.rsram")
+            T.copy(A, a)
+            T.copy(B, b)
+            idx = T.alloc_var(T.int32, init=0)
+            while idx < cid % 3:
+                if read_inside:
+                    T.gemm(a, b, c, clear_accum=True)
+                T.copy(B, a)
+                idx = idx + 1
+            if not read_inside:
+                T.gemm(a, b, c, clear_accum=True)
+            T.copy(c, C)
+
+    # The backedge and the zero-trip exit both join two different writers.
+    with pytest.raises(Exception, match="has multiple reaching writers"):
+        apply_pipeline_up_to_legalize_gemm(tvm.IRModule({"main": main}))
 
 
 if __name__ == "__main__":
