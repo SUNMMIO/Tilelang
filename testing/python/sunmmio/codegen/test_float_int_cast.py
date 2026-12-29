@@ -77,6 +77,31 @@ def test_uint16_to_bf16_uses_unsigned_conversion(count, tmp_path):
 @pytest.mark.sunmmio_closed_runtime
 @pytest.mark.sunmmio_toolchain
 @pytest.mark.sunmmio_sunsim
+def test_uint16_to_bf16_high_bit_and_tail_device(tmp_path):
+    np = pytest.importorskip("numpy")
+    sunsim = pytest.importorskip("sunsim")
+    bf16 = pytest.importorskip("ml_dtypes").bfloat16
+
+    # Exact BF16 values on both sides of the signed boundary. The sole active
+    # lane of the final tile also has its high bit set.
+    data = np.resize(np.array([32768, 0, 32512, 65280], dtype=np.uint16), 1024)
+    count = 257
+    expected = np.full(data.shape, 73, dtype=bf16)
+    expected[:count] = data[:count].astype(np.float32).astype(bf16)
+    kernel = tilelang.compile(
+        cast_kernel("bfloat16", count=count, src_dtype="uint16"), target="sunmmio", execution_backend="sunmmio_sunsim"
+    )
+    args = dict(placement=[sunsim.R(), sunsim.R()], layout=sunsim.layout.row_major())
+    result = kernel(sunsim.Input(data, **args), sunsim.Output(data.shape, bf16, **args), working_dir=tmp_path, timeout=120)
+    assert result.exit_code == 0
+    for core in range(16):
+        actual = np.fromfile(tmp_path / "outputs" / "arg1" / f"core{core}.dat", dtype=bf16)
+        np.testing.assert_array_equal(actual, expected, err_msg=f"core {core}")
+
+
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.sunmmio_toolchain
+@pytest.mark.sunmmio_sunsim
 @pytest.mark.parametrize("dst_dtype", ["int32", "uint32"])
 @pytest.mark.parametrize("count", [1024, 257])
 @pytest.mark.parametrize("vector", [True, False], ids=["vector", "scalar"])

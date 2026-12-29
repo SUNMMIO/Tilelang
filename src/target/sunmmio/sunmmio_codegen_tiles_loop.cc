@@ -1624,7 +1624,8 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
 
   auto mask_index_dtype_for_value_dtype = [](DataType value_dtype) {
     DataType dtype = CanonicalizeSuvmDType(value_dtype).with_lanes(1);
-    if (dtype.is_bfloat16() || (dtype.is_int() && dtype.bits() == 16)) {
+    if (dtype.is_bfloat16() ||
+        ((dtype.is_int() || dtype.is_uint()) && dtype.bits() == 16)) {
       return DataType::Int(16);
     }
     if ((dtype.is_float() && dtype.bits() == 32) ||
