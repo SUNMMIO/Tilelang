@@ -162,8 +162,10 @@ def PreLowerSemanticCheck(mod: IRModule) -> None:
 def LowerAndLegalizeSunmmio(mod: IRModule, target: Target) -> IRModule:
     mod = tir.transform.BindTarget(target)(mod)
     mod = tilelang.transform.ValidateSunmmioFrontendSyntax()(mod)
+    mod = tilelang.transform.LegalizeSunmmioIntegerCasts()(mod)
     mod = tilelang.transform.ResolveSunmmioMeshSymbols()(mod)
     mod = tilelang.transform.NormalizeMXViews(validate=True)(mod)
+    mod = tilelang.transform.LowerDistCollectives()(mod)
     if should_force_let_inline():
         mod = tilelang.transform.LetInline()(mod)
 
@@ -174,6 +176,8 @@ def LowerAndLegalizeSunmmio(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.LegalizeSunmmioBatchGemmViews()(mod)
     mod = tilelang.transform.InferSramScope()(mod)
     mod = tilelang.transform.NormalizeMXViews()(mod)
+    mod = tilelang.transform.PlanDistSignals()(mod)
+    mod = tilelang.transform.LowerDistRouting()(mod)
     mod = tilelang.transform.LegalizeSunmmioDataPath()(mod)
     mod = tilelang.transform.SunmmioLayoutInference()(mod)
     mod = tilelang.transform.NormalizeMXViews(validate=True)(mod)
@@ -182,6 +186,7 @@ def LowerAndLegalizeSunmmio(mod: IRModule, target: Target) -> IRModule:
         mod = tilelang.transform.ValidateTileViewRegions()(mod)
 
     LayoutVisual(mod)
+    mod = tilelang.transform.LowerDistCommunication()(mod)
     mod = tilelang.transform.ValidateDynamicCommPutRoutes()(mod)
     mod = tilelang.transform.LowerTileOp()(mod)
     mod = tilelang.transform.LegalizeTilesLoop()(mod)
@@ -306,6 +311,7 @@ def OptimizeForSunmmio(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)
 
     mod = tilelang.transform.MergeIfStmt()(mod)
+    mod = tilelang.transform.LowerDistSync()(mod)
     mod = tilelang.transform.InjectSunmmioSync()(mod)
 
     mod = tilelang.transform.MakePackedAPI()(mod)

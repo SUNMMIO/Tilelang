@@ -2027,6 +2027,19 @@ def test_legalize_sunmmio_gemm_snapshots_all_source_mutations(mutation):
     shadows = [(s, a) for s, a in _collect_legalize_stage_shadows(mod) if a.name == "activation"]
     assert len(shadows) == 1, f"{mutation} can overwrite the copied source before restaging"
     shadow, _ = shadows[0]
+    registered = []
+
+    def check_layout(node):
+        if isinstance(node, tvm.tir.Block) and any(b.same_as(shadow) for b in node.alloc_buffers):
+            from tilelang.layout.cute_layout import is_same_layout
+
+            layouts = node.annotations["layout_map"]
+            assert shadow in layouts
+            assert is_same_layout(layouts[shadow], make_zz_layout(shadow.shape))
+            registered.append(True)
+
+    tvm.tir.stmt_functor.post_order_visit(mod["main"].body, check_layout)
+    assert registered, "replay snapshot must register its physical layout after inference"
     current_source = None
     target_stripes = 0
 

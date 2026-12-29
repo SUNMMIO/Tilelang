@@ -74,6 +74,7 @@ def field_pipeline_kernel(touch_view=True, stages=2):
             if touch_view:
                 for _k in T.Pipelined(4, num_stages=stages):
                     T.copy(peer, data)
+                    T.copy(data, peer)
             else:
                 T.copy(peer, data)
                 independent_src = T.alloc_shared((32, 32), T.bfloat16, scope="shared.rsram")
@@ -88,12 +89,19 @@ def field_pipeline_kernel(touch_view=True, stages=2):
 
 
 @pytest.mark.parametrize("mode", ["greedy", "ilp"])
-def test_mx_view_pipeline_rejected_with_declaration_outside_loop(mode):
+def test_mx_view_single_command_loop_remains_available(mode):
+    with tilelang.transform.PassContext(config={"tl.sunmmio_pipeline_mode": mode, "tl.sunmmio_faster": 64}):
+        artifact = lower(field_pipeline_kernel(), target="sunmmio")
+    assert "suvm.unpack " in artifact.kernel_source
+
+
+@pytest.mark.parametrize("mode", ["greedy", "ilp"])
+def test_mx_view_pipeline_rejects_unsupported_stage_count(mode):
     with (
         tilelang.transform.PassContext(config={"tl.sunmmio_pipeline_mode": mode}),
-        pytest.raises(tvm.error.InternalError, match="automatic pipelining"),
+        pytest.raises(tvm.error.InternalError, match=r"MX view pipeline for 'mx' requires num_stages=2"),
     ):
-        lower(field_pipeline_kernel(), target="sunmmio")
+        lower(field_pipeline_kernel(stages=3), target="sunmmio")
 
 
 @pytest.mark.parametrize("config_key", ["tl.Simplify", "tir.Simplify"])

@@ -1,11 +1,15 @@
 #include "sunmmio_mlir_builder.h"
 
 #include "sunmmio_mlir_call.h"
+#include "sunmmio_mlir_dist.h"
 #include "sunmmio_mlir_expr.h"
 #include "sunmmio_mlir_function.h"
 #include "sunmmio_mlir_memory.h"
 #include "sunmmio_mlir_tile_op.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -17,7 +21,8 @@ SuvmSunmmioBuilder::SuvmSunmmioBuilder()
       expr_(std::make_unique<SunmmioMlirExpr>(ctx_)),
       memory_(std::make_unique<SunmmioMlirMemory>(ctx_)),
       tile_(std::make_unique<SunmmioMlirTileOp>(ctx_)),
-      call_(std::make_unique<SunmmioMlirCall>(ctx_)) {}
+      call_(std::make_unique<SunmmioMlirCall>(ctx_)),
+      dist_(std::make_unique<SunmmioMlirDist>(ctx_)) {}
 
 SuvmSunmmioBuilder::~SuvmSunmmioBuilder() = default;
 
@@ -44,6 +49,69 @@ void SuvmSunmmioBuilder::BeginFunction(const std::string &name,
 
 void SuvmSunmmioBuilder::EndFunction() { function_->EndFunction(); }
 void SuvmSunmmioBuilder::EmitReturn() { function_->EmitReturn(); }
+
+void SuvmSunmmioBuilder::DistInit(const SunMMIOValue &heap_ctrl) {
+  dist_->Init(heap_ctrl);
+}
+
+void SuvmSunmmioBuilder::DistSignalReset(const SunMMIOValue &signal,
+                                         const SunMMIOValue &index) {
+  dist_->SignalReset(signal, index);
+}
+
+SunMMIOValue SuvmSunmmioBuilder::DistSignal(const std::string &name,
+                                            const SunMMIOType &type) {
+  return dist_->Signal(name, type);
+}
+SunMMIOValue SuvmSunmmioBuilder::DistBatchBegin(const std::string &name) {
+  return dist_->BatchBegin(name);
+}
+void SuvmSunmmioBuilder::DistBatchPut(const SunMMIOValue &batch,
+                                      const SunMMIOValue &peer,
+                                      const SunMMIOValue &src,
+                                      const SunMMIOValue &dst) {
+  dist_->BatchPut(batch, peer, src, dst);
+}
+void SuvmSunmmioBuilder::DistBatchSignal(
+    const SunMMIOValue &batch, const SunMMIOValue &peer,
+    const SunMMIOValue &signal, const SunMMIOValue &index,
+    const std::optional<SunMMIOValue> &value) {
+  dist_->BatchSignal(batch, peer, signal, index, value);
+}
+void SuvmSunmmioBuilder::DistBatchSubmit(const SunMMIOValue &batch) {
+  dist_->BatchSubmit(batch);
+}
+void SuvmSunmmioBuilder::DistSignalWait(const SunMMIOValue &signal,
+                                        const SunMMIOValue &index,
+                                        const SunMMIOValue &expected) {
+  dist_->SignalWait(signal, index, expected);
+}
+void SuvmSunmmioBuilder::DistFlush() { dist_->Flush(); }
+
+void SuvmSunmmioBuilder::CheckCondition(const SunMMIOValue &condition,
+                                        const std::string &message) {
+  // The NPU-IR kernel pipeline accepts llvm.intr.trap inside structured
+  // control flow. It rejects cf.assert in SUVM kernel input.
+  ctx_.mlir_ctx.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+  SunmmioMlirType type(ctx_);
+  mlir::Value ok =
+      type.EnsureI1(type.ResolveValue(condition, ctx_.builder.getI1Type()));
+  auto loc =
+      mlir::NameLoc::get(ctx_.builder.getStringAttr(message), type.Loc());
+  auto truth = mlir::arith::ConstantIntOp::create(ctx_.builder, loc, 1, 1);
+  auto failed = mlir::arith::XOrIOp::create(ctx_.builder, loc, ok, truth);
+  auto guard = mlir::scf::IfOp::create(ctx_.builder, loc, failed, false);
+  mlir::OpBuilder::InsertionGuard restore(ctx_.builder);
+  ctx_.builder.setInsertionPointToStart(guard.thenBlock());
+  mlir::LLVM::Trap::create(ctx_.builder, loc);
+}
+
+SunMMIOValue SuvmSunmmioBuilder::DistSignalFetch(const std::string &name,
+                                                 const SunMMIOValue &signal,
+                                                 const SunMMIOValue &index,
+                                                 DataType dtype) {
+  return dist_->SignalFetch(name, signal, index, dtype);
+}
 
 SunMMIOValue SuvmSunmmioBuilder::ConstantInt(const std::string &result_name,
                                              int64_t v, const SunMMIOType &type,

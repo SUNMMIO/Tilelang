@@ -9,11 +9,14 @@
 #include <tvm/tir/transform.h>
 
 #include "../layout/layout.h"
+#include "../op/pack_even.h"
 #include "../support/ffi_aliases.h"
 #include "../tileview/tileview.h"
 #include "../tileview/tileview_planner.h"
 #include "common/attr.h"
 #include "common/constr_visitor.h"
+#include "common/sunmmio_scalar_tile_reuse.h"
+#include "sunmmio_full_row_slide.h"
 
 namespace tvm {
 namespace tl {
@@ -418,6 +421,8 @@ public:
     rewriter.tile_processor_config_ =
         GetSunmmioTileProcessorConfig(f->GetAttr<Target>("target"));
 
+    f = FuseFullRowSlides(std::move(f),
+                          rewriter.tile_processor_config_.register_bits / 16);
     f.CopyOnWrite()->body = rewriter(f->body);
     return f;
   }
@@ -469,6 +474,8 @@ private:
 
   /* ---- Collect buffer and layout info from Block nodes ---- */
   Stmt VisitStmt_(const BlockNode *block) final {
+    for (const Buffer &buf : block->alloc_buffers)
+      allocated_.insert(buf.get());
     // Collect layout_map from block annotation
     if (block->annotations.count(attr::kLayoutMap)) {
       auto layout_map_obj = block->annotations.Get(attr::kLayoutMap).value();
@@ -544,6 +551,11 @@ private:
       if (TilesParallelWriteChecker::IsParallelTileLoop(loop)) {
         TilesParallelWriteChecker::Check(ffi::GetRef<For>(loop));
       }
+      if (domain.size() == 1) {
+        if (auto packed = TryPackLanes(loop, layout_map_,
+                                       tile_processor_config_, allocated_))
+          return packed.value();
+      }
       auto scope_loops = CollectTileLoopChain(loop);
       ICHECK_GE(scope_loops.size(), domain.size())
           << "T.Tiles scope loop rank does not cover the declared domain rank.";
@@ -562,7 +574,16 @@ private:
                              ? " The unroll hint was not applied because it "
                                "only targets legalized tile loops."
                              : "");
-        return StripTileLoopAnnotations(loop);
+        For fallback = Downcast<For>(StripTileLoopAnnotations(loop));
+        // Annotated loops take the conservative sync path. Leave unrelated
+        // scalar fallbacks eligible for cross-iteration dependency analysis.
+        if (domain.size() == 1 &&
+            MatchScalarRowUpdate(fallback.get(),
+                                 fallback->body.as<BufferStoreNode>())) {
+          fallback.CopyOnWrite()->annotations.Set(attr::kScalarTileReuse,
+                                                  Integer(1));
+        }
+        return fallback;
       }
       active_tileview_plan_ = plan.value();
       if (active_tileview_plan_.requires_aligned_1d_bridge) {
@@ -651,6 +672,7 @@ private:
 
 private:
   TileViewMap tileviews_;
+  std::unordered_set<const BufferNode *> allocated_;
   Map<Buffer, Layout> layout_map_;
   SunmmioTileProcessorConfig tile_processor_config_{
       GetSunmmioTileProcessorConfig(ffi::Optional<Target>())};

@@ -442,6 +442,57 @@ def test_sunmmio_copy_frontend_rejects_mismatched_let_bound_mesh_shape(strict):
         _target_utils.set_sunmmio_region_validation(previous)
 
 
+@target("Sunmmio")
+def _whole_singleton_copy(src_shape, dst_shape, dst_dtype=DTYPE, reverse=False):
+    @T.prim_func
+    def kernel(A: T.Tensor(src_shape, DTYPE)):
+        with T.Kernel():
+            local = T.alloc_shared(dst_shape, dst_dtype, scope="shared.rsram")
+            if reverse:
+                T.copy(local, A)
+            else:
+                T.copy(A, local)
+
+    return kernel
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_sunmmio_whole_singleton_copy_keeps_both_ranks(monkeypatch, strict, reverse):
+    monkeypatch.setattr(_target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    func = _whole_singleton_copy((512, 1, 3, 1, 1), (512, 3), reverse=reverse)
+    _assert_region_extents(func.script(), "A", 2 if reverse else 1, [512, 1, 3, 1, 1])
+    _assert_region_extents(func.script(), "local", 1 if reverse else 2, [512, 3])
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    "src_shape,dst_shape,dst_dtype,diagnostic",
+    [
+        ((512, 1, 3), (1536,), DTYPE, "matching effective region shapes"),
+        ((512, 1, 3), (3, 512), DTYPE, "matching effective region shapes"),
+        ((512, 1, 3, 1), (512, 2, 3), DTYPE, "matching effective region shapes"),
+        ((512, 2, 3, 1), (512, 3), DTYPE, "matching effective region shapes"),
+        ((512, 1, 3), (512, 3), T.float32, "requires matching dtypes"),
+    ],
+    ids=["merge", "transpose", "broadcast", "drop_nonunit", "dtype"],
+)
+def test_sunmmio_whole_singleton_copy_rejects_incompatible_buffers(monkeypatch, strict, src_shape, dst_shape, dst_dtype, diagnostic):
+    monkeypatch.setattr(_target_utils, "ENABLE_SUNMMIO_REGION_VALIDATION", strict)
+    with pytest.raises(ValueError, match=diagnostic):
+        _whole_singleton_copy(src_shape, dst_shape, dst_dtype)
+
+
+def test_whole_singleton_copy_keeps_shape_rules_for_other_targets():
+    with tvm.target.Target("llvm"), pytest.raises(ValueError, match="StructuralEqual"):
+
+        @T.prim_func
+        def kernel(src: T.Tensor((256, 1, 64), DTYPE)):
+            with T.Kernel():
+                dst = T.alloc_shared((256, 64), DTYPE, scope="shared.rsram")
+                T.copy(src, dst)
+
+
 def test_sunmmio_copy_strict_squeezes_let_bound_singleton_extent(_strict_region_validation):
     script = tvm.IRModule({"main": _make_let_bound_singleton_region_copy_kernel()}).script()
 

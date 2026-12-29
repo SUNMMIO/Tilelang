@@ -46,6 +46,8 @@ sunmmio/sunmmio_tilelang_getting_started
 sunmmio/sunmmio_tilelang_getting_started_zh_cn
 sunmmio/sunmmio_tilelang_user_guide
 sunmmio/sunmmio_tilelang_user_guide_zh_cn
+sunmmio/buffer_slides
+sunmmio/lane_packing
 sunmmio/pipeline_cost_model_calibration
 :::
 

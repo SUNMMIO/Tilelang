@@ -2,6 +2,9 @@
 
 [English](sunmmio_tilelang_user_guide.md) | [快速入门](sunmmio_tilelang_getting_started_zh_cn.md)
 
+BF16 偶数/奇数位置抽取接口 `T.pack_even` / `T.pack_odd`、布局限制及 lowering 见 [lane packing](lane_packing.md)。
+`T.slide_up` / `T.slide_down` 的移动距离、跨向量块语义和前缀和用法见[逻辑 buffer slide](buffer_slides.md)。
+
 本文面向已经熟悉基础 TileLang、但需要在 SunMMIO 目标上编写、迁移或调试 kernel 的用户。重点说明用户在前端编程时需要理解的硬件结构、编程模型、前端函数和常见写法。
 
 文档里的硬件名称使用 `SunMMIO`，TileLang target 使用规范的小写字符串 `sunmmio`；target 解析器仍兼容 `Sunmmio`。
@@ -265,6 +268,10 @@ from tilelang.layout import (
 
 如果 `MeshTensor` 不显式传 `layout`，当前实现会按 rank 和 dtype 分别为 global shape 与 shard shape 构造默认 layout：普通 dtype 的 rank 1 使用 1024-byte 对齐的 row-major，rank >= 2 使用最后两维为 32x32 分块的 ZZ；MX dtype 的 rank >= 2 使用 MXZZ，rank 1 不受支持。GEMM、块级搬运和核间 gather 等场景下，用户通常不需要手动声明 layout。
 
+mesh 维度解析后，对于普通、按字节存储 dtype 的静态连续 rank-1 DRAM shard，若本地有效数据不足 1024 字节，编译器会使其物理覆盖至少达到 1024 字节；全局 tensor 显式指定 compact row-major 时也适用。逻辑 shape 和有效元素数不变。如果因此调整了用户显式声明后派生的 shard 布局，编译器会输出包含 buffer 名称、逻辑长度及调整前后覆盖字节数的 warning；host 必须提供对应的每核 padding。例如 BF16 `[1536]` 沿四个 mesh 列分片，每核仍有 384 个有效元素，但使用 512 元素（1024 字节）的物理覆盖。更大的显式布局、带 stride 的 view，以及非 MeshTensor 的原始 buffer 不由此规则改写。
+
+对相同 shape 的完整 DRAM↔RSRAM buffer copy，布局推导会将带 padding 的 rank-1 row-major 覆盖传播到没有冲突约束的 RSRAM buffer，避免仅因 padding 不一致触发布局转换。普通 RSRAM 对齐要求仍为 64 字节；采用更强的 1024 字节覆盖是为了配合 DRAM 搬运。归约输出与写回等非 strict 的一维 row-major 布局请求若仅覆盖长度不同，可保留更大的覆盖范围。显式或 strict 的 SRAM 布局不被覆盖；padding 也不会成为有效计算或归约输入。同一个 RSRAM buffer 用于输入和输出拷贝时，两端 DRAM shard 需要兼容的物理覆盖。例如，144 个 FP32 元素的输入覆盖 1024 字节、输出覆盖 2048 字节时，当前后端无法生成所需的一维布局转换。
+
 显式 layout 主要用于高级场景，例如需要与外部固定数据格式对接、复现已有 layout、或调试 layout 相关问题。此时可以手动构造 layout：
 
 ```python
@@ -420,6 +427,24 @@ scope 对应关系：
 2. 使用 `T.comm.all_gather` 在行/列方向收集完整计算所需分块。
 3. 调用 `T.gemm`。
 4. 将 C 的本地结果写回 MeshTensor shard。
+
+在 SunMMIO A4E 上，GEMM v2 可以用 FP32 保存部分和，并在最后一个 K 块直接写入独立的 BF16 tile。
+
+```python
+C_fp32 = T.alloc_shared((block_M, block_N), T.float32)
+D_bf16 = T.alloc_shared((block_M, block_N), T.bfloat16)
+
+for k in T.Pipelined(num_k_blocks, num_stages=2):
+    # 准备当前 K 块的 BF16 操作数。
+    T.gemm(
+        A_shared, B_shared, C_fp32,
+        clear_accum=(k == 0),
+        final_out=D_bf16,
+        write_final_out=(k == num_k_blocks - 1),
+    )
+```
+
+在 K 循环结束后读取 `D_bf16`。当编译器能证明只有最后一个逻辑 K 块写入 D 时，Greedy 和 ILP 都可对该模式进行流水规划。
 
 ### 2.11 Pipeline
 
@@ -899,6 +924,8 @@ T.gemm(
     k_pack=1,
     wg_wait=0,
     mbar=None,
+    final_out=None,
+    write_final_out=None,
 )
 ```
 
@@ -906,14 +933,16 @@ T.gemm(
 
 - `A`：左操作数 buffer 或 region，硬件路径对应 ASRAM。
 - `B`：右操作数 buffer 或 region，硬件路径对应 WSRAM。
-- `C`：结果操作数 buffer 或 region，硬件路径对应 RSRAM，承担累加和输出角色。
+- `C` 是 RSRAM 中的累加区，也是默认写回目标。
 - `transpose_A`：是否按转置方式解释左操作数，默认 `False`。
 - `transpose_B`：是否按转置方式解释右操作数，默认 `False`。
 - `policy`：GEMM warp 分配策略，SunMMIO 常用默认值。
-- `clear_accum`：是否由 GEMM 操作清空结果操作数，默认 `False`。常见写法是在 GEMM 前显式 `T.clear(C)`。
+- `clear_accum=True` 从零开始计算，默认值 `False` 会读取 `C` 中已有的部分和。
 - `k_pack`：packed K 参数，SunMMIO 普通用户保持默认 `1`。
 - `wg_wait`：等待批次参数，SunMMIO 普通用户保持默认 `0`。
 - `mbar`：barrier 参数，SunMMIO 普通用户保持默认 `None`。
+- `final_out` 和 `write_final_out` 是成对传入的可选关键字参数，支持 A4E GEMM v2 的 BF16 输入和二维 FP32 累加区。启用最终写回时，`final_out` 必须覆盖独立的完整 BF16 RSRAM buffer，tile 形状和布局与 `C` 一致。
+- `write_final_out` 是标量布尔表达式。为 `True` 时只写 `final_out`，为 `False` 时写 `C`。
 - 返回值：表达 GEMM 的语句。
 
 scope 可以根据 `A/B/C` 参数角色推断；显式 scope 写法主要用于说明或需要稳定控制数据路径的场景。
@@ -983,6 +1012,28 @@ T.reduce_bitxor(buffer, out, dim=-1, clear=True)
 - `dim`：reduce 维度，默认最后一维。
 - `clear`：是否在 reduce 前清空输出，默认 `True`。
 - 返回值：表达 reduce 的语句。
+
+#### 一维 FP32 前缀和：`T.cumsum`
+
+Sunmmio 路径支持完整、连续的一维 `shared.rsram` FP32 buffer 的正向
+inclusive scan。`dim=0`（或等价的 `-1`），静态长度须在 `[128, 4096]`
+且是 128 的倍数。省略 `dst` 可原地计算；独立输出须具有相同 shape/dtype。
+布局由编译器推导，不需要显式 layout annotation。
+
+```python
+# local 已从 DRAM 搬入；shape=[512]，FP32，连续 RSRAM。
+# 每核独立计算自己持有的一行，不包含核间扫描。
+T.cumsum(local, dim=0)  # local[i] = sum(input_local[0:i+1])
+```
+
+该路径通过现有 SUVM tile 切片、插入和加法生成 128 元素分段扫描；段间
+carry 保留 FP32，中间扫描阶段不写回 SRAM。同步 pass 处理输入搬运和
+输出写回的依赖。累加采用树形重结合，不保证与从左到右 FP32 累加逐位一致。
+需按应用的数值容差校验，尤其是高动态范围和抵消输入。
+
+暂不支持反向、BF16、多维 buffer、部分 region、显式 stride、非零
+`elem_offset`、不同的别名视图及非整段尾部；这些情况会报错。4096 是当前
+静态展开的实现限制，不是硬件容量限制。
 
 ### 3.9 Kernel 与循环
 
@@ -1076,10 +1127,10 @@ for block, row in T.Tiles(scale.shape):
 - 支持合法的 Tiles 读写和同 dtype 的 RSRAM region copy，包括跨 MX 字段 copy。量化字段参与普通算术前须显式转换到 BF16/F32；F32 与量化类型之间使用 BF16 中转。
 - 不支持 Tiles 外的字段独立标量读写。copy 参数中仅用于描述 region 的索引仍可使用，实际访存须满足布局、对齐和有效范围约束。
 - 每个父 allocation 只允许一处 view 声明，字段可反复使用。不支持字段再派生存储别名、独立改变布局/scope、裸指针导出、直接全局 DMA 或 collective。
-- 涉及父 MX 或字段的自动 pipeline 会报错；不涉及这些存储的流水线可正常使用。
+- 本地静态二维 MXFP8 父 Buffer 采用 MXZZ 布局时，Greedy 和 ILP 均支持 `T.Pipelined(num_stages=2)`。父 Buffer 须在流水循环外分配。两个字段使用同一个父槽。循环不变量须在循环前初始化。每轮须写入后续命令会读取的所有元素。读取整个 MX 时会消费两个字段。若编译器无法证明写入覆盖了后续读取的区域（包括退出循环后读取的 tile），请改用 `T.serial`。
 - 含 `T.mx_view` 的函数当前不支持 `T.annotate_safe_value`，包括对同一函数内普通 Buffer 的该项注解。
 
-`T.mx_pack` 和 `T.mx_unpack` 保持原有复制语义。用户仍需保证读前初始化，并在消费完整 MX 前准备好对应 payload 和 scale。
+流水循环中请用 `T.mx_view` 原地读写字段，省去 `T.mx_pack` 和 `T.mx_unpack` 的额外拷贝。规划器目前不直接调度这两个复制算子。用户仍需保证读前初始化，并在消费完整 MX 前准备好对应 payload 和 scale。
 
 ### 3.11 设备库操作
 

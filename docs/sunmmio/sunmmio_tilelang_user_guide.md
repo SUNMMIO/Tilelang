@@ -2,6 +2,9 @@
 
 [中文](sunmmio_tilelang_user_guide_zh_cn.md) | [Quick start](sunmmio_tilelang_getting_started.md)
 
+See [lane packing](lane_packing.md) for `T.pack_even` / `T.pack_odd`, supported layouts and lowering.
+See [logical buffer slides](buffer_slides.md) for `T.slide_up` / `T.slide_down`, static distances, cross-block semantics and prefix-scan usage.
+
 This guide is intended for users who already know basic TileLang and need to write, migrate, or debug kernels for the SunMMIO target. It focuses on the hardware structure, programming model, frontend functions, and common coding patterns that users need to understand when writing frontend code.
 
 This document uses `SunMMIO` for the hardware name and the canonical lowercase string `sunmmio` for the TileLang target. The target parser also accepts `Sunmmio` for compatibility.
@@ -265,6 +268,10 @@ from tilelang.layout import (
 
 If `MeshTensor` does not explicitly pass `layout`, the current implementation constructs defaults for the global shape and shard shape according to rank and dtype. A rank-1 tensor with a regular dtype uses a 1024-byte-aligned row-major layout; a rank >= 2 tensor uses a 32x32-blocked ZZ layout on its last two dimensions. A rank >= 2 tensor with an MX dtype uses MXZZ, while rank-1 MX tensors are unsupported. In scenarios such as GEMM, block-level data movement, and inter-core gather, users usually do not need to declare a layout manually.
 
+After resolving the mesh dimensions, a static, contiguous rank-1 DRAM shard with fewer than 1024 bytes of ordinary byte-addressed elements is given at least 1024 bytes of physical coverage. This applies even when the global tensor explicitly declares compact row-major. Its logical shape and valid elements are unchanged. If this padding changes an explicitly supplied shard layout, the compiler emits a warning with the buffer name, logical extent and old/new byte coverage; the host must provide the padded per-core allocation. For example, a BF16 `[1536]` tensor sharded over four mesh columns has 384 logical elements per core but a 512-element (1024-byte) carrier. Larger explicit layouts, strided views and raw non-MeshTensor buffers are not normalized by this rule.
+
+For a same-shape whole-buffer DRAM↔RSRAM copy, layout inference propagates the padded rank-1 row-major carrier to an unconstrained RSRAM buffer. This avoids a padding-only layout transform. Ordinary RSRAM alignment is still 64 bytes; the stronger 1024-byte coverage serves the DRAM transfer. Compatible non-strict 1D row-major requests (for example a reduction output and its writeback) retain the larger carrier. Explicit or strict SRAM layout constraints are not overridden. Padding does not become valid arithmetic or reduction input. A shared RSRAM buffer used for both input and output copies requires compatible physical coverage on both DRAM shards. For example, a 144-element FP32 input with 1024 bytes of coverage and an output with 2048 bytes require a rank-1 layout conversion that the backend cannot lower.
+
 Explicit layout is mainly for advanced scenarios, such as interfacing with an externally fixed data format, reproducing an existing layout, or debugging layout-related issues. In those cases, users can manually construct layouts:
 
 ```python
@@ -420,6 +427,26 @@ In MeshTensor GEMM / SUMMA-style kernels, the common pattern is:
 2. Use `T.comm.all_gather` in the row/column direction to collect the complete blocks needed for computation.
 3. Call `T.gemm`.
 4. Write the local result of C back to the MeshTensor shard.
+
+On SunMMIO A4E, GEMM v2 can keep partial sums in FP32 and write the last K
+block directly to a separate BF16 tile.
+
+```python
+C_fp32 = T.alloc_shared((block_M, block_N), T.float32)
+D_bf16 = T.alloc_shared((block_M, block_N), T.bfloat16)
+
+for k in T.Pipelined(num_k_blocks, num_stages=2):
+    # Prepare the BF16 operands for this K block.
+    T.gemm(
+        A_shared, B_shared, C_fp32,
+        clear_accum=(k == 0),
+        final_out=D_bf16,
+        write_final_out=(k == num_k_blocks - 1),
+    )
+```
+
+Consume `D_bf16` after the K loop. Greedy and ILP can pipeline this pattern
+when the compiler can prove that only the last logical K block writes D.
 
 ### 2.11 Pipeline
 
@@ -821,18 +848,21 @@ T.comm.put(src, dst, src_core, dst_core, size=-1)
 
 `put` is suitable for one-to-one data delivery. If the same data needs to be sent to a row, a column, or the whole mesh, `broadcast` is usually used.
 
+On A4E, each hop synchronizes all cores in the physical row for HLink or the
+physical column for VLink. Each hop delivers data to its designated destination.
+A static route across both axes completes the column hop before starting the
+row hop. Control flow around a `put` must be uniform within each line it uses.
+
 For a dynamic Sunmmio route, `src_core` must be the current `cid`, while
 `dst_core(cid)` must be statically resolvable for every active core and form a
 bijective permutation. Every transfer must be a single hop within one row or
 one column, and all transfers from the same call must use the same direction.
-The compiler decomposes the permutation into cycles and uses one participant
-barrier per cycle.
+Each participating physical line uses one barrier.
 
 Dynamic `put` may be guarded by an explicit `if` only when the condition depends
-on `cid` and compile-time constants and has the same value for every member of a
-cycle. Dynamic `put` inside `for` or `while` loops is currently rejected.
-Sunmmio does not support `T.where` or other non-trivial block predicates; use an
-explicit cycle-uniform `if` instead.
+on `cid` and compile-time constants and has the same value for every core on
+each participating line. Dynamic `put` inside `for` or `while` loops is currently
+rejected. Use an explicit line-uniform `if` for conditional participation.
 
 **`T.comm.all_gather`**
 
@@ -903,6 +933,8 @@ T.gemm(
     k_pack=1,
     wg_wait=0,
     mbar=None,
+    final_out=None,
+    write_final_out=None,
 )
 ```
 
@@ -910,14 +942,16 @@ T.gemm(
 
 - `A`: left operand buffer or region. The hardware path corresponds to ASRAM.
 - `B`: right operand buffer or region. The hardware path corresponds to WSRAM.
-- `C`: result operand buffer or region. The hardware path corresponds to RSRAM, and it carries the accumulation and output role.
+- `C` is the RSRAM accumulator and the default write destination.
 - `transpose_A`: whether to interpret the left operand as transposed. The default is `False`.
 - `transpose_B`: whether to interpret the right operand as transposed. The default is `False`.
 - `policy`: GEMM warp allocation policy. SunMMIO usually uses the default.
-- `clear_accum`: whether the GEMM operation clears the result operand. The default is `False`. A common pattern is to explicitly call `T.clear(C)` before GEMM.
+- `clear_accum=True` starts from zero. The default `False` reads the existing accumulator in `C`.
 - `k_pack`: packed K parameter. Ordinary SunMMIO users keep the default `1`.
 - `wg_wait`: wait batch parameter. Ordinary SunMMIO users keep the default `0`.
 - `mbar`: barrier parameter. Ordinary SunMMIO users keep the default `None`.
+- `final_out` and `write_final_out` are optional keyword-only arguments supplied together. They support A4E GEMM v2 with BF16 inputs and a two-dimensional FP32 accumulator. When selected, `final_out` must cover a separate, complete BF16 RSRAM buffer with the same tile shape and layout as `C`.
+- `write_final_out` is a scalar Boolean expression. `True` writes only to `final_out` and `False` writes to `C`.
 - Return value: a statement expressing GEMM.
 
 Scopes can be inferred from the parameter roles of `A/B/C`. Explicit scope usage is mainly for explanation or for scenarios that need stable control of data paths.
@@ -987,6 +1021,30 @@ These functions are for local bitwise reductions in integer or bit-mask scenario
 - `dim`: reduction dimension. The default is the last dimension.
 - `clear`: whether to clear the output before reduce. The default is `True`.
 - Return value: a statement expressing reduce.
+
+#### One-dimensional FP32 prefix sum: `T.cumsum`
+
+The Sunmmio path supports forward inclusive scans of complete, contiguous,
+rank-one `shared.rsram` FP32 buffers. Use `dim=0` (or equivalent `-1`) with a
+static length in `[128, 4096]` divisible by 128. Omit `dst` for in-place execution,
+or supply a separate destination with matching shape and dtype. Layout is
+inferred; no explicit layout annotation is needed.
+
+```python
+# local is already loaded from DRAM: shape=[512], FP32, contiguous RSRAM.
+# Each core scans its own row; this is not a cross-core scan.
+T.cumsum(local, dim=0)  # local[i] = sum(input_local[0:i+1])
+```
+
+Codegen uses existing SUVM tile slice, insert and add operations for 128-element
+segments, with FP32 carry between segments and no SRAM intermediate per scan
+stage. The sync pass tracks input-transfer and output-store dependencies.
+Tree reassociation is not bitwise-equivalent to sequential FP32 accumulation;
+validate application tolerances, especially for cancellation and large ranges.
+
+Reverse scans, BF16, multidimensional buffers, partial regions, explicit strides,
+nonzero `elem_offset`, distinct alias views and partial segments are currently
+rejected. The 4096 limit bounds static code expansion, not hardware capacity.
 
 ### 3.9 Kernel and Loops
 
@@ -1080,10 +1138,10 @@ for block, row in T.Tiles(scale.shape):
 - Fields support legal Tiles accesses and copies with RSRAM buffers of the same dtype, including fields of another MX allocation. Cast quantized fields to BF16/F32 for ordinary arithmetic; conversions between F32 and quantized types go through BF16.
 - Standalone scalar field access outside Tiles is unsupported. Indices used only to describe copy regions remain valid; actual accesses must satisfy layout, alignment, and bounds constraints.
 - Declare views once per parent allocation and reuse the returned buffers. Derived storage aliases, independent field layout/scope changes, raw pointer export, direct global DMA, and collectives are unsupported.
-- Automatic pipelining involving the parent or its fields is rejected. Unrelated pipelines remain available.
+- Greedy and ILP support `T.Pipelined(num_stages=2)` for local static rank-2 MXFP8 parents with MXZZ layout. Allocate the parent outside the pipelined loop. Both fields follow the same parent slot. Initialize any loop-invariant field before the loop, and write every element that a later command in the same iteration reads. A full MX read consumes both fields. If the compiler cannot prove that the writes cover subsequent reads, including tiles read after loop exit, use `T.serial`.
 - `T.annotate_safe_value` is currently unsupported in functions using `T.mx_view`, including annotations on ordinary buffers in the same function.
 
-`T.mx_pack` and `T.mx_unpack` retain their copying semantics. Initialize values before reading them and prepare the corresponding payload and scales before consuming the complete MX buffer.
+For pipelined loops, use `T.mx_view` to produce or consume fields in place. This avoids the extra copies made by `T.mx_pack` and `T.mx_unpack`, which the planners do not schedule directly. Initialize values before reading them and prepare the corresponding payload and scales before consuming the complete MX buffer.
 
 ### 3.11 Device Library Operations
 

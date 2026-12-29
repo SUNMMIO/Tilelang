@@ -3,10 +3,12 @@ import os
 import pytest
 import tilelang.testing
 from tilelang import tvm
+from tilelang.layout import make_nz_layout, make_zz_layout
 from tilelang.utils.target import determine_target
 
 from testing.python.sunmmio.common.codegen_validation import (
     assert_source_contains,
+    codegen_sunmmio_suvm_mlir,
     validate_suvm_mlir_with_npuir_opt,
     write_sunmmio_codegen_logs,
 )
@@ -152,9 +154,9 @@ def _broadcast_stmt(*, direction=0, mask=None, src_core=None):
     return _with_decl_buffers(body, [src_buf, dst_buf]), [src_data, dst_data]
 
 
-def test_unit_sync_marker_codegen_validates_with_original_npuir(tmp_path):
+def test_unit_sync_marker_prunes_idle_units(tmp_path):
     # TileLang's mask is independent from NPU-IR's enum values: bit 0 is
-    # ODMA0 and bit 2 is TC. One pending unit keeps the original full mask.
+    # ODMA0 and bit 2 is TC. Only ODMA0 is pending at the marker.
     elem_ty = tvm.ir.PrimType("bfloat16")
     src_data = tvm.tir.Var("src_data", tvm.ir.PointerType(elem_ty, "global"))
     dst_data = tvm.tir.Var("dst_data", tvm.ir.PointerType(elem_ty, "shared.rsram"))
@@ -176,9 +178,173 @@ def test_unit_sync_marker_codegen_validates_with_original_npuir(tmp_path):
         opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
     )
     sync_line = next(line for line in src.splitlines() if "suvm.sync" in line)
-    assert "odma0,tc" in sync_line
+    assert "odma0" in sync_line
+    assert "tc" not in sync_line
     assert "!suvm.token" not in src
     assert "suvm.wait_token" not in src
+
+
+@pytest.mark.parametrize(
+    ("direction", "mcast_dst_scope", "link_name", "link_bit", "dma_order"),
+    [
+        pytest.param(0, "shared.asram", "hlink", 0b01000, ("odma0", "odma1"), id="hlink"),
+        pytest.param(1, "shared.wsram", "vlink", 0b10000, ("odma1", "odma0"), id="vlink"),
+    ],
+)
+def test_unit_sync_marker_prunes_link_completed_by_odma_reuse(
+    tmp_path,
+    direction,
+    mcast_dst_scope,
+    link_name,
+    link_bit,
+    dma_order,
+):
+    elem_ty = tvm.ir.PrimType("bfloat16")
+
+    def make_buffer(name, scope):
+        data = tvm.tir.Var(f"{name}_data", tvm.ir.PointerType(elem_ty, scope))
+        return data, tvm.tir.decl_buffer((32, 32), "bfloat16", name=name, data=data, scope=scope)
+
+    mcast_src_data, mcast_src = make_buffer("McastSrc", "shared.rsram")
+    mcast_dst_data, mcast_dst = make_buffer("McastDst", mcast_dst_scope)
+    odma0_src_data, odma0_src = make_buffer("Odma0Src", "global")
+    odma0_dst_data, odma0_dst = make_buffer("Odma0Dst", "shared.rsram")
+    odma1_src_data, odma1_src = make_buffer("Odma1Src", "shared.rsram")
+    odma1_dst_data, odma1_dst = make_buffer("Odma1Dst", "shared.asram")
+    dmas = {
+        "odma0": tvm.tir.Evaluate(_dma(odma0_src, odma0_dst)),
+        "odma1": tvm.tir.Evaluate(_dma(odma1_src, odma1_dst)),
+    }
+    body = tvm.tir.SeqStmt(
+        [
+            tvm.tir.Evaluate(_broadcast(mcast_src, mcast_dst, direction=direction)),
+            *(dmas[name] for name in dma_order),
+            tvm.tir.Evaluate(_unit_sync(0b00011 | link_bit)),
+        ]
+    )
+    buffers = [mcast_src, mcast_dst, odma0_src, odma0_dst, odma1_src, odma1_dst]
+    params = [mcast_src_data, mcast_dst_data, odma0_src_data, odma0_dst_data, odma1_src_data, odma1_dst_data]
+    src = _validate_stmt_codegen(
+        _with_decl_buffers(_with_thread_extent(body), buffers),
+        tmp_path,
+        params=params,
+        mlir_filename=f"sync_marker_prunes_completed_{link_name}.mlir",
+        expected_fragments=("suvm.mcast.submit", "suvm.copy_async", "suvm.sync"),
+        opt_args=MCAST_VERIFY_ARGS,
+    )
+
+    sync_lines = [line.replace(" ", "") for line in src.splitlines() if "suvm.sync" in line]
+    assert len(sync_lines) == 2
+    assert sync_lines[0] == f"suvm.sync{link_name}"
+    assert sync_lines[1] == "suvm.syncodma0,odma1"
+
+
+@pytest.mark.parametrize(
+    "extent, fallback, conflict",
+    [
+        pytest.param(None, False, "none", id="straight-line-independent"),
+        pytest.param(None, False, "both", id="straight-line-overwrite"),
+        pytest.param(0, True, "none", id="zero-iterations"),
+        pytest.param(1, True, "none", id="one-iteration"),
+        pytest.param(3, True, "none", id="ordinary-loop-independent"),
+        pytest.param(3, True, "both", id="ordinary-loop-overwrite"),
+        pytest.param(3, True, "backedge", id="ordinary-loop-backedge-overwrite"),
+        pytest.param(3, False, "none", id="planned-loop-independent"),
+    ],
+)
+def test_multicast_waits_only_for_dependent_local_work(tmp_path, extent, fallback, conflict):
+    def make_buffer(name, scope, dtype="bfloat16"):
+        data = tvm.tir.Var(f"{name}_data", tvm.ir.PointerType(tvm.ir.PrimType(dtype), scope))
+        return tvm.tir.decl_buffer((32, 32), dtype, name=name, data=data, scope=scope)
+
+    def mma(weight, clear):
+        return tvm.tir.call_intrin(
+            "handle",
+            tvm.ir.Op.get("tl.mma_sunmmio"),
+            _region(activation, 1),
+            _region(weight, 1),
+            _region(accum, 3),
+            tvm.tir.IntImm("bool", False),
+            tvm.tir.IntImm("bool", False),
+            tvm.tir.IntImm("bool", clear),
+            tvm.tir.IntImm("int32", 0),
+        )
+
+    activation = make_buffer("Activation", "shared.asram")
+    ping = make_buffer("Ping", "shared.wsram")
+    dst = ping if conflict == "both" else make_buffer("Pong", "shared.wsram")
+    accum = make_buffer("Accum", "shared.rsram", "float32")
+    weights = make_buffer("Weights", "shared.rsram")
+    copy_src = make_buffer("CopySrc", "shared.rsram")
+    copy_dst = make_buffer("CopyDst", "shared.rsram")
+    buffers = [activation, ping, accum, weights, copy_src, copy_dst]
+    if dst is not ping:
+        buffers.append(dst)
+    prologue = tvm.tir.Evaluate(mma(ping, clear=True))
+    transfers = [tvm.tir.Evaluate(_dma(copy_src, copy_dst)), tvm.tir.Evaluate(_broadcast(weights, dst, direction=1))]
+    if extent is None:
+        body = tvm.tir.SeqStmt([prologue, *transfers, tvm.tir.Evaluate(mma(dst, clear=False))])
+    else:
+        link_wait = tvm.tir.Evaluate(_unit_sync(16))
+        if fallback:
+            # A lexical scope around the link wait selects ordinary loop analysis.
+            link_wait = tvm.tir.LetStmt(tvm.tir.Var("link_wait_scope", "int32"), 0, link_wait)
+        tail = tvm.tir.Evaluate(mma(dst if conflict == "backedge" else ping, clear=False))
+        loop_body = [*transfers, link_wait, tail]
+        loop = tvm.tir.For(tvm.tir.Var("i", "int32"), 0, extent, tvm.tir.ForKind.SERIAL, tvm.tir.SeqStmt(loop_body))
+        body = tvm.tir.SeqStmt([prologue, loop, tvm.tir.Evaluate(mma(ping, clear=False))])
+    for buf in reversed(buffers):
+        body = tvm.tir.Allocate(buf.data, buf.dtype, buf.shape, True, tvm.tir.DeclBuffer(buf, body))
+    stmt = _with_thread_extent(body)
+    zz = make_zz_layout((32, 32))
+    nz = make_nz_layout((32, 32), [0, 1], (32, 32))
+    func = _primfunc_from_stmt(stmt).with_attr("layout_map", {activation: zz, accum: zz, weights: nz, ping: nz, dst: nz})
+    target = determine_target("Sunmmio", return_object=True)
+    mod = _resolve_transfer_units(tvm.IRModule({"main": func}), target, inject_sync=True)
+    src = codegen_sunmmio_suvm_mlir(mod)
+    validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+    tir = mod.script()
+    [broadcast] = [line for line in tir.splitlines() if "T.broadcast_(" in line]
+    ops = src.splitlines()
+    mma_indices = [i for i, line in enumerate(ops) if "suvm.tc.mma" in line]
+    first_mma, second_mma = mma_indices[:2]
+    [copy] = [i for i, line in enumerate(ops) if "suvm.copy_async" in line]
+    [submit] = [i for i, line in enumerate(ops) if "suvm.mcast.submit" in line]
+    barriers = [i for i, line in enumerate(ops) if "suvm.barrier.arrive_and_wait" in line]
+    assert "unit = odma1" in ops[copy]
+    assert first_mma < copy < min(barriers) < submit < second_mma
+
+    def wait_after(start, unit):
+        return next(i for i in range(start + 1, len(ops)) if "suvm.sync" in ops[i] and unit in ops[i].strip().split()[1].split(","))
+
+    tc_wait = wait_after(first_mma, "tc")
+    if extent != 0:
+        assert submit < wait_after(copy, "odma1")
+    vlink_wait = wait_after(submit, "vlink")
+    assert submit < vlink_wait < max(barriers)
+    if extent is not None:
+        assert ("tl.sunmmio_loop_deferred_sync" in tir) == (fallback and extent > 1)
+        assert ("tl.sunmmio_loop_carried_sync" in tir) == (not fallback and extent > 1)
+        loop_begin = next(i for i, line in enumerate(ops) if "scf.for" in line)
+        last_mma = mma_indices[-1]
+        assert first_mma < loop_begin < copy < submit < second_mma < last_mma
+        assert second_mma < wait_after(second_mma, "tc") < last_mma
+        if extent > 1:
+            if conflict != "none":
+                assert copy < tc_wait < min(barriers)
+            else:
+                assert submit < tc_wait < second_mma
+                assert "tl.comm_mcast_deferred_sync=6" in broadcast
+        return
+
+    expected_deferred = 2 if conflict == "both" else 6  # ODMA1 can overlap in both cases.
+    assert f"tl.comm_mcast_deferred_sync={expected_deferred}" in broadcast
+    assert vlink_wait < second_mma
+    if conflict == "both":
+        assert copy < tc_wait < min(barriers)
+    else:
+        assert submit < tc_wait < second_mma
 
 
 def test_broadcast_dynamic_row_mask_uses_per_group_barrier_ids(tmp_path):

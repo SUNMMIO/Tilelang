@@ -30,6 +30,7 @@ from tvm.target import Target
 
 from tilelang.jit.kernel import JITKernel
 from tilelang.cache import cached
+from tilelang.cache.kernel_cache import sunmmio_pipeline_cache_key
 from os import path, makedirs
 from logging import getLogger
 from tilelang.jit.param import Kernel
@@ -461,6 +462,9 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             self.func.set_mode(self.mode)
 
         key, kernel_args = self.func.parse_args(*args, **kwargs)
+        pipeline_key = sunmmio_pipeline_cache_key(self.target, self.execution_backend, self.pass_configs)
+        if pipeline_key is not None:
+            key = (key, pipeline_key)
         kernel = self._kernel_cache.get(key, None)
         if kernel is None:
             kernel = self.compile(*args, **kwargs)

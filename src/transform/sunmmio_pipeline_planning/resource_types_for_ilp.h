@@ -7,6 +7,7 @@
 
 #include "../../op/utils.h"
 #include "../../target/sunmmio/hardware_types.h"
+#include "../../target/sunmmio/sunmmio_async_op_info.h"
 #include "../../target/sunmmio_utils.h"
 
 #include <algorithm>
@@ -23,6 +24,8 @@ enum class IlpResourceType : int {
   kVectorCore = 1,
   kODMA0 = 2,
   kODMA1 = 3,
+  kVLink = 4,
+  kHLink = 5,
   kWsramIn = 6,
   kWsramOut = 7,
   kAsramIn = 8,
@@ -31,9 +34,9 @@ enum class IlpResourceType : int {
 };
 
 template <typename AccessInfoLike>
-std::vector<int>
-BuildIlpResources(const Stmt &stmt, DeviceType type,
-                  const std::vector<AccessInfoLike> &accesses) {
+std::vector<int> BuildIlpResources(const Stmt &stmt, DeviceType type,
+                                   const std::vector<AccessInfoLike> &accesses,
+                                   bool model_link_resources = false) {
   std::vector<int> resources;
   auto add_resource = [&](int resource) {
     if (std::find(resources.begin(), resources.end(), resource) ==
@@ -69,35 +72,34 @@ BuildIlpResources(const Stmt &stmt, DeviceType type,
 
   if (const auto *eval = stmt.as<EvaluateNode>()) {
     if (const auto *call = eval->value.as<CallNode>()) {
-      if (call->op.same_as(Op::Get("tl.dma_copy")) ||
-          call->op.same_as(Op::Get("tl.broadcast_")) ||
-          call->op.same_as(Op::Get("tl.sunmmio_layout_transform")) ||
-          call->op.same_as(Op::Get("tl.sunmmio_transpose"))) {
-        BufferRegion src_region = NormalizeToBufferRegion(call->args[0]);
-        // broadcast_ argument layout is:
-        //   args[0] = src region
-        //   args[1] = dst region
-        //   args[2] = direction
-        // Resource typing only needs the source/destination buffers, so always
-        // read the destination from args[1]. Using args[2] treats the integer
-        // direction enum as a BufferRegion and crashes ILP planning.
-        BufferRegion dst_region = NormalizeToBufferRegion(call->args[1]);
+      if (IsSunmmioAsyncODMAOp(call)) {
+        BufferRegion src = NormalizeToBufferRegion(call->args[0]);
+        BufferRegion dst = NormalizeToBufferRegion(call->args[1]);
         std::optional<SunmmioOdmaUnit> unit = GetSunmmioOdmaUnit(call);
         ICHECK(unit.has_value())
             << "Sunmmio pipeline planning requires resolved ODMA units";
         add_resource(static_cast<int>(*unit == SunmmioOdmaUnit::kOdma0
                                           ? IlpResourceType::kODMA0
                                           : IlpResourceType::kODMA1));
-        if (dst_region->buffer.scope() == "shared.wsram") {
+        if (model_link_resources && call->op.same_as(broadcast_())) {
+          const auto *direction =
+              call->args[kBroadcastArgDirection].as<IntImmNode>();
+          if (direction && direction->value == 0) {
+            add_resource(static_cast<int>(IlpResourceType::kHLink));
+          } else if (direction && direction->value == 1) {
+            add_resource(static_cast<int>(IlpResourceType::kVLink));
+          }
+        }
+        if (dst->buffer.scope() == "shared.wsram") {
           add_resource(static_cast<int>(IlpResourceType::kWsramIn));
         }
-        if (dst_region->buffer.scope() == "shared.asram") {
+        if (dst->buffer.scope() == "shared.asram") {
           add_resource(static_cast<int>(IlpResourceType::kAsramIn));
         }
-        if (src_region->buffer.scope() == "shared.wsram") {
+        if (src->buffer.scope() == "shared.wsram") {
           add_resource(static_cast<int>(IlpResourceType::kWsramOut));
         }
-        if (src_region->buffer.scope() == "shared.asram") {
+        if (src->buffer.scope() == "shared.asram") {
           add_resource(static_cast<int>(IlpResourceType::kAsramOut));
         }
         return resources;
