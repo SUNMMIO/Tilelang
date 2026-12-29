@@ -781,6 +781,17 @@ all-gather。无法确认当前数据归属时，读取会报错。硬件单元�
 python -m pytest -q testing/python/sunmmio/pipeline/test_sunmmio_mlp_reuse.py -m "not sunmmio_closed_runtime"
 ```
 
+**使用 `T.decl_buffer` 改变连续 RSRAM 的视图形状**
+
+两个视图可以共用同一份 RSRAM 分配。形状改变时，要求两者均为紧凑行主序、数据类型和元素总数相同、起始偏移为零。视图沿用原分配及同步依赖，不产生搬运。
+
+```python
+raw = T.alloc_buffer((2048,), T.bfloat16, scope="shared.rsram")
+matrix = T.decl_buffer((32, 64), T.bfloat16, data=raw.data)
+```
+
+此时 `matrix[i, j]` 读取 `raw[64 * i + j]`。截取 32 列后，相邻行的起点仍相差 64 个元素。建议先让 `T.Tiles` 自动推断分块。这个 BF16 例子还可显式使用 `tile_size=(1, 32)`。强制按连续的 32×32 块读取无法表达该行跨度，编译器会拒绝。类型变化、有填充的布局、MX 字段和非零偏移不适用这种形状变换。
+
 **`T.clear`**
 
 ```python

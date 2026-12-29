@@ -61,7 +61,7 @@ SunmmioMlirMemory::ReinterpretAtOrigin(const std::string &result_name,
                                        const SunMMIOType &view_type) {
   auto source = ctx_.LookupMLIRValue(storage.value);
   ICHECK(source && source.getDefiningOp<mlir::suvm::AllocOp>())
-      << "A reuse group must refer directly to its SRAM allocation";
+      << "An SRAM view must refer directly to its allocation";
   auto loc = type_.MakeDebugLoc("reinterpret_cast");
   // SUVM indexes the source layout, even when the result has another shape.
   auto rank = mlir::cast<mlir::suvm::MemTensorType>(source.getType()).getRank();

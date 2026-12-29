@@ -794,6 +794,17 @@ installed, omit the `-m` filter to include the numerical check.
 python -m pytest -q testing/python/sunmmio/pipeline/test_sunmmio_mlp_reuse.py -m "not sunmmio_closed_runtime"
 ```
 
+**Dense RSRAM views with `T.decl_buffer`**
+
+A different shape can share an RSRAM allocation when both views use dense row-major order, the same element type, the full element count and zero offset. The view retains the allocation and its synchronization dependencies. No data is moved.
+
+```python
+raw = T.alloc_buffer((2048,), T.bfloat16, scope="shared.rsram")
+matrix = T.decl_buffer((32, 64), T.bfloat16, data=raw.data)
+```
+
+Here `matrix[i, j]` uses the element `raw[64 * i + j]`. A 32-column slice has a row stride of 64. Start with automatic `T.Tiles` selection. On this BF16 view, `tile_size=(1, 32)` also works for the slice. A forced compact 32×32 load cannot represent this stride and is rejected. A different element type, padding, an MX field or a nonzero offset requires a different access strategy.
+
 **`T.clear`**
 
 ```python

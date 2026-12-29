@@ -29,6 +29,7 @@
 #include "../op/operator.h"
 #include "../op/region.h"
 #include "../op/utils.h"
+#include "../target/sunmmio_buffer_alias.h"
 #include "../target/sunmmio_utils.h"
 #include "../target/utils.h"
 #include "common/attr.h"
@@ -492,6 +493,34 @@ void SunmmioLayoutInferencePass::SeedImmutableLayouts(const PrimFunc &f) {
     }
     TryAssign(buf, layout, InferLevel::kStrict, -1, /*immutable=*/true);
   }
+  // A shape-changing RSRAM declaration is a view of the same bytes.
+  // Seeding independent defaults would give a flat allocation row-major
+  // order and its matrix alias ZZ order, without any layout transform.
+  // Reserve dense layouts before seeding operators, so conflicting GEMM or
+  // user constraints are diagnosed by the normal immutable-layout checks.
+  for (const auto &[var, buffers] : buffer_data_to_buffers_) {
+    if (buffers.size() < 2 || buffers[0].scope() != kSunmmioScopeRSRAM)
+      continue;
+    const Buffer &root = buffers[0];
+    bool reshape = false;
+    for (const auto &buf : buffers)
+      reshape |= !StructuralEqual()(root->shape, buf->shape);
+    if (!reshape)
+      continue;
+    auto backing = sunmmio::MakeRowMajor(root->shape);
+    for (const auto &buf : buffers) {
+      ICHECK(buf.scope() == kSunmmioScopeRSRAM &&
+             !sunmmio::IsMXDType(buf->dtype) &&
+             !mx_views_.count(buf->data.get()) &&
+             CanAdaptSunmmioAliasLayout(root, backing, buf))
+          << "RSRAM DeclBuffer must be a full dense view of the same dtype "
+             "at offset zero: "
+          << root->name << " -> " << buf->name;
+      TryAssign(buf, sunmmio::MakeRowMajor(buf->shape), InferLevel::kStrict, -1,
+                /*immutable=*/true);
+    }
+  }
+
   if (!unresolved_fields_) {
     for (const TileOperator &op : op_list_) {
       const auto *copy = op.as<CopyNode>();
