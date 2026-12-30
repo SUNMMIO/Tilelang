@@ -289,6 +289,19 @@ def guarded_send_kernel(case, world_size: int = 1):
                     T.assume(limit == 0)
                     if count > 0 and rank_id < 2 and rank_id <= limit:
                         T.dist.put(src, dst, 2, signal=signals[0])
+                elif case == "overwrite":
+                    ctrl[0] = 0
+                    updated = ctrl[0]
+                    if count != updated:
+                        T.dist.put(src, dst, (rank_id + 1) % world_size, signal=signals[0])
+                elif case in ("query", "alias"):
+                    first = T.dist.test_signal(signals[1], expected_delta=1)
+                    if case == "query":
+                        second = T.dist.test_signal(signals[1], expected_delta=1)
+                    else:
+                        second = first
+                    if not first and second and rank_id < 2:
+                        T.dist.put(src, dst, 2, signal=signals[0])
                 elif case == "empty_iteration":
                     for i in T.serial(2):
                         if i == 0 and count > 0:
@@ -346,9 +359,22 @@ def test_load_guard_respects_column_and_enclosing_constraints(case):
     assert signal_counts(planned)["sram_flagreg_value"] == 4
 
 
-def test_load_guard_cannot_hide_multiple_senders_in_one_column():
+@pytest.mark.parametrize("case", ["same_column", "query"])
+def test_guard_cannot_hide_multiple_senders_in_one_column(case):
     with pytest.raises(tvm.error.InternalError, match="multiple physical senders"):
-        _plan_guarded_send("same_column")
+        _plan_guarded_send(case)
+
+
+def test_reusing_one_query_result_cannot_create_extra_senders():
+    planned = _plan_guarded_send("alias")
+    (put,) = collect_calls(planned, "tl.tileop.dist_put")
+    assert int(put.annotations["tl.dist.put_locality"]) == 0
+
+
+def test_loads_separated_by_a_store_can_observe_different_values():
+    planned = _plan_guarded_send("overwrite")
+    (put,) = collect_calls(planned, "tl.tileop.dist_put")
+    assert int(put.annotations["tl.dist.put_locality"]) == 2
 
 
 def test_inactive_iteration_keeps_cross_row_route_guard():

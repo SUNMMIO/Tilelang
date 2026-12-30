@@ -906,6 +906,25 @@ private:
     bool per_source;
   };
 
+  bool DependsOnBufferLoad(const PrimExpr &expr) const {
+    if (RouteExprBufferLoadDetector().Detect(expr))
+      return true;
+    return UsesVar(expr, [&](const VarNode *v) {
+      auto it = snapshot_reads_buffer_.find(v);
+      return it != snapshot_reads_buffer_.end() && it->second;
+    });
+  }
+
+  bool IsUniformAcrossRows(const PrimExpr &predicate, const Var &core) {
+    // Each row may observe a different value even when a query or load has
+    // no explicit core argument.
+    if (UsesVar(predicate, [&](const VarNode *v) {
+          return snapshot_reads_buffer_.count(v) != 0;
+        }))
+      return false;
+    return IsRowInvariantPredicate(predicate, core);
+  }
+
   SendGuard PrepareGuard(const PrimExpr &guard, const Var &current_core) {
     // Only reuse the proof when source substitution is a no-op. This says
     // nothing about whether different senders read the same runtime value.
@@ -937,8 +956,7 @@ private:
     PrimExpr dst_row = ResolveExpr(dst_row_expr, substitution);
     const bool data_only = IsDistNoSignal(signal);
     const char *name = data_only ? "T.dist.put_data" : "T.dist signal topology";
-    ICHECK(!RouteExprBufferLoadDetector().Detect(dst_rank) &&
-           !RouteExprBufferLoadDetector().Detect(dst_row))
+    ICHECK(!DependsOnBufferLoad(dst_rank) && !DependsOnBufferLoad(dst_row))
         << name << " destination cannot depend on BufferLoad";
     ValidateResolvedEndpoint(dst_rank, dst_row, name);
     int64_t dst_rank_value = RequireIntImm(
@@ -969,7 +987,7 @@ private:
         auto at_rank = Substitute(Substitute(control, let_bindings_),
                                   {{rank_id_, I32(src_rank)}});
         ICHECK(!unproven_loop_depth_ &&
-               IsRowInvariantPredicate(at_rank, current_core))
+               IsUniformAcrossRows(at_rank, current_core))
             << "local cross-row barrier requires loop bounds and active "
                "condition uniform across rows; use a row-uniform condition or "
                "separate slots";
@@ -978,11 +996,11 @@ private:
     }
     if (data_only) {
       if (dst_row_value != src_row) {
-        // The staging multicast has a column-wide barrier. Expand snapshots
+        // The staging multicast has a column-wide barrier. Expand aliases
         // before checking participation, but keep the row symbolic.
         auto at_rank = Substitute(Substitute(predicate_, let_bindings_),
                                   {{rank_id_, I32(src_rank)}});
-        ICHECK(IsRowInvariantPredicate(at_rank, current_core))
+        ICHECK(IsUniformAcrossRows(at_rank, current_core))
             << "Cross-row T.dist.put_data requires a condition uniform across "
                "rows in each column";
       }
@@ -995,9 +1013,8 @@ private:
       predicate = analyzer_->Simplify(And(predicate, resolved.active));
     }
     if (!resolved.allows_sender_dynamic) {
-      ICHECK(!RouteExprBufferLoadDetector().Detect(
-                 ResolveExpr(predicate_, substitution)) &&
-             !RouteExprBufferLoadDetector().Detect(predicate))
+      ICHECK(!DependsOnBufferLoad(ResolveExpr(predicate_, substitution)) &&
+             !DependsOnBufferLoad(predicate))
           << "T.dist signal update condition depends on sender-local "
              "BufferLoad; the receiver cannot derive its expected value";
     }
@@ -1079,7 +1096,7 @@ private:
       auto rank_guard = Substitute(guard, rank_binding);
       if (analyzer_->CanProve(Not(rank_guard)))
         continue;
-      ICHECK(IsRowInvariantPredicate(rank_guard, current_core))
+      ICHECK(IsUniformAcrossRows(rank_guard, current_core))
           << "T.dist.routed_put must be guarded by a condition that is uniform "
              "across rows. Move source-row selection into the route table";
       PrimExpr active = guard;
@@ -1175,9 +1192,18 @@ private:
   }
 
   Stmt VisitStmt_(const LetStmtNode *op) final {
+    // Separate loads or queries can return different values. Keep each SSA
+    // snapshot for proofs, tracking its origin for routing legality checks.
+    PrimExpr value = Substitute(op->value, let_bindings_);
+    if (!op->var.dtype().is_handle() &&
+        SideEffect(value) > CallEffectKind::kPure) {
+      snapshot_reads_buffer_.emplace(op->var.get(), DependsOnBufferLoad(value));
+      VisitStmt(op->body);
+      snapshot_reads_buffer_.erase(op->var.get());
+      return tvm::ffi::GetRef<Stmt>(op);
+    }
     Map<Var, PrimExpr> old_bindings = let_bindings_;
-    let_bindings_.Set(
-        op->var, analyzer_->Simplify(Substitute(op->value, let_bindings_)));
+    let_bindings_.Set(op->var, analyzer_->Simplify(value));
     VisitStmt(op->body);
     let_bindings_ = std::move(old_bindings);
     return tvm::ffi::GetRef<Stmt>(op);
@@ -1206,6 +1232,7 @@ private:
   std::unordered_map<const VarNode *, size_t> group_indices_;
   std::unordered_map<const VarNode *, int64_t> group_counts_;
   std::unordered_set<const VarNode *> auto_signals_;
+  std::unordered_map<const VarNode *, bool> snapshot_reads_buffer_;
   std::unordered_set<const VarNode *> uniform_loop_vars_;
   int unproven_loop_depth_{0};
   std::unordered_map<SignalTopologyKey, SignalTopologyInfo,

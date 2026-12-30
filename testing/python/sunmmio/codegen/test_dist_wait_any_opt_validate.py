@@ -167,6 +167,36 @@ def producer_before_wait_any(*, placement="before", read="snapshot", evaluate=Fa
     return tvm.IRModule({"leaf_probe": func})
 
 
+@tilelang.jit(target="sunmmio")
+def query_guard_kernel(mode, world_size: int = 1):
+    @T.prim_func
+    def main(rank: T.dist.RankId):
+        with T.Kernel():
+            signals = T.dist.signals(2, kind=T.dist.SignalKind.SRAM_FLAGREG_INC, expect="manual")
+            ack = T.dist.signals(1, kind=T.dist.SignalKind.SRAM_FLAGREG_INC, expect="manual")
+            src = T.alloc_shared((32,), T.int32)
+            dst = T.alloc_shared((32,), T.int32)
+            T.fill(src, 1)
+            if mode == "test_signal":
+                first = T.dist.test_signal(signals[0], expected_delta=1)
+                second = T.dist.test_signal(signals[0], expected_delta=1)
+                send = not first and second
+            else:
+                completion = T.dist.completion(signals, expected_deltas=src[0:2])
+                if mode == "try_wait_any":
+                    first = T.dist.try_wait_any(completion)
+                    second = T.dist.try_wait_any(completion)
+                else:
+                    first = T.dist.wait_any(completion)
+                    second = T.dist.wait_any(completion)
+                send = first != second
+            if send:
+                T.dist.put(src, dst, (rank + 1) % world_size, signal=ack[0])
+            T.dist.submit()
+
+    return main
+
+
 def generate(factory, tmp_path, **kwargs):
     case_name = tmp_path.name
     kernel = factory.get_tir(world_size=4, **kwargs)
@@ -176,6 +206,20 @@ def generate(factory, tmp_path, **kwargs):
     source = codegen_sunmmio_suvm_mlir(result.device_mod, log_case_name=case_name)
     validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-device-validate"))
     return result, source
+
+
+@pytest.mark.parametrize("mode", ["test_signal", "try_wait_any", "wait_any"])
+def test_independent_queries_preserve_conditional_send(tmp_path, mode):
+    result, source = generate(query_guard_kernel, tmp_path, mode=mode)
+    observations = {0: [0, 1]} if mode == "test_signal" else {0: 1, 1: 1}
+    batches, _ = trace_suvm_control_flow(result, source, rank_id=0, signal_values=observations)
+    assert len(batches) == 1
+    data, ack = batches[0]
+    assert data[:2] == ("data", 1)
+    assert ack == ("signal", 1, 2, None)
+    if mode in ("test_signal", "try_wait_any"):
+        batches, _ = trace_suvm_control_flow(result, source, rank_id=0, signal_values={0: 0, 1: 0})
+        assert not batches
 
 
 def trace_leaf(
