@@ -344,6 +344,7 @@ def gemm_reduce_scatter_ring_kernel_factory(
     return main
 
 
+@pytest.mark.parametrize("dist_mode", ["direct", "proxy"])
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize(
     "factory",
@@ -353,12 +354,12 @@ def gemm_reduce_scatter_ring_kernel_factory(
         pytest.param(gemm_reduce_scatter_ring_kernel_factory, id="ring"),
     ],
 )
-def test_full_workload_codegen_validates(tmp_path, factory, world_size):
+def test_full_workload_codegen_validates(tmp_path, dist_mode, factory, world_size):
     func = factory.get_tir(num_rows=world_size * 256, num_columns=128, reduction_size=world_size * 128, world_size=world_size)
     (tmp_path / "input_tir.py").write_text(func.script())
     write_sunmmio_codegen_logs(case_name=tmp_path.name, kernel=func)
     (tmp_path / "phase.txt").write_text("TIR lowering\n")
-    result = lower_to_device_tir(func)
+    result = lower_to_device_tir(func, pass_configs={"tl.sunmmio_dist_mode": dist_mode})
     (tmp_path / "device_tir.py").write_text(result.device_mod.script())
     write_sunmmio_codegen_logs(case_name=tmp_path.name, tir_mod=result.device_mod)
     (tmp_path / "phase.txt").write_text("SUVM codegen\n")
@@ -372,19 +373,26 @@ def test_full_workload_codegen_validates(tmp_path, factory, world_size):
     assert "suvm.dist.signal_wait" in source or "suvm.dist.signal_fetch" in source
     assert source.rindex("suvm.dist.flush") < source.rindex("return")
     if factory is gemm_reduce_scatter_ring_kernel_factory:
-        # The first round never sends. Later rounds always submit a barrier
-        # before overwriting current_chunk, so only the exit drain remains.
+        # Only Direct can infer sender completion from the barrier submit.
+        # Proxy protects current_chunk before the loop overwrites it.
         assert source.count("suvm.dist.batch_submit") == 2
         assert source.count("suvm.dist.flush") == 1
-        assert source.rindex("suvm.copy_async") < source.index("suvm.dist.flush")
+        if dist_mode == "proxy":
+            assert source.rindex("suvm.dist.batch_submit") < source.index("suvm.dist.flush") < source.rindex("suvm.copy_async")
+        else:
+            assert source.rindex("suvm.copy_async") < source.index("suvm.dist.flush")
     if factory in (gemm_reduce_scatter_direct_kernel_factory, gemm_reduce_scatter_direct_dual_slot_kernel_factory):
-        # Direct SuComm drains the previous chain inside each nonempty submit.
-        # Only the final drain remains in both schedules.
-        assert len(collect_calls(result.device_mod, "tl.dist_wait_send")) == 1
-        assert source.count("suvm.dist.flush") == 1
+        # With four ranks, a proxy sender may still be reading slot 0 when
+        # the next round wants to reuse it, even after the receiver ACK.
+        reuse = factory is gemm_reduce_scatter_direct_dual_slot_kernel_factory and world_size == 4
+        drains = 2 if dist_mode == "proxy" and reuse else 1
+        assert len(collect_calls(result.device_mod, "tl.dist_wait_send")) == drains
+        assert source.count("suvm.dist.flush") == drains
+        if drains == 2:
+            assert source.index("suvm.dist.flush") < source.index("suvm.tc.mma")
         assert source.index("suvm.tc.mma") < source.index("suvm.dist.batch_put") < source.index("suvm.dist.batch_submit")
-        assert source.rindex("suvm.dist.batch_submit") < source.index("suvm.dist.flush")
-        if factory is gemm_reduce_scatter_direct_dual_slot_kernel_factory and world_size == 4:
+        assert source.rindex("suvm.dist.batch_submit") < source.rindex("suvm.dist.flush")
+        if reuse:
             # Slot 0 is reused in round 2 and still needs the receiver's consumed signal.
             assert source.index("suvm.dist.signal_wait") < source.index("suvm.tc.mma")
 

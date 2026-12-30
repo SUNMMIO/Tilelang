@@ -98,6 +98,9 @@ public:
                                const SunMMIOValue &index,
                                const std::optional<SunMMIOValue> &value) = 0;
   virtual void DistBatchSubmit(const SunMMIOValue &batch) = 0;
+  virtual SunMMIOValue DistBatchSubmitSeq(const std::string &name,
+                                          const SunMMIOValue &batch) = 0;
+  virtual void DistWait(const SunMMIOValue &sequence) = 0;
   virtual void DistSignalWait(const SunMMIOValue &signal,
                               const SunMMIOValue &index,
                               const SunMMIOValue &expected) = 0;
@@ -520,6 +523,7 @@ private:
   std::unordered_map<const tir::CallNode *, size_t> dist_batch_for_call_;
   std::unordered_map<const tir::StmtNode *, std::vector<size_t>> dist_begins_;
   std::unordered_map<const tir::ForNode *, DistForPlan> dist_for_plans_;
+  std::unordered_map<int64_t, SunMMIOValue> dist_sequences_;
   std::unordered_map<size_t, SunMMIOValue> dist_batches_;
   std::unordered_map<std::string, SunMMIOValue> dist_signals_;
   SunMMIOValue EmitMXPackOrUnpack(const tir::CallNode *op, bool is_pack);

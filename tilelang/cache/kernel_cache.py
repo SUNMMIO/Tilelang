@@ -53,7 +53,7 @@ def sunmmio_pipeline_cache_key(target, execution_backend, pass_configs) -> tuple
         and not strict
         and os.getenv("TL_SUNMMIO_DISABLE_GCD_SCALING", "").lower() in {"1", "true", "yes", "on"}
     )
-    return mode, profile, strict, fallback, faster, disable_gcd
+    return mode, profile, strict, fallback, faster, disable_gcd, config.get("tl.sunmmio_dist_mode", "direct")
 
 
 class KernelCache:

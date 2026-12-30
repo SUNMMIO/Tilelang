@@ -628,18 +628,23 @@ if(USE_SUNMMIO)
   endforeach()
   unset(_tilelang_npuir_tool)
   if(SUNMMIO_TOOLCHAIN AND TARGET npuir-device-lib)
-    get_target_property(_suvm_device_ir npuir-device-lib NPUIR_DEVICE_LIB)
-    set(_suvm_device_product "${CMAKE_BINARY_DIR}/bin/suvm_device.ll")
-    add_custom_command(
-      OUTPUT "${_suvm_device_product}"
-      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
-      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_suvm_device_ir}" "${_suvm_device_product}"
-      DEPENDS npuir-device-lib "${_suvm_device_ir}"
-      VERBATIM
-    )
-    add_custom_target(tilelang-suvm-device-lib DEPENDS "${_suvm_device_product}")
+    set(_suvm_products)
+    foreach(_property IN ITEMS NPUIR_DEVICE_LIB NPUIR_PROXY_LIB NPUIR_PROXY_ELF)
+      get_target_property(_source npuir-device-lib ${_property})
+      get_filename_component(_name "${_source}" NAME)
+      set(_product "${CMAKE_BINARY_DIR}/bin/${_name}")
+      add_custom_command(
+        OUTPUT "${_product}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_source}" "${_product}"
+        DEPENDS npuir-device-lib "${_source}"
+        VERBATIM
+      )
+      list(APPEND _suvm_products "${_product}")
+    endforeach()
+    add_custom_target(tilelang-suvm-device-lib DEPENDS ${_suvm_products})
     add_dependencies(tilelang tilelang-suvm-device-lib)
-    install(FILES "${_suvm_device_product}" DESTINATION tilelang/bin)
+    install(FILES ${_suvm_products} DESTINATION tilelang/bin)
   endif()
 endif()
 

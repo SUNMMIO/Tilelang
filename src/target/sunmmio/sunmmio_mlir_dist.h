@@ -20,6 +20,9 @@ public:
                    const SunMMIOValue &signal, const SunMMIOValue &index,
                    const std::optional<SunMMIOValue> &value);
   void BatchSubmit(const SunMMIOValue &batch);
+  SunMMIOValue BatchSubmitSeq(const std::string &name,
+                              const SunMMIOValue &batch);
+  void Wait(const SunMMIOValue &sequence);
   void SignalWait(const SunMMIOValue &signal, const SunMMIOValue &index,
                   const SunMMIOValue &expected);
   SunMMIOValue SignalFetch(const std::string &name, const SunMMIOValue &signal,

@@ -53,3 +53,20 @@ def test_planner_cache_keys(monkeypatch, mode, option, before, after, config, ch
     assert (first is not second) == changes
     assert (key != other_key) == changes
     assert lookup(before) == (first, key)
+
+
+def test_dist_mode_separates_both_cache_levels(monkeypatch):
+    kernel = _make_jit({"tl.sunmmio_dist_mode": "direct"})
+    main = kernel.get_tir()
+    monkeypatch.setattr(kernel, "compile", object)
+
+    def lookup(mode):
+        kernel.pass_configs["tl.sunmmio_dist_mode"] = mode
+        key = SunmmioKernelCache()._generate_key(main, None, "sunmmio_sunsim", args=(), target="sunmmio", pass_configs=kernel.pass_configs)
+        return kernel(), key
+
+    direct, direct_key = lookup("direct")
+    proxy, proxy_key = lookup("proxy")
+    assert direct is not proxy
+    assert direct_key != proxy_key
+    assert lookup("direct") == (direct, direct_key)

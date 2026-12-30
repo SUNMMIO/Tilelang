@@ -123,6 +123,8 @@ static constexpr const char *kDisableThreadStorageSync =
 static constexpr const char *kDisableSunmmioPipeline =
     "tl.disable_sunmmio_pipeline";
 
+static constexpr const char *kSunmmioDistMode = "tl.sunmmio_dist_mode";
+
 static constexpr const char *kSunmmioPipelineMode = "tl.sunmmio_pipeline_mode";
 
 static constexpr const char *kSunmmioGemmTwoCommunications =

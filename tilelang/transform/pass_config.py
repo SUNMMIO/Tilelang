@@ -137,6 +137,9 @@ class PassConfigKey(str, Enum):
     TL_DISABLE_SUNMMIO_PIPELINE = "tl.disable_sunmmio_pipeline"
     """Disable Sunmmio pipeline planning and injection. Default: False"""
 
+    TL_SUNMMIO_DIST_MODE = "tl.sunmmio_dist_mode"
+    """SunSim inter-rank transport. Select "direct" (default) or "proxy" at compile time."""
+
     TL_SUNMMIO_PIPELINE_MODE = "tl.sunmmio_pipeline_mode"
     """Select Sunmmio pipeline implementation. Accepts: "greedy", "ilp". Default: "greedy"."""
 

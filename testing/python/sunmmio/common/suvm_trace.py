@@ -249,6 +249,12 @@ def trace_suvm_control_flow(result, source, *, signal_values=None, max_loop_iter
                 events.append(("submit", tuple(args[0])))
                 if args[0]:
                     batches.append(tuple(args[0]))
+                if lhs is None:
+                    continue
+                # Model application submissions only. Startup is not traced.
+                output = len(batches) if args[0] else 0
+            elif op.startswith("suvm.dist.wait "):
+                events.append(("wait_send", args[0]))
                 continue
             elif op.startswith("suvm.dist.flush"):
                 events.append(("flush",))

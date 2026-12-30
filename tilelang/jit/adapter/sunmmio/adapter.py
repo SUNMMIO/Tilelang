@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import operator
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 from collections.abc import Sequence
@@ -18,6 +19,7 @@ from tilelang.utils.target import determine_target, target_is_sunmmio
 
 from .abi import RuntimeScalarSourceKind, SunmmioKernelABI, _require_primary_prim_func, resolve_dimension
 from .libgen import (
+    SUNMMIO_PROXY_ENTRY,
     SunmmioKernelArtifact,
     SunmmioLibraryGenerator,
     SunmmioSuDeckLibraryGenerator,
@@ -244,7 +246,9 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
     """
 
     def _make_lib_generator(self, verbose: bool) -> SunmmioSunsimLibraryGenerator:
-        return SunmmioSunsimLibraryGenerator(self.target, self.kernel_name, verbose, requires_sucomm=self.abi.requires_sucomm)
+        return SunmmioSunsimLibraryGenerator(
+            self.target, self.kernel_name, verbose, requires_sucomm=self.abi.requires_sucomm, requires_proxy=self.abi.requires_proxy
+        )
 
     def _convert_torch_func(self) -> Callable[..., Any]:
         if self.result_idx:
@@ -302,6 +306,19 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
         if not {"device_mesh_nrow_4", "device_mesh_ncol_4"} <= mesh_features:
             raise ValueError("Sunmmio CommGroup requires a 4x4 mesh on each chip.")
 
+        if self.abi.requires_proxy:
+            if not artifact.proxy_elf_path.is_file():
+                raise FileNotFoundError(f"Missing SuComm CCU kernel at {artifact.proxy_elf_path}.")
+            if not isinstance(getattr(group, "_compute_launches", None), dict) or not isinstance(
+                getattr(group, "_comm_launches", None), dict
+            ):
+                raise RuntimeError("SuComm Proxy requires SunSim compute and communication launch tables.")
+            for rank in range(world_size):
+                for role in ("compute", "comm"):
+                    scope = getattr(group[rank], role, None)
+                    if not callable(getattr(scope, "launch", None)):
+                        raise RuntimeError(f"SuComm Proxy requires SunSim group[{rank}].{role}.launch().")
+
         workdir = Path(working_dir) if working_dir is not None else None
         device_args = self._prepare_group_args(sunsim.commgroup.GlobalTensor, group, rank_args, rank_index)
         staged = group._tensors
@@ -324,6 +341,32 @@ class SunmmioSunsimKernelAdapter(SunmmioKernelAdapter):
             for args, hidden in zip(device_args, bindings, strict=True):
                 args.extend(hidden)
         self._check_staged_tensors(sunsim, group, device_args, staged)
+        if not self.abi.requires_proxy:
+            return self._launch_group(group, artifact, device_args, timeout, workdir)
+
+        with self._proxy_launches(group, artifact.proxy_elf_path):
+            return self._launch_group(group, artifact, device_args, timeout, workdir)
+
+    @staticmethod
+    @contextmanager
+    def _proxy_launches(group, proxy_elf: Path):
+        # SunSim retains both registrations for replay. A proxy compute ELF
+        # cannot run without its CCU, so restore the pair even on launch errors.
+        compute = group._compute_launches
+        comm = group._comm_launches
+        saved_compute, saved_comm = compute.copy(), comm.copy()
+        try:
+            for rank in range(len(group)):
+                group[rank].comm.launch(proxy_elf, SUNMMIO_PROXY_ENTRY, args=[])
+            yield
+        finally:
+            compute.clear()
+            compute.update(saved_compute)
+            comm.clear()
+            comm.update(saved_comm)
+
+    @staticmethod
+    def _launch_group(group, artifact, device_args, timeout, workdir):
         for rank, args in enumerate(device_args):
             group[rank].compute.launch(artifact.elf_path, artifact.runtime_kernel_name, args=args)
         return group.run(timeout=timeout, working_dir=workdir)

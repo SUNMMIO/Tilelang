@@ -12,6 +12,7 @@ from .libgen import (
     SUNMMIO_KERNEL_LLVM_IR_FILE,
     SUNMMIO_KERNEL_MLIR_FILE,
     SUNMMIO_KERNEL_TIR_FILE,
+    SUNMMIO_PROXY_ELF_FILE,
     SUNMMIO_SUDECK_LAUNCH_MODULE_FILE,
     SUNMMIO_SUDECK_LAUNCHER_LIB_FILE,
 )
@@ -27,8 +28,8 @@ class SunmmioKernelCache(KernelCache):
 
     def _generate_key(self, func, out_idx, execution_backend="tvm_ffi", *args, **kwargs) -> str:
         key = super()._generate_key(func, out_idx, execution_backend, *args, **kwargs)
-        # v6 records the per-core footprints of local multi-rank tensors.
-        return sha256(f"sunmmio-abi-v6:{key}".encode()).hexdigest()
+        # v7 pairs the compute ELF with its transport mode and optional CCU ELF.
+        return sha256(f"sunmmio-abi-v7:{key}".encode()).hexdigest()
 
     def _save_kernel_source_code_to_disk(self, kernel: JITKernel, cache_path: str, verbose: bool = False):
         return
@@ -51,6 +52,9 @@ class SunmmioKernelCache(KernelCache):
             raise RuntimeError("Sunmmio libgen did not materialize an ELF before cache persistence.")
 
         self._copy_file(artifact.elf_path, cache_dir / artifact.elf_path.name)
+
+        if kernel.adapter.abi.requires_proxy:
+            self._copy_file(artifact.proxy_elf_path, cache_dir / SUNMMIO_PROXY_ELF_FILE)
 
         if artifact.mlir_path is None:
             raise RuntimeError("Sunmmio cache persistence requires an MLIR artifact path.")
@@ -105,6 +109,7 @@ class SunmmioKernelCache(KernelCache):
         target_host,
         out_idx,
         execution_backend,
+        pass_configs=None,
         **_cache_options,
     ) -> JITKernel | None:
         if not device_kernel_source or not kernel_params:
@@ -113,6 +118,13 @@ class SunmmioKernelCache(KernelCache):
         abi = self._load_abi_metadata(kernel_lib_path)
         if abi is None:
             self.logger.warning("Ignoring cached Sunmmio kernel: missing or invalid ABI metadata")
+            return None
+        configs = pass_configs or {}
+        if abi.requires_sucomm and abi.dist_mode != configs.get("tl.sunmmio_dist_mode", "direct"):
+            self.logger.warning("Ignoring cached Sunmmio kernel with a different transport mode")
+            return None
+        if abi.requires_proxy and not Path(kernel_lib_path).with_name(SUNMMIO_PROXY_ELF_FILE).is_file():
+            self.logger.warning("Ignoring cached Sunmmio Proxy kernel without its CCU ELF")
             return None
         if execution_backend != "sunmmio_sunsim" and not self._has_sudeck_launch_artifacts(kernel_lib_path):
             self.logger.warning("Cannot build Sunmmio SuDeck kernel from cache: missing launch module artifacts")
@@ -123,6 +135,7 @@ class SunmmioKernelCache(KernelCache):
             execution_backend=execution_backend,
             target=target,
             target_host=target_host,
+            pass_configs=pass_configs,
             from_database=True,
         )
         if execution_backend == "sunmmio_sunsim":

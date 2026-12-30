@@ -45,6 +45,9 @@ public:
                        const SunMMIOValue &signal, const SunMMIOValue &index,
                        const std::optional<SunMMIOValue> &value) final;
   void DistBatchSubmit(const SunMMIOValue &batch) final;
+  SunMMIOValue DistBatchSubmitSeq(const std::string &name,
+                                  const SunMMIOValue &batch) final;
+  void DistWait(const SunMMIOValue &sequence) final;
   void DistSignalWait(const SunMMIOValue &signal, const SunMMIOValue &index,
                       const SunMMIOValue &expected) final;
   SunMMIOValue DistSignalFetch(const std::string &name,

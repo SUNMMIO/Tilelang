@@ -34,6 +34,9 @@ inline constexpr const char *kDistPutRowCases = "tl.dist.put_row_cases";
 inline constexpr const char *kDistRemoteRows = "tl.dist.remote_rows";
 enum PutLocality { kPutLocal = 1, kPutRemote = 2 };
 
+// A compile-time link between a submit and a dominated prefix wait. The
+// associated runtime sequence is returned by SuComm, never inferred from it.
+inline constexpr const char *kDistSequenceAttr = "tl.dist.sequence";
 inline constexpr const char *kDistWorldSizeAttr = "tl.dist.world_size";
 inline constexpr const char *kDistSignalCountsAttr = "tl.dist.signal_counts";
 inline constexpr const char *kDistCompilerRegionAttr =

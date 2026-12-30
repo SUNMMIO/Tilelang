@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
@@ -172,6 +173,8 @@ _C_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PathLike = str | os.PathLike[str]
 
 SUNMMIO_KERNEL_ELF_FILE = "kernel.elf"
+SUNMMIO_PROXY_ELF_FILE = "sucomm_proxy.elf"
+SUNMMIO_PROXY_ENTRY = "ccu_sucomm_proxy"
 SUNMMIO_KERNEL_OBJ_FILE = "kernel.o"
 SUNMMIO_KERNEL_TIR_FILE = "kernel.tir"
 SUNMMIO_KERNEL_MLIR_FILE = "kernel.mlir"
@@ -190,6 +193,10 @@ class SunmmioKernelArtifact:
     build_dir: Path
     runtime_kernel_name: str
     tir_path: Path | None = None
+
+    @property
+    def proxy_elf_path(self) -> Path:
+        return self.build_dir / SUNMMIO_PROXY_ELF_FILE
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "elf_path", Path(self.elf_path))
@@ -721,10 +728,15 @@ class SunmmioSuDeckLibraryGenerator(SunmmioLibraryGenerator):
 class SunmmioSunsimLibraryGenerator(SunmmioLibraryGenerator):
     """Build a sunsim-loadable ELF from Sunmmio LLVM IR."""
 
-    def __init__(self, target: Target, kernel_name: str, verbose: bool = False, *, requires_sucomm: bool = False):
+    def __init__(
+        self, target: Target, kernel_name: str, verbose: bool = False, *, requires_sucomm: bool = False, requires_proxy: bool = False
+    ):
         super().__init__(target, verbose)
         self.runtime_kernel_name = kernel_name
+        if requires_proxy and not requires_sucomm:
+            raise ValueError("Proxy execution requires SuComm.")
         self.requires_sucomm = requires_sucomm
+        self.requires_proxy = requires_proxy
 
     def compile_lib(
         self,
@@ -746,9 +758,15 @@ class SunmmioSunsimLibraryGenerator(SunmmioLibraryGenerator):
         thunk_path = self._write_main_thunk(build_dir)
         kernel_ir = llvm_path
         if self.requires_sucomm:
-            device_ir = find_npuir_tool("npuir-compile").with_name("suvm_device.ll")
+            library = "suvm_device_proxy.ll" if self.requires_proxy else "suvm_device.ll"
+            device_ir = find_npuir_tool("npuir-compile").with_name(library)
             if not device_ir.is_file():
                 raise FileNotFoundError(f"SuComm kernels require the NPU-IR device library at {device_ir}. Rebuild with SUNMMIO_TOOLCHAIN.")
+            if self.requires_proxy:
+                proxy = device_ir.with_name(SUNMMIO_PROXY_ELF_FILE)
+                if not proxy.is_file():
+                    raise FileNotFoundError(f"Missing SuComm CCU kernel at {proxy}. Rebuild with SUNMMIO_TOOLCHAIN.")
+                shutil.copyfile(proxy, build_dir / SUNMMIO_PROXY_ELF_FILE)
             kernel_ir = build_dir / "kernel.linked.ll"
             _run_command(
                 [sunmmio_toolchain.root / "clang/bin/llvm-link", "-S", "-o", kernel_ir, llvm_path, device_ir],

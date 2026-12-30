@@ -275,16 +275,17 @@ def flash_decode_allgather_overlap_meta_wait_any_kernel_factory(
     return main
 
 
+@pytest.mark.parametrize("dist_mode", ["direct", "proxy"])
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize("factory", [pytest.param(flash_decode_allgather_overlap_meta_wait_any_kernel_factory, id="overlap_meta")])
-def test_full_workload_codegen_validates(tmp_path, factory, world_size):
+def test_full_workload_codegen_validates(tmp_path, dist_mode, factory, world_size):
     func = factory.get_tir(
         batch=4, heads=256, kv_heads=8, seqlen_kv=world_size * 256, dim=128, block_kv=128, num_stages=2, world_size=world_size
     )
     (tmp_path / "input_tir.py").write_text(func.script())
     write_sunmmio_codegen_logs(case_name=tmp_path.name, kernel=func)
     (tmp_path / "phase.txt").write_text("TIR lowering\n")
-    result = lower_to_device_tir(func)
+    result = lower_to_device_tir(func, pass_configs={"tl.sunmmio_dist_mode": dist_mode})
     (tmp_path / "device_tir.py").write_text(result.device_mod.script())
     write_sunmmio_codegen_logs(case_name=tmp_path.name, tir_mod=result.device_mod)
     (tmp_path / "phase.txt").write_text("SUVM codegen\n")

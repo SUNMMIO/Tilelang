@@ -2,7 +2,7 @@
 
 本目录包含六类通信与计算组合 kernel，覆盖 2 Rank 和 4 Rank 下的数据交换、计算重叠和缓冲复用。
 每个用例通过生产 lowering 生成 device TIR 和 SUVM MLIR，再由 `npuir-opt` 验证 A4E 编译约束。
-这些用例由 SunMMIO 的 pytest 套件收集，验证范围是编译和生成的 IR。
+每个组合分别以 Direct 和 Proxy 传输模式验证，共 44 项。调度名中的 Direct 表示直传算法，两种传输模式均可使用该算法。验证范围是编译和生成的 IR。
 
 ## Codegen 示例与日志
 
@@ -25,7 +25,7 @@ python -m pytest -c testing/pytest.ini -q testing/python/sunmmio/inter_rank/kern
 
 ```bash
 SUNMMIO_TEST_PRINT=1 python -m pytest -c testing/pytest.ini -q -s \
-  'testing/python/sunmmio/inter_rank/kernel/test_dist_kernel_06_moe_dispatch_combine_opt_validate.py::test_full_workload_codegen_validates[sender-2]' \
+  'testing/python/sunmmio/inter_rank/kernel/test_dist_kernel_06_moe_dispatch_combine_opt_validate.py::test_full_workload_codegen_validates[sender-2-proxy]' \
   --basetemp=build/inter-rank-codegen-logs
 ```
 

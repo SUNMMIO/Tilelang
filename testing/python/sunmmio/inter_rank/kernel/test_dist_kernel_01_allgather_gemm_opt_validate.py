@@ -285,6 +285,7 @@ def allgather_gemm_ring_kernel_factory(num_tokens=2048, hidden_size=512, world_s
     return main
 
 
+@pytest.mark.parametrize("dist_mode", ["direct", "proxy"])
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize(
     "factory",
@@ -293,12 +294,12 @@ def allgather_gemm_ring_kernel_factory(num_tokens=2048, hidden_size=512, world_s
         pytest.param(allgather_gemm_ring_kernel_factory, id="ring"),
     ],
 )
-def test_full_workload_codegen_validates(tmp_path, factory, world_size):
+def test_full_workload_codegen_validates(tmp_path, dist_mode, factory, world_size):
     func = factory.get_tir(num_tokens=world_size * 384, hidden_size=512, world_size=world_size)
     (tmp_path / "input_tir.py").write_text(func.script())
     write_sunmmio_codegen_logs(case_name=tmp_path.name, kernel=func)
     (tmp_path / "phase.txt").write_text("TIR lowering\n")
-    result = lower_to_device_tir(func)
+    result = lower_to_device_tir(func, pass_configs={"tl.sunmmio_dist_mode": dist_mode})
     (tmp_path / "device_tir.py").write_text(result.device_mod.script())
     write_sunmmio_codegen_logs(case_name=tmp_path.name, tir_mod=result.device_mod)
     (tmp_path / "phase.txt").write_text("SUVM codegen\n")

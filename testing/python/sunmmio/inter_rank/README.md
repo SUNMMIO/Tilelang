@@ -57,6 +57,33 @@ kernel factory 留在所属功能文件中，测试文件之间不相互导入�
 在 `T.Tiles` 内，局部值按实际标量或 tile 操作数转换，地址仍按标量索引处理。FLAGREG 的接收期望值在编译期检查上限 255。MEMORY 的接收期望值上限为 `2**32 - 1`。可证明安全的更新直接写回，编译期已知超限时报错，其余更新在写回前检查。
 [整数转换 codegen 测试](../codegen/test_dist_integer_cast_policy_opt_validate.py)
 
+### SunSim 传输模式
+
+`tl.sunmmio_dist_mode` 在编译时选择 `"direct"`（默认）或 `"proxy"`。同一份含 `T.dist` 的 PrimFunc 可按两种模式编译。
+
+```python
+kernel = tilelang.compile(
+    func,
+    target="sunmmio",
+    execution_backend="sunmmio_sunsim",
+    pass_configs={tilelang.PassConfigKey.TL_SUNMMIO_DIST_MODE: "proxy"},
+)
+kernel(group=group, rank_args=rank_args)
+```
+
+也可以将同一份 `pass_configs` 传给 `@tilelang.jit`。一次启动的所有 Rank 使用同一模式。
+Direct 由计算核驱动 PCIe。Proxy 计算核发布队列，每个 CSG 的 CCU0 按计算核分别消费。
+独立的两个 ELF 由适配器在同一个 `CommGroup.run` 中下发。只有实际使用 SuComm 的 Proxy
+kernel 才需要 CCU。Proxy 正常返回或抛出异常时，适配器会同时恢复原有的计算核和通信核登记。
+因此后续 `group.run()` 重放的是调用前的配置。原先没有登记时，SunSim 会立即报告没有可运行的 kernel。
+
+启用 `USE_SUNMMIO` 并配置 `SUNMMIO_TOOLCHAIN` 构建 TileLang，确认 `npuir-compile`
+旁有 `suvm_device.ll`、`suvm_device_proxy.ll` 和 `sucomm_proxy.elf`。三者须使用同一版本的
+SuComm。自定义 ring 容量时，在 `NPUIR_DEVICE_FLAGS` 中设置 `-DSUCOMM_CONFIG_RING_ENTRIES=16` 等配置，
+同步重建和部署计算核设备库及 CCU ELF。切换构建配置进行对照时，使用独立的 `TILELANG_CACHE_DIR`。
+两种模式的 JIT 缓存独立，Proxy 缓存保留配套的 CCU ELF。运行
+[传输测试](../jit/test_dist_transport.py) 可检查 SUVM、LLVM 调用、缓存重载、两种模式切换和多轮 ring 复用。
+
 ### SunSim 对称内存
 
 在 Sunsim 的 `CommGroup` 中，显式声明的 `DRAM_MEMORY` 和规划器自动选择的 DRAM 内存信号共用一个隐藏的设备参数。
@@ -125,7 +152,7 @@ spec = SymmetricTensorSpec.per_rank(
 
 ### 通信语义
 
-**接收可见性。** SuComm 保证同一写通道上 payload 与 MEMORY signal 的可见性顺序。
+**接收可见性。** 当前 SunSim 路径依赖同一写通道上 payload 与 MEMORY signal 的可见性顺序。
 发送端先写入 payload、再更新 MEMORY signal 时，接收端一旦观察到这次 signal 更新，对应的 payload 已经可见。
 显式指定 MEMORY 和规划器自动回退到 MEMORY 都适用这一保证。跨写通道时不能据此推断可见性顺序。
 
@@ -146,7 +173,13 @@ ROW 域 `all_to_allv` 要求同列每条有向边的计数配对。发送核按�
 从 `T.dist.put()` 入队到提交前，必须保留发送源数据。若写入可能覆盖尚未提交的发送源，编译器会拒绝该操作。
 在 SuComm Direct 模式下，同一计算核最多有一个发送批次在途。提交非空批次时，SuComm 会等待上一批完成。空提交不改变在途状态。
 若编译器无法确定本次提交是否为空，会合并新旧两批的候选发送源。在写入可能覆盖候选源或源缓冲区即将释放时，编译器插入发送完成等待。
-一次等待会清空全部在途候选源，尚未提交的队列不受影响。核退出前仍会等待未完成的发送。
+
+Proxy 允许多个批次排队。后续非空提交不会自动释放先前的发送源。编译器在能证明批次非空且提交支配冲突点时，记录真实的提交序号。
+例如依次提交 A、B、C 再写入 B，`suvm.dist.batch_submit_seq` 返回 B 的序号，`suvm.dist.wait` 等待至 B 完成，C 仍受保护。
+若不同分支或循环迭代无法提供同一个可靠序号，保留所有可能在途的源，发生冲突时用 `suvm.dist.flush` 排空。
+当冲突涉及最新一批时也直接排空。序号只适用于当前计算核的本次执行，空提交返回的 0 不能用于等待先前的批次。
+
+两种模式的发送完成等待都不影响尚未提交的队列。核退出前会排空未完成的发送。发送完成只允许复用本地源，不能推断对端已消费。
 接收侧在读取目标缓冲区前使用 `T.dist.wait_signal()`。
 GEMM 的 `write_final_out` 决定可能覆盖的缓冲区。恒真时写 final_out，恒假时写累加器，动态选择时保护两个候选目标。cumsum 和 pack 的原地或显式输出也受同一规则约束。
 [提交与发送源保护测试](test_dist_submit.py) · [GEMM 输出和提交顺序](../codegen/test_dist_batch_opt_validate.py) · [静态信号成员别名](test_dist_manual_expect.py)

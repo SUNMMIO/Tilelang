@@ -81,6 +81,13 @@ void SuvmSunmmioBuilder::DistBatchSignal(
 void SuvmSunmmioBuilder::DistBatchSubmit(const SunMMIOValue &batch) {
   dist_->BatchSubmit(batch);
 }
+SunMMIOValue SuvmSunmmioBuilder::DistBatchSubmitSeq(const std::string &name,
+                                                    const SunMMIOValue &batch) {
+  return dist_->BatchSubmitSeq(name, batch);
+}
+void SuvmSunmmioBuilder::DistWait(const SunMMIOValue &sequence) {
+  dist_->Wait(sequence);
+}
 void SuvmSunmmioBuilder::DistSignalWait(const SunMMIOValue &signal,
                                         const SunMMIOValue &index,
                                         const SunMMIOValue &expected) {

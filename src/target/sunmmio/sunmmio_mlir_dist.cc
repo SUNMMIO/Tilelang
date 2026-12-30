@@ -90,6 +90,23 @@ void SunmmioMlirDist::BatchSubmit(const SunMMIOValue &batch) {
   VerifyDistOp(op);
 }
 
+SunMMIOValue SunmmioMlirDist::BatchSubmitSeq(const std::string &name,
+                                             const SunMMIOValue &batch) {
+  auto op = mlir::suvm::DistBatchSubmitSeqOp::create(
+      ctx_.builder, type_.Loc(), ctx_.builder.getI32Type(),
+      ctx_.LookupValue(batch, "dist batch"));
+  VerifyDistOp(op);
+  ctx_.BindMLIRValue(name, op.getSequence());
+  SunMMIOType type{SunMMIOType::Kind::kScalar, DataType::UInt(32), 1, {}};
+  return {type.dtype, name, type};
+}
+
+void SunmmioMlirDist::Wait(const SunMMIOValue &sequence) {
+  auto op = mlir::suvm::DistWaitOp::create(
+      ctx_.builder, type_.Loc(), ctx_.LookupValue(sequence, "dist sequence"));
+  VerifyDistOp(op);
+}
+
 void SunmmioMlirDist::SignalWait(const SunMMIOValue &signal,
                                  const SunMMIOValue &index,
                                  const SunMMIOValue &expected) {

@@ -155,8 +155,15 @@ class SunmmioKernelABI:
     peer_writable_dram: tuple[SunmmioDramRequirement, ...] = ()
     dram_memory_signal_count: int = 0
     local_dram: tuple[SunmmioDramRequirement, ...] = ()
+    dist_mode: Literal["direct", "proxy"] = "direct"
+
+    @property
+    def requires_proxy(self) -> bool:
+        return self.requires_sucomm and self.dist_mode == "proxy"
 
     def __post_init__(self) -> None:
+        if self.dist_mode not in ("direct", "proxy"):
+            raise ValueError(f"Invalid Sunmmio dist mode {self.dist_mode!r}.")
         count = self.dram_memory_signal_count
         if type(count) is not int or count < 0 or (count and not self.requires_sucomm):
             raise ValueError(f"Invalid Sunmmio DRAM signal count {count!r} for requires_sucomm={self.requires_sucomm}.")
@@ -268,6 +275,7 @@ class SunmmioKernelABI:
             public_param_dtypes=tuple(str(param.dtype) for param in prim_func.params[: public_signature.arg_count]),
             rank_id_index=rank_index,
             requires_sucomm=device_signature.requires_sucomm,
+            dist_mode=device_signature.dist_mode,
             dram_memory_signal_count=device_signature.dram_memory_signal_count,
             peer_writable_dram=device_signature.peer_writable_dram,
             local_dram=device_signature.local_dram,
@@ -312,6 +320,7 @@ class SunmmioKernelABI:
             public_param_dtypes=tuple(str(t) for t in data.get("public_param_dtypes", ())),
             rank_id_index=data.get("rank_id_index"),
             requires_sucomm=data.get("requires_sucomm", False),
+            dist_mode=data.get("dist_mode", "direct"),
             dram_memory_signal_count=data.get("dram_memory_signal_count", 0),
             peer_writable_dram=tuple(SunmmioDramRequirement(**item) for item in data.get("peer_writable_dram", ())),
             local_dram=tuple(SunmmioDramRequirement(**item) for item in data.get("local_dram", ())),
@@ -328,6 +337,7 @@ class SunmmioKernelABI:
             "public_param_dtypes": list(self.public_param_dtypes),
             "rank_id_index": self.rank_id_index,
             "requires_sucomm": self.requires_sucomm,
+            "dist_mode": self.dist_mode,
             "dram_memory_signal_count": self.dram_memory_signal_count,
             "peer_writable_dram": [asdict(item) for item in self.peer_writable_dram],
             "local_dram": [asdict(item) for item in self.local_dram],
@@ -424,6 +434,7 @@ class _DeviceSignature:
     param_dtypes: tuple[str, ...]
     rank_id_index: int | None
     requires_sucomm: bool
+    dist_mode: str
     dram_memory_signal_count: int
     peer_writable_dram: tuple[SunmmioDramRequirement, ...]
     local_dram: tuple[SunmmioDramRequirement, ...]
@@ -506,6 +517,7 @@ def _read_device_signature(mod: tvm.IRModule | None) -> _DeviceSignature:
         )
     return _DeviceSignature(
         requires_sucomm=requires_sucomm,
+        dist_mode=str(device_func.attrs.get("tl.sunmmio_dist_mode", "direct")),
         dram_memory_signal_count=int(counts.get("dram_memory", 0)),
         peer_writable_dram=peer,
         local_dram=local,

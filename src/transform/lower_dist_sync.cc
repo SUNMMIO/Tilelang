@@ -580,6 +580,62 @@ std::vector<LoopPhase> SenderLoopPhases(const ForNode *loop, int64_t trips) {
   return {head, tail};
 }
 
+// Proxy may have multiple outstanding submissions per core. Keep the exact
+// ordering only while every recorded submit dominates the use and publishes
+// a nonempty chain. The ordinary Sources summary survives control-flow joins
+// and loop backedges, where a sequence from one path may not be available.
+class ProxySubmissions {
+public:
+  using WaitPlan = std::unordered_map<const StmtNode *, const EvaluateNode *>;
+
+  void ForgetOrder() { batches_.clear(); }
+
+  void Submit(const EvaluateNode *site, bool nonempty, const Sources &queued,
+              Sources *inflight) {
+    *inflight = JoinSources(std::move(*inflight), queued);
+    if (!nonempty) {
+      // A possibly empty submit can return zero, which never covers a prefix.
+      ForgetOrder();
+      return;
+    }
+    // The first known sequence also covers the older, unordered prefix.
+    batches_.push_back({site, batches_.empty() ? *inflight : queued});
+  }
+
+  // Called only for an actual hazard. A wait on the newest batch is a flush.
+  // If different visits of the same statement need different sequences,
+  // materialize one flush that is valid on every path.
+  template <typename Conflicts>
+  bool WaitForConflict(const StmtNode *site, Conflicts conflicts,
+                       Sources *inflight) {
+    const EvaluateNode *target = nullptr;
+    size_t end = batches_.size();
+    while (end && !conflicts(batches_[end - 1].sources))
+      --end;
+    if (end && end < batches_.size())
+      target = batches_[end - 1].site;
+    auto [it, inserted] = waits.try_emplace(site, target);
+    if (!inserted && it->second != target)
+      it->second = nullptr;
+    if (!it->second)
+      return false;
+    batches_.erase(batches_.begin(), batches_.begin() + end);
+    inflight->clear();
+    for (const auto &batch : batches_)
+      *inflight = JoinSources(std::move(*inflight), batch.sources);
+    return true;
+  }
+
+  WaitPlan waits;
+
+private:
+  struct Batch {
+    const EvaluateNode *site;
+    Sources sources;
+  };
+  std::vector<Batch> batches_;
+};
+
 // Track the implicit per-core send queue across structured control flow.
 class DistQueueValidator : public StmtVisitor {
 public:
@@ -592,10 +648,11 @@ public:
     std::unordered_set<const ForNode *> for_loops_needing_wait;
     std::unordered_set<const WhileNode *> while_loops_needing_wait;
     std::unordered_set<const EvaluateNode *> empty_submits;
+    ProxySubmissions::WaitPlan prefix_waits;
   };
 
-  static Result Validate(const PrimFunc &func) {
-    DistQueueValidator validator(func);
+  static Result Validate(const PrimFunc &func, bool proxy) {
+    DistQueueValidator validator(func, proxy);
     validator(func->body);
     if (validator.falls_through_) {
       validator.CheckSubmitted(/*before_return=*/false);
@@ -609,17 +666,20 @@ public:
                   std::move(validator.allocations_needing_wait_),
                   std::move(validator.for_loops_needing_wait_),
                   std::move(validator.while_loops_needing_wait_),
-                  std::move(validator.empty_submits_)};
+                  std::move(validator.empty_submits_),
+                  std::move(validator.proxy_.waits)};
   }
 
 private:
-  explicit DistQueueValidator(const PrimFunc &func)
+  DistQueueValidator(const PrimFunc &func, bool proxy)
       : config_(GetSunmmioTileProcessorConfig(
             func->GetAttr<Target>(tvm::attr::kTarget))),
-        writes_(func, config_) {}
+        writes_(func, config_), proxy_mode_(proxy) {}
 
   SunmmioTileProcessorConfig config_;
   PhysicalWrites writes_;
+  const bool proxy_mode_;
+  ProxySubmissions proxy_;
   // Empty batches do not drain the previous send. Track whether every
   // reaching path enqueued a descriptor, including signal-only batches.
   enum class Queue { kEmpty, kNonempty, kMaybeEmpty };
@@ -648,6 +708,7 @@ private:
   }
 
   void SetState(const State &state) {
+    proxy_.ForgetOrder();
     queue_ = state.queue;
     carried_handle_ = state.carried_handle;
     strict_batch_open_ = state.strict_batch_open;
@@ -691,22 +752,42 @@ private:
         << "; call T.dist.submit() or use submit=True";
   }
 
-  bool HandleWrites(const BufferRegions &writes, const char *description) {
+  void SubmitDirect() {
+    // Only an unconditionally nonempty chain retires the previous one.
+    if (queue_ == Queue::kNonempty)
+      inflight_sources_ = std::move(queued_sources_);
+    else
+      inflight_sources_ =
+          JoinSources(std::move(inflight_sources_), queued_sources_);
+  }
+
+  void Drain() {
+    proxy_.ForgetOrder();
+    inflight_sources_.clear();
+    channel_in_flight_ = false;
+  }
+
+  template <typename Conflicts>
+  bool ProtectSources(const StmtNode *site, Conflicts conflicts) {
+    if (!conflicts(inflight_sources_))
+      return false;
+    if (!proxy_mode_ ||
+        !proxy_.WaitForConflict(site, conflicts, &inflight_sources_))
+      Drain();
+    return true;
+  }
+
+  bool HandleWrites(const StmtNode *site, const BufferRegions &writes,
+                    const char *description) {
     if (writes.empty()) {
       return false;
     }
     ICHECK(!writes_.Overlaps(queued_sources_, writes, phase_, /*at_leaf=*/true))
         << "T.dist source is modified before its queued batch is submitted ("
         << description << ")";
-    bool needs_wait =
-        writes_.Overlaps(inflight_sources_, writes, phase_, /*at_leaf=*/true);
-    if (needs_wait) {
-      // dist_wait_send completes the whole local send channel, not just the
-      // conflicting region.
-      inflight_sources_.clear();
-      channel_in_flight_ = false;
-    }
-    return needs_wait;
+    return ProtectSources(site, [&](const Sources &sources) {
+      return writes_.Overlaps(sources, writes, phase_, /*at_leaf=*/true);
+    });
   }
 
   bool UsesAllocationLeavingCurrentLoop(const Sources &regions) const {
@@ -727,6 +808,7 @@ private:
     ICHECK(!falls_through_ || strict_batch_open_ == incoming.strict_batch_open)
         << "T.dist submit=True must begin and submit within the same control-"
            "flow branch";
+    proxy_.ForgetOrder();
     return GetState();
   }
 
@@ -756,8 +838,7 @@ private:
         core_exits_needing_wait_.insert(op);
         // The planned wait completes this core's outstanding sends before
         // control leaves its scope (including an outer function return).
-        channel_in_flight_ = false;
-        inflight_sources_.clear();
+        Drain();
       }
     }
   }
@@ -875,11 +956,10 @@ private:
 
   void VisitStmt_(const ForNode *op) final {
     if (!inflight_sources_.empty() &&
-        writes_.Overlaps(inflight_sources_, writes_.Loop(op->body), phase_)) {
+        ProtectSources(op, [&](const Sources &sources) {
+          return writes_.Overlaps(sources, writes_.Loop(op->body), phase_);
+        }))
       for_loops_needing_wait_.insert(op);
-      inflight_sources_.clear();
-      channel_in_flight_ = false;
-    }
     VisitExpr(op->min);
     VisitExpr(op->extent);
     VisitLoop(op->body, op);
@@ -887,11 +967,10 @@ private:
 
   void VisitStmt_(const WhileNode *op) final {
     if (!inflight_sources_.empty() &&
-        writes_.Overlaps(inflight_sources_, writes_.Loop(op->body), phase_)) {
+        ProtectSources(op, [&](const Sources &sources) {
+          return writes_.Overlaps(sources, writes_.Loop(op->body), phase_);
+        }))
       while_loops_needing_wait_.insert(op);
-      inflight_sources_.clear();
-      channel_in_flight_ = false;
-    }
     VisitExpr(op->condition);
     VisitLoop(op->body);
   }
@@ -910,15 +989,14 @@ private:
     if (writes_.Uses(queued_sources_, op->buffer_var)) {
       CheckSubmitted(/*before_return=*/false);
     }
-    if (writes_.Uses(inflight_sources_, op->buffer_var)) {
+    if (ProtectSources(op, [&](const Sources &sources) {
+          return writes_.Uses(sources, op->buffer_var);
+        }))
       allocations_needing_wait_.insert(op);
-      inflight_sources_.clear();
-      channel_in_flight_ = false;
-    }
   }
 
   void VisitStmt_(const BufferStoreNode *op) final {
-    if (HandleWrites(writes_.Leaf(op), "buffer store")) {
+    if (HandleWrites(op, writes_.Leaf(op), "buffer store")) {
       stores_needing_wait_.insert(op);
     }
     StmtVisitor::VisitStmt_(op);
@@ -956,8 +1034,7 @@ private:
           << " before its queued batch is submitted";
       if (UsesAllocationLeavingCurrentLoop(inflight_sources_)) {
         evaluates_needing_wait_.insert(op);
-        inflight_sources_.clear();
-        channel_in_flight_ = false;
+        Drain();
       }
       State &exit =
           is_break ? loop_exits_.back().breaks : loop_exits_.back().continues;
@@ -995,25 +1072,21 @@ private:
       carried_handle_ = false;
       if (queue_ == Queue::kEmpty)
         return;
-      // At most one batch is in flight. A nonempty submit replaces it;
-      // an empty submit leaves it unchanged. Keep both possible source
-      // sets until a conflicting write or a drain resolves the ambiguity.
-      if (queue_ == Queue::kNonempty)
-        inflight_sources_ = std::move(queued_sources_);
+      if (proxy_mode_)
+        proxy_.Submit(op, queue_ == Queue::kNonempty, queued_sources_,
+                      &inflight_sources_);
       else
-        inflight_sources_ =
-            JoinSources(std::move(inflight_sources_), queued_sources_);
+        SubmitDirect();
       queued_sources_.clear();
       queue_ = Queue::kEmpty;
       channel_in_flight_ = true;
       return;
     }
     if (call->op.same_as(dist_wait_send())) {
-      inflight_sources_.clear();
-      channel_in_flight_ = false;
+      Drain();
       return;
     }
-    if (HandleWrites(writes_.Leaf(op), "asynchronous destination")) {
+    if (HandleWrites(op, writes_.Leaf(op), "asynchronous destination")) {
       evaluates_needing_wait_.insert(op);
     }
     StmtVisitor::VisitStmt_(op);
@@ -1055,37 +1128,49 @@ public:
 
 private:
   explicit InjectDistSenderWait(const DistQueueValidator::Result &queue)
-      : queue_(queue) {}
-
-  Stmt WaitSend() const {
-    return Evaluate(Call(DataType::Handle(), dist_wait_send(), {}));
+      : queue_(queue) {
+    for (const auto &[site, submit] : queue.prefix_waits)
+      if (submit)
+        sequences_.emplace(submit, 0);
   }
 
-  Stmt AppendCoreWait(const Stmt &stmt) const {
+  Stmt WaitSend(const StmtNode *site) const {
+    auto it = queue_.prefix_waits.find(site);
+    if (it == queue_.prefix_waits.end() || !it->second)
+      return Evaluate(Call(DataType::Handle(), dist_wait_send(), {}));
+    int id = sequences_.at(it->second);
+    ICHECK_GT(id, 0) << "Sequence wait must follow its submit";
+    return Evaluate(Call(DataType::Handle(), dist_wait_send(), {},
+                         {{kDistSequenceAttr, Integer(id)}}));
+  }
+
+  Stmt AppendCoreWait(const Stmt &stmt, const StmtNode *site) const {
     if (const auto *alloc = stmt.as<AllocateNode>()) {
       return Allocate(alloc->buffer_var, alloc->dtype, alloc->extents,
-                      alloc->condition, AppendCoreWait(alloc->body),
+                      alloc->condition, AppendCoreWait(alloc->body, site),
                       alloc->annotations, alloc->span);
     }
     if (const auto *decl = stmt.as<DeclBufferNode>()) {
-      return DeclBuffer(decl->buffer, AppendCoreWait(decl->body), decl->span);
+      return DeclBuffer(decl->buffer, AppendCoreWait(decl->body, site),
+                        decl->span);
     }
     if (const auto *let = stmt.as<LetStmtNode>()) {
-      return LetStmt(let->var, let->value, AppendCoreWait(let->body),
+      return LetStmt(let->var, let->value, AppendCoreWait(let->body, site),
                      let->span);
     }
     if (const auto *realize = stmt.as<BlockRealizeNode>()) {
       Block block = realize->block;
-      block.CopyOnWrite()->body = AppendCoreWait(block->body);
+      block.CopyOnWrite()->body = AppendCoreWait(block->body, site);
       return BlockRealize(realize->iter_values, realize->predicate, block,
                           realize->span);
     }
     if (const auto *seq = stmt.as<SeqStmtNode>()) {
       Array<Stmt> statements = seq->seq;
-      statements.Set(statements.size() - 1, AppendCoreWait(statements.back()));
+      statements.Set(statements.size() - 1,
+                     AppendCoreWait(statements.back(), site));
       return SeqStmt::Flatten(statements);
     }
-    return SeqStmt::Flatten(Array<Stmt>{stmt, WaitSend()});
+    return SeqStmt::Flatten(Array<Stmt>{stmt, WaitSend(site)});
   }
 
   Stmt VisitStmt_(const BlockRealizeNode *op) final {
@@ -1107,7 +1192,7 @@ private:
   Stmt VisitStmt_(const AttrStmtNode *op) final {
     Stmt body = VisitStmt(op->body);
     if (queue_.core_exits_needing_wait.count(op)) {
-      body = AppendCoreWait(body);
+      body = AppendCoreWait(body, op);
     }
     return AttrStmt(op->node, op->attr_key, op->value, body, op->span);
   }
@@ -1115,7 +1200,7 @@ private:
   Stmt VisitStmt_(const AllocateNode *op) final {
     Stmt body = VisitStmt(op->body);
     if (queue_.allocations_needing_wait.count(op)) {
-      body = AppendCoreWait(body);
+      body = AppendCoreWait(body, op);
     }
     return Allocate(op->buffer_var, op->dtype, op->extents, op->condition, body,
                     op->annotations, op->span);
@@ -1126,7 +1211,7 @@ private:
     if (!queue_.stores_needing_wait.count(op)) {
       return store;
     }
-    return SeqStmt::Flatten(Array<Stmt>{WaitSend(), std::move(store)});
+    return SeqStmt::Flatten(Array<Stmt>{WaitSend(op), std::move(store)});
   }
 
   Stmt VisitStmt_(const ForNode *op) final {
@@ -1136,7 +1221,7 @@ private:
     if (!queue_.for_loops_needing_wait.count(op)) {
       return loop;
     }
-    return SeqStmt::Flatten(Array<Stmt>{WaitSend(), std::move(loop)});
+    return SeqStmt::Flatten(Array<Stmt>{WaitSend(op), std::move(loop)});
   }
 
   Stmt VisitStmt_(const WhileNode *op) final {
@@ -1144,19 +1229,31 @@ private:
     if (!queue_.while_loops_needing_wait.count(op)) {
       return loop;
     }
-    return SeqStmt::Flatten(Array<Stmt>{WaitSend(), std::move(loop)});
+    return SeqStmt::Flatten(Array<Stmt>{WaitSend(op), std::move(loop)});
   }
 
   Stmt VisitStmt_(const EvaluateNode *op) final {
+    auto seq = sequences_.find(op);
+    if (seq != sequences_.end()) {
+      const auto *submit = op->value.as<CallNode>();
+      ICHECK(submit && submit->op.same_as(dist_submit_()));
+      auto attrs = submit->annotations;
+      seq->second = ++next_sequence_;
+      attrs.Set(kDistSequenceAttr, Integer(seq->second));
+      return Evaluate(
+          Call(submit->dtype, submit->op, submit->args, attrs, submit->span));
+    }
     Stmt evaluate = StmtExprMutator::VisitStmt_(op);
     if (queue_.returns_needing_wait.count(op) ||
         queue_.evaluates_needing_wait.count(op)) {
-      return SeqStmt::Flatten(Array<Stmt>{WaitSend(), std::move(evaluate)});
+      return SeqStmt::Flatten(Array<Stmt>{WaitSend(op), std::move(evaluate)});
     }
     return evaluate;
   }
 
   const DistQueueValidator::Result &queue_;
+  std::unordered_map<const EvaluateNode *, int> sequences_;
+  int next_sequence_{0};
 };
 
 // The emitting visitor registers the original growth sites. Only their integer
@@ -2291,11 +2388,23 @@ private:
   ExpectedFinalBounds memory_bounds_;
 };
 
-// Explicit unrolling can reuse a whole Evaluate subtree. Queue analysis,
-// expected-value accounting and batch emission key their results by CallNode,
-// so each static occurrence of a dist operation needs its own identity.
-// Keep the arguments (in particular signal and buffer identities) shared.
-class DistCallNormalizer final : public StmtExprMutator {
+// Unrolling can share a write as well as a dist call. Waits are keyed by
+// statement identity, while signal accounting and batch emission use calls.
+// Split static occurrences before analysis, never on a loop fixed-point visit.
+class DistSiteNormalizer final : public StmtExprMutator {
+  // Replacing a repeated leaf also rebuilds its enclosing loop, allocation
+  // and core scopes, which can themselves be wait sites. Preserve the buffer,
+  // signal and index objects used by the physical region analysis.
+  template <typename Node> Stmt NormalizeLeaf(const Node *op) {
+    Stmt stmt = StmtExprMutator::VisitStmt_(op);
+    if (stmt.get() == op && !seen_leaves_.insert(op).second)
+      return Stmt(ffi::make_object<Node>(*op));
+    return stmt;
+  }
+
+  Stmt VisitStmt_(const BufferStoreNode *op) final { return NormalizeLeaf(op); }
+  Stmt VisitStmt_(const EvaluateNode *op) final { return NormalizeLeaf(op); }
+
   Stmt VisitStmt_(const ForNode *op) final {
     // Drop unreachable appends along with their other effects before
     // deciding which submit sites are empty.
@@ -2322,25 +2431,29 @@ class DistCallNormalizer final : public StmtExprMutator {
       }
       ICHECK(call->args[5].as<BufferLoadNode>());
     }
-    if (IsLeafDistOp(op) && !seen_.insert(op).second && expr.get() == op) {
+    if (IsLeafDistOp(op) && !seen_calls_.insert(op).second &&
+        expr.get() == op) {
       return Call(op->dtype, op->op, op->args, op->annotations, op->span);
     }
     return expr;
   }
 
-  std::unordered_set<const CallNode *> seen_;
+  std::unordered_set<const StmtNode *> seen_leaves_;
+  std::unordered_set<const CallNode *> seen_calls_;
 };
 
-PrimFunc Run(PrimFunc func) {
+PrimFunc Run(PrimFunc func, const ffi::String &mode) {
   if (!IsMultiRank(func)) {
     return func;
   }
+  func = WithAttr(std::move(func), kSunmmioDistMode, mode);
   DistOpDetector detector(/*high_level=*/false);
   if (!detector.Detect(func->body)) {
     return func;
   }
-  func.CopyOnWrite()->body = DistCallNormalizer()(func->body);
-  DistQueueValidator::Result queue = DistQueueValidator::Validate(func);
+  func.CopyOnWrite()->body = DistSiteNormalizer()(func->body);
+  DistQueueValidator::Result queue =
+      DistQueueValidator::Validate(func, mode == "proxy");
   // Inject at the recorded nodes before signal lowering rebuilds the tree.
   if (!queue.returns_needing_wait.empty() ||
       !queue.core_exits_needing_wait.empty() ||
@@ -2360,8 +2473,13 @@ PrimFunc Run(PrimFunc func) {
 
 tvm::transform::Pass LowerDistSync() {
   auto pass_func = [](PrimFunc func, const IRModule &,
-                      const tvm::transform::PassContext &) {
-    return Run(std::move(func));
+                      const tvm::transform::PassContext &ctx) {
+    auto mode =
+        ctx->GetConfig<ffi::String>(kSunmmioDistMode, ffi::String("direct"))
+            .value();
+    ICHECK(mode == "direct" || mode == "proxy")
+        << kSunmmioDistMode << " must be 'direct' or 'proxy', got " << mode;
+    return Run(std::move(func), mode);
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.LowerDistSync", {});
 }

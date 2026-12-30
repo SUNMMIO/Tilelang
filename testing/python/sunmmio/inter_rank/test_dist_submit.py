@@ -1428,3 +1428,168 @@ def test_loop_jump_preserves_state_at_return(jump, submitted):
             _inject_queue_body(body)
     else:
         assert _has_wait_before_return(_inject_queue_body(body), 1)
+
+
+def _proxy_queue_events(body, params):
+    with tvm.transform.PassContext(config={"tl.sunmmio_dist_mode": "proxy"}):
+        func = _inject_queue_body(tvm.tir.SeqStmt(body), params)
+    events = []
+    for node in collect_nodes(func, (tvm.tir.Evaluate, tvm.tir.BufferStore)):
+        if isinstance(node, tvm.tir.BufferStore):
+            events.append(("write", int(node.indices[0])))
+        elif isinstance(node.value, tvm.tir.Call):
+            name = node.value.op.name
+            if name in ("tl.dist_submit_", "tl.dist_wait_send"):
+                tag = node.value.annotations.get("tl.dist.sequence")
+                events.append(("submit" if name == "tl.dist_submit_" else "wait", int(tag) if tag is not None else None))
+    return events
+
+
+def test_proxy_only_reclaims_through_last_conflicting_submit():
+    src = tvm.tir.decl_buffer((1024,), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((256,), "int32", name="dst", scope="shared.rsram")
+
+    def put(offset):
+        region = tvm.tir.Call("handle", tvm.ir.Op.get("tl.tileop.region"), [src[offset], 1, 256])
+        return _dist_leaf("dist_put_", region, _encoded_region(dst, 2), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+
+    def write(offset):
+        return tvm.tir.BufferStore(src, tvm.tir.const(0, "int32"), [offset])
+
+    body = []
+    for offset in (0, 256, 0, 512):
+        body.extend([put(offset), _dist_leaf("dist_submit_")])
+    body.extend([write(768), write(0), write(256), write(512)])
+    assert _proxy_queue_events(body, [src.data, dst.data]) == [
+        ("submit", None),
+        ("submit", None),
+        ("submit", 1),
+        ("submit", None),
+        ("write", 768),  # disjoint
+        ("wait", 1),  # covers both reads of 0 and the read of 256
+        ("write", 0),
+        ("write", 256),
+        ("wait", None),  # the fourth batch is still outstanding
+        ("write", 512),
+    ]
+
+
+@pytest.mark.parametrize("kind", ["empty", "signal", "conditional", "zero-trip"])
+def test_proxy_prior_payload_survives_following_submit(kind):
+    src = tvm.tir.decl_buffer((32,), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((32,), "int32", name="dst", scope="shared.rsram")
+    n = tvm.tir.Var("n", "int32")
+    send = _dist_leaf("dist_put_", _encoded_region(src, 1), _encoded_region(dst, 2), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+    body = [send, _dist_leaf("dist_submit_")]
+    if kind == "signal":
+        body.append(_queued_signal_put())
+    elif kind == "conditional":
+        body.append(tvm.tir.IfThenElse(n > 0, _queued_signal_put(), None))
+    elif kind == "zero-trip":
+        body.append(tvm.tir.For(tvm.tir.Var("i", "int32"), 0, n, tvm.tir.ForKind.SERIAL, _queued_signal_put()))
+    body.extend([_dist_leaf("dist_submit_"), tvm.tir.BufferStore(src, tvm.tir.const(0, "int32"), [0])])
+    events = _proxy_queue_events(body, [src.data, dst.data, n])
+    if kind == "signal":
+        assert events == [("submit", 1), ("submit", None), ("wait", 1), ("write", 0), ("wait", None)]
+    else:
+        assert events[-2:] == [("wait", None), ("write", 0)]
+        assert all(seq is None for event, seq in events if event == "submit")
+
+
+def test_proxy_loop_protects_sources_older_than_one_iteration():
+    src = tvm.tir.decl_buffer((512,), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((256,), "int32", name="dst", scope="shared.rsram")
+    i = tvm.tir.Var("i", "int32")
+    offset = i % 2 * 256
+    region = tvm.tir.Call("handle", tvm.ir.Op.get("tl.tileop.region"), [src[offset], 1, 256])
+    send = _dist_leaf("dist_put_", region, _encoded_region(dst, 2), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+    write = tvm.tir.BufferStore(src, tvm.tir.const(0, "int32"), [offset])
+    body = tvm.tir.For(i, 0, 17, tvm.tir.ForKind.SERIAL, tvm.tir.SeqStmt([write, send, _dist_leaf("dist_submit_")]))
+    with tvm.transform.PassContext(config={"tl.sunmmio_dist_mode": "proxy"}):
+        result = _inject_queue_body(body, [src.data, dst.data])
+    events = _source_write_events(result)
+    assert events[events.index("source_write") - 1] == "tl.dist_wait_send"
+    assert events.count("tl.dist_wait_send") == 2
+
+
+def test_unknown_transport_mode_is_rejected():
+    with (
+        tvm.transform.PassContext(config={"tl.sunmmio_dist_mode": "invalid"}),
+        pytest.raises(tvm.error.InternalError, match="tl.sunmmio_dist_mode"),
+    ):
+        _inject_queue_body(_dist_leaf("dist_submit_"))
+
+
+@pytest.mark.parametrize("kind", ["store", "dma", "for", "while"])
+@pytest.mark.parametrize("mode", ["direct", "proxy"])
+def test_shared_write_waits_only_at_conflicting_occurrence(mode, kind):
+    src = tvm.tir.decl_buffer((256,), "int32", name="src", scope="shared.rsram")
+    dst = tvm.tir.decl_buffer((256,), "int32", name="dst", scope="shared.rsram")
+    send = _dist_leaf("dist_put_", _encoded_region(src, 1), _encoded_region(dst, 2), 1, "sram_flagreg_inc", 0, tvm.tir.const(0, "uint8"))
+    write = tvm.tir.BufferStore(src, tvm.tir.const(0, "int32"), [0])
+    if kind == "dma":
+        unit = tvm.tir.Call("handle", tvm.ir.Op.get("tl.odma_unit"), [tvm.tir.StringImm("odma0")])
+        write = _dist_leaf("dma_copy", _encoded_region(dst, 1), _encoded_region(src, 2), 0, unit)
+    elif kind == "for":
+        write = tvm.tir.For(tvm.tir.Var("i", "int32"), 0, 2, tvm.tir.ForKind.SERIAL, write)
+    elif kind == "while":
+        write = tvm.tir.While(src[0] != 0, write)
+
+    # Explicit unrolling can share an entire subtree, including a loop body.
+    body = tvm.tir.SeqStmt([write, send, _dist_leaf("dist_submit_"), _queued_signal_put(), _dist_leaf("dist_submit_"), write])
+    assert body.seq[0].same_as(body.seq[-1])
+    with tvm.transform.PassContext(config={"tl.sunmmio_dist_mode": mode}):
+        result = _inject_queue_body(body, [src.data, dst.data])
+    name = "tl.dma_copy" if kind == "dma" else "source_write"
+    expected = [name, "tl.dist_put_", "tl.dist_submit_", "tl.dist_signal_put_", "tl.dist_submit_"]
+    if mode == "proxy":
+        expected.append("tl.dist_wait_send")
+    assert _source_write_events(result) == [*expected, name, "tl.dist_wait_send", "tir.ret"]
+
+
+@tilelang.jit(target="sunmmio", execution_backend="sunmmio_sunsim")
+def unrolled_source_reuse(world_size: int = 2):
+    @T.prim_func
+    def main(rank: T.dist.RankId):
+        with T.Kernel() as core:
+            a = T.alloc_shared((256,), T.int32)
+            b = T.alloc_shared((256,), T.int32)
+            received = T.alloc_shared((1024,), T.int32)
+            ready = T.dist.signal(kind=T.dist.SignalKind.SRAM_FLAGREG_INC, expect="manual")
+            peer = (rank + 1) % world_size
+            T.fill(b, core)
+            T.fill(a, core + 1)
+            for i in T.unroll(2, explicit=True):
+                a[0] = core
+                T.dist.put(a, received[i * 512 : i * 512 + 256], peer, signal=ready, submit=True)
+                T.dist.put(b, received[i * 512 + 256 : i * 512 + 512], peer, signal=ready, submit=True)
+            T.dist.wait_signal(ready, expected_delta=4)
+
+    return main
+
+
+@pytest.mark.parametrize("mode", ["direct", "proxy"])
+def test_unrolled_source_wait_is_dominated_by_submit(mode):
+    from testing.python.sunmmio.common.codegen_validation import codegen_sunmmio_suvm_mlir
+
+    result = lower_to_device_tir(unrolled_source_reuse.get_tir(world_size=2), pass_configs={"tl.sunmmio_dist_mode": mode})
+    source = codegen_sunmmio_suvm_mlir(result.device_mod, print_ir=False, log_ir=False)
+    lines = source.splitlines()
+
+    def positions(op):
+        return [i for i, line in enumerate(lines) if op in line]
+
+    first, second, third, fourth = positions("suvm.dist.batch_submit")
+    stores = positions("suvm.tile.store")
+    waits = positions("suvm.dist.wait ")
+    (flush,) = positions("suvm.dist.flush")
+    assert stores[-2] < first < second < stores[-1] < third < fourth < flush
+    if mode == "proxy":
+        (wait,) = waits
+        assert second < wait < stores[-1]
+        seq, submit = lines[first].strip().split(" = ")
+        assert submit.startswith("suvm.dist.batch_submit_seq ")
+        assert lines[wait].strip() == f"suvm.dist.wait {seq} : i32"
+    else:
+        assert not waits
+        assert "suvm.dist.batch_submit_seq" not in source

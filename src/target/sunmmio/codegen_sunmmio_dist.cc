@@ -33,6 +33,7 @@ void CodeGenTileLangSunMMIO::ClearDistFunctionState() {
   dist_begins_.clear();
   dist_for_plans_.clear();
   dist_batches_.clear();
+  dist_sequences_.clear();
   dist_signals_.clear();
   dist_capture_order_.clear();
   dist_let_bindings_.clear();
@@ -1062,7 +1063,14 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
     return result;
   }
   if (op->op.same_as(tl::dist_wait_send())) {
-    builder_->DistFlush();
+    auto id = op->annotations.Get(kDistSequenceAttr);
+    if (id) {
+      auto seq = dist_sequences_.find(Downcast<Integer>(id.value())->value);
+      ICHECK(seq != dist_sequences_.end()) << "Missing dist submit sequence";
+      builder_->DistWait(seq->second);
+    } else {
+      builder_->DistFlush();
+    }
     return result;
   }
   if (op->op.same_as(tl::dist_wait_any_())) {
@@ -1080,12 +1088,23 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
     EmitDistCapture(op);
     return result;
   }
+  auto submit = [&](const SunMMIOValue &batch) {
+    auto id = op->annotations.Get(kDistSequenceAttr);
+    if (!id) {
+      builder_->DistBatchSubmit(batch);
+      return;
+    }
+    auto sequence = builder_->DistBatchSubmitSeq(NewValueName(), batch);
+    auto inserted = dist_sequences_.emplace(
+        Downcast<Integer>(id.value())->value, std::move(sequence));
+    ICHECK(inserted.second) << "Duplicate dist submit sequence";
+  };
   auto rebuilt = dist_rebuild_submits_.find(op);
   if (rebuilt != dist_rebuild_submits_.end()) {
     auto batch = dist_rebuilt_batches_.find(op);
     ICHECK(batch != dist_rebuilt_batches_.end())
         << "Missing reconstructed dist batch";
-    builder_->DistBatchSubmit(batch->second);
+    submit(batch->second);
     dist_rebuilt_batches_.erase(batch);
     for (const CallNode *call : rebuilt->second) {
       const SunMMIOValue &valid = dist_captures_.at(call).valid;
@@ -1101,7 +1120,7 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
   size_t id = entry->second;
   const auto &batch = dist_batches_.at(id);
   if (op->op.same_as(tl::dist_submit_())) {
-    builder_->DistBatchSubmit(batch);
+    submit(batch);
     dist_batches_.erase(id);
     return result;
   }

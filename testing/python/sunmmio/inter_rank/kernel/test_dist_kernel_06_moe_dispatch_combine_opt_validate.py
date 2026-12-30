@@ -559,6 +559,7 @@ def moe_dispatch_combine_sender_wait_any_kernel_factory(
     return main
 
 
+@pytest.mark.parametrize("dist_mode", ["direct", "proxy"])
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize(
     "variant,factory,num_local_experts",
@@ -568,7 +569,7 @@ def moe_dispatch_combine_sender_wait_any_kernel_factory(
         pytest.param("sender", moe_dispatch_combine_sender_wait_any_kernel_factory, 16, id="sender"),
     ],
 )
-def test_full_workload_codegen_validates(tmp_path, variant, factory, num_local_experts, world_size):
+def test_full_workload_codegen_validates(tmp_path, dist_mode, variant, factory, num_local_experts, world_size):
     func = factory.get_tir(
         num_tokens=512,
         hidden_size=128,
@@ -579,7 +580,7 @@ def test_full_workload_codegen_validates(tmp_path, variant, factory, num_local_e
     (tmp_path / "input_tir.py").write_text(func.script())
     write_sunmmio_codegen_logs(case_name=tmp_path.name, kernel=func)
     (tmp_path / "phase.txt").write_text("TIR lowering\n")
-    result = lower_to_device_tir(func)
+    result = lower_to_device_tir(func, pass_configs={"tl.sunmmio_dist_mode": dist_mode})
     (tmp_path / "device_tir.py").write_text(result.device_mod.script())
     write_sunmmio_codegen_logs(case_name=tmp_path.name, tir_mod=result.device_mod)
     (tmp_path / "phase.txt").write_text("SUVM codegen\n")
@@ -619,9 +620,14 @@ def test_full_workload_codegen_validates(tmp_path, variant, factory, num_local_e
         assert "arith.cmpi uge" in source
         assert "scf.while" in source
     # Expert and sender use disjoint blocks even when a submit is empty.
-    assert len(collect_calls(result.device_mod, "tl.dist_wait_send")) == 1
-    assert source.count("suvm.dist.flush") == 1
-    assert source.rindex("suvm.copy_async") < source.index("suvm.dist.flush") < source.rindex("return")
+    # The batched schedule reuses storage across a phase barrier. Its
+    # nonempty submit releases earlier sources only on Direct.
+    drains = 2 if dist_mode == "proxy" and variant == "batched" else 1
+    assert len(collect_calls(result.device_mod, "tl.dist_wait_send")) == drains
+    assert source.count("suvm.dist.flush") == drains
+    if drains == 2:
+        assert source.index("suvm.dist.batch_submit") < source.index("suvm.dist.flush") < source.rindex("suvm.dist.batch_submit")
+    assert source.rindex("suvm.copy_async") < source.rindex("suvm.dist.flush") < source.rindex("return")
     (tmp_path / "phase.txt").write_text("validated\n")
 
 
