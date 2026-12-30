@@ -304,6 +304,28 @@ def generate(kernel, tmp_path, world_size=2, **kwargs):
     return result, source
 
 
+@pytest.mark.parametrize("read_buffer", [False, True])
+def test_while_condition_preserves_macro_bindings(tmp_path, read_buffer):
+    @T.macro
+    def below_limit(counter, n):
+        limit = counter[1] if read_buffer else n + 1
+        return counter[0] < limit
+
+    @T.prim_func
+    def main(n: T.int32):
+        with T.Kernel(16, threads=128):
+            counter = T.alloc_shared((32,), T.int32, scope="shared.rsram")
+            counter[0] = 0
+            counter[1] = n
+            while below_limit(counter, n):
+                counter[0] = counter[0] + 1
+
+    assert tvm.tir.analysis.verify_well_formed(main)
+    result = lower_to_device_tir(main)
+    source = codegen_sunmmio_suvm_mlir(result.device_mod)
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-device-validate"))
+
+
 @pytest.mark.parametrize("mode", ["intrinsic", "alias_macro", "computed", "star", "mapping", "ternary", "short"])
 def test_wait_any_rejects_runtime_lazy_operand(mode):
     with pytest.raises((ValueError, tvm.error.InternalError), match="statement branch"):

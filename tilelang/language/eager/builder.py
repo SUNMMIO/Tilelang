@@ -204,6 +204,7 @@ class Builder(BaseBuilder):
         self._dist_world_size = _current_world_size(allow_none=True)
         self._dist_rank_id_var: Var | None = None
         self._dist_signal_decl_count = 0
+        self._while_condition_depth = 0
         self._kernel_body_code: CodeType | None = None
         self._dsl_body_codes: set[CodeType] = set()
 
@@ -455,10 +456,13 @@ class Builder(BaseBuilder):
 
     def ctx_while(self, cond):
         self.check_continue_break()
-        # A macro in the condition must not emit a statement before the
-        # loop for a query that needs to be re-evaluated on every iteration.
-        with self.with_frame(LazyOperandFrame()):
+        # Reject queries that would be hoisted out of the loop. A temporary
+        # frame here would also close ordinary macro bindings before tir.While.
+        self._while_condition_depth += 1
+        try:
             cond_v = cond()
+        finally:
+            self._while_condition_depth -= 1
         cond_v_unwrap = unwrap_cond(cond_v)
         if not isinstance(cond_v_unwrap, PrimExpr):
             if cond_v_unwrap:
@@ -706,7 +710,7 @@ class Builder(BaseBuilder):
         return body
 
     def check_dist_query_placement(self, op_name: str):
-        if self.find_frame_idx((BoolOpFrame, LazyOperandFrame)) is not None:
+        if self._while_condition_depth or self.find_frame_idx((BoolOpFrame, LazyOperandFrame)) is not None:
             raise ValueError(f"{op_name} must be consumed in a statement branch; bind its result in a separate statement before use")
         # A macro can emit a Let or Evaluate before Python calls the function
         # receiving its result. Only transformed callers have operand guards.
