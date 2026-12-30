@@ -744,11 +744,6 @@ bool SameTypeShape(const SunMMIOType &lhs, const SunMMIOType &rhs) {
   return true;
 }
 
-std::string LocalVarValueName(const tir::VarNode *var) {
-  ICHECK(var != nullptr);
-  return "%local_var_" + var->name_hint;
-}
-
 DataType ExpectedMXDataDType(DataType mx_dtype) {
   ICHECK(tl::sunmmio::IsMXDType(mx_dtype))
       << "MX pack/unpack expects mxfp8 or mxfp4, got " << mx_dtype;
@@ -1610,8 +1605,9 @@ void CodeGenTileLangSunMMIO::EmitLocalVarAlloc(const tir::AllocateNode *op,
 
   DataType dtype = CanonicalizeSuvmDType(buffer->dtype);
   SunMMIOValue init_value = EnsureType(EvalExpr(init), MapType(dtype), dtype);
-  SunMMIOValue state = builder_->BindValueAlias(
-      LocalVarValueName(buffer->data.get()), init_value);
+  // Distinct local allocations can share a TIR name_hint. Stores rebind this
+  // alias, so each allocation needs its own identity for its entire lifetime.
+  SunMMIOValue state = builder_->BindValueAlias(NewValueName(), init_value);
   local_var_table_[buffer->data.get()] = state;
   scoped_local_vars_.push_back(buffer->data.get());
 }

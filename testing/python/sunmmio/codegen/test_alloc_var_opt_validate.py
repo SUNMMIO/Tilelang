@@ -7,9 +7,12 @@ from tilelang.layout import make_zz_layout
 from testing.python.sunmmio.common.compile_pipeline import target
 from testing.python.sunmmio.common.codegen_validation import (
     assert_source_contains,
+    codegen_sunmmio_suvm_mlir,
     lower_sunmmio_kernel_to_device_tir,
     validate_sunmmio_codegen_with_npuir_opt,
 )
+from testing.python.sunmmio.common.suvm_trace import trace_suvm_control_flow
+from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 
 os.environ["SUNMMIO_TEST_LOG_IR"] = "1"
 
@@ -196,6 +199,34 @@ def alloc_var_conditional_loop_extent_copy_kernel(
                 T.copy(stage, B[0, 0])
 
     return main
+
+
+def test_macro_counter_does_not_alias_outer_counter():
+    @T.macro
+    def update_inner(values, selector):
+        counter = T.alloc_var(T.int32, init=17)
+        for _ in T.serial(3):
+            if selector == 0:
+                counter += 5
+            else:
+                counter += 3
+        values[1] = counter
+
+    @T.prim_func
+    def main(selector: T.int32):
+        with T.Kernel():
+            values = T.alloc_shared((16,), T.int32)
+            counter = T.alloc_var(T.int32, init=4)
+            values[0] = counter
+            update_inner(values, selector)
+            counter += 1
+            values[2] = counter
+
+    result = lower_to_device_tir(main)
+    source = codegen_sunmmio_suvm_mlir(result.device_mod)
+    for selector, inner in [(0, 32), (1, 26)]:
+        _, events = trace_suvm_control_flow(result, source, selector=selector, trace_memory=True)
+        assert [event[1:] for event in events if event[0] == "set"] == [(0, 4), (1, inner), (2, 5)]
 
 
 def test_alloc_var_survives_sunmmio_device_lowering():

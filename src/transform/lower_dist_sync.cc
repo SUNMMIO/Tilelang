@@ -5,12 +5,14 @@
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/node/structural_hash.h>
+#include <tvm/tir/analysis.h>
 #include <tvm/tir/builtin.h>
 #include <tvm/tir/transform.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -20,6 +22,7 @@
 #include "../op/comm.h"
 #include "../op/utils.h"
 #include "../target/sunmmio_access_range.h"
+#include "../target/sunmmio_cross_iteration_analysis.h"
 #include "../tileview/tileview_planner_common.h"
 #include "common/sunmmio_call_access.h"
 #include "dist_transform_utils.h"
@@ -76,24 +79,71 @@ BufferRegions CallWriteRegions(const CallNode *call) {
   return writes;
 }
 
-// The flag says whether the source captured by this enqueue still has its
-// recorded symbolic address. The numeric envelope is valid across iterations.
-using Sources = std::unordered_map<const CallNode *, uint64_t>;
+// Only specialize serial unit-step loops with a representable IV domain.
+std::optional<int64_t> StaticSerialTripCount(const ForNode *loop) {
+  if (!loop || loop->kind != ForKind::kSerial || loop->thread_binding ||
+      (loop->step && !is_one(loop->step.value())))
+    return std::nullopt;
+  const auto *start = loop->min.as<IntImmNode>();
+  const auto *count = loop->extent.as<IntImmNode>();
+  auto dtype = loop->loop_var.dtype();
+  if (!start || !count || count->value < 0 || start->dtype != dtype ||
+      count->dtype != dtype)
+    return std::nullopt;
+  auto limit = FiniteWidthInteger::Literal(tvm::max_value(dtype));
+  auto end = FiniteWidthInteger::Wide(start->value) + count->value;
+  if (!limit || end > *limit || end > INT64_MAX)
+    return std::nullopt;
+  return count->value;
+}
+
+// Partition only the analysis, never the generated loop. All phases share
+// the original statement identities so wait requests accumulate at each site.
+struct LoopPhase {
+  int64_t count;
+  std::unordered_map<const IfThenElseNode *, bool> guards;
+  const ForNode *loop{nullptr};
+  int64_t last_offset{0};
+};
+
+struct SourceState {
+  // Bits identify dimensions whose symbolic address still holds at the
+  // current program point. Other dimensions retain their numeric envelope.
+  uint64_t current{UINT64_MAX};
+  // Each possible origin differs from the current iteration at one loop.
+  // An empty set means a same-iteration source cannot be ruled out.
+  std::unordered_set<const ForNode *> earlier;
+  // Saturate after one backedge. Merging a fresh send with an older one
+  // must never make the older send appear fresh again.
+  enum class Age { Current, Previous, Unknown };
+  Age age{Age::Current};
+
+  bool operator==(const SourceState &rhs) const {
+    return current == rhs.current && earlier == rhs.earlier && age == rhs.age;
+  }
+};
+
+using Sources = std::unordered_map<const CallNode *, SourceState>;
 
 Sources JoinSources(Sources lhs, const Sources &rhs) {
-  for (auto [call, current] : rhs) {
-    auto [it, fresh] = lhs.emplace(call, current);
-    if (!fresh)
-      it->second &= current;
+  for (const auto &[call, state] : rhs) {
+    auto [it, fresh] = lhs.emplace(call, state);
+    if (!fresh) {
+      it->second.current &= state.current;
+      it->second.age = std::max(it->second.age, state.age);
+      if (state.earlier.empty())
+        it->second.earlier.clear();
+      else if (!it->second.earlier.empty())
+        it->second.earlier.insert(state.earlier.begin(), state.earlier.end());
+    }
   }
   return lhs;
 }
 
 class PhysicalWrites : public StmtExprVisitor {
 public:
-  PhysicalWrites(const PrimFunc &func, const Map<Buffer, Layout> &layouts,
-                 const SunmmioTileProcessorConfig &config)
-      : layouts_(layouts), config_(config) {
+  PhysicalWrites(const PrimFunc &func, const SunmmioTileProcessorConfig &config)
+      : config_(config) {
     PostOrderVisit(func->body, [&](const ObjectRef &node) {
       if (const auto *c = node.as<CallNode>(); c && c->op.same_as(dist_put_()))
         payload_.insert(
@@ -101,13 +151,45 @@ public:
     });
     if (payload_.empty())
       return;
+    // Logical separation implies physical separation only for a common
+    // injective view. Unannotated compact TIR is row-major.
+    std::unordered_map<const VarNode *, const LayoutNode *> by_data;
+    for (auto key : {attr::kLayoutMap, attr::kGlobalLayoutMap}) {
+      if (auto map = func->GetAttr<Map<Buffer, Layout>>(key)) {
+        for (const auto &[buffer, layout] : map.value()) {
+          auto *data = buffer->data.get();
+          if (!payload_.count(data))
+            continue;
+          layouts_.Set(buffer, layout);
+          auto [it, fresh] = by_data.emplace(data, layout.get());
+          if ((fresh && !HasInjectiveSunmmioLayout(layout)) ||
+              (!fresh && it->second != layout.get()))
+            may_alias_.insert(data);
+        }
+      }
+    }
     for (const auto &param : func->params) {
       escaped_.insert(param.get());
       binding_depth_[param.get()] = 0;
     }
+    if (auto index = func->GetAttr<Integer>("tl.dist.rank_id_param_index")) {
+      if (auto world = func->GetAttr<Integer>(kDistWorldSizeAttr)) {
+        const auto &rank = func->params[index.value()->value];
+        auto range = Range::FromMinExtent(0, world.value());
+        invariants_.Set(rank, range);
+        context_.analyzer.Bind(rank, range);
+      }
+    }
     // Only substitute a private, non-escaping scalar with a single store.
     // Its initialization must also dominate the use (see VisitStmt below).
     PostOrderVisit(func->body, [&](const ObjectRef &node) {
+      // A block-local override need not apply at both access sites.
+      if (const auto *block = node.as<BlockNode>()) {
+        for (auto key : {attr::kLayoutMap, attr::kGlobalLayoutMap})
+          if (auto map = block->annotations.Get(key))
+            for (const auto &entry : Downcast<Map<Buffer, Layout>>(map.value()))
+              may_alias_.insert(entry.first->data.get());
+      }
       if (const auto *s = node.as<BufferStoreNode>())
         ++store_count_[s->buffer->data.get()];
       if (const auto *v = node.as<VarNode>(); v && v->dtype.is_handle())
@@ -150,49 +232,86 @@ public:
                   region.Set(i, exact->second[i]);
             }
             BufferRegion summary(w->buffer, region);
-            if (seen.insert(summary).second)
-              it->second.push_back(summary);
+            // Distinct inner indices can have the same numeric envelope.
+            // Keep their formulas only for cross-iteration proofs; ordinary
+            // overlap checks must still cover the entire inner loop.
+            if (exact != exact_writes_.end() &&
+                !StructuralEqual()(region, exact->second)) {
+              Region original = exact->second;
+              exact_writes_.emplace(summary.get(), original);
+            } else if (!seen.insert(summary).second) {
+              continue;
+            }
+            it->second.push_back(summary);
           }
       });
     }
     return it->second;
   }
   bool Uses(const Sources &sources, const Var &data) const {
-    for (auto [call, current] : sources)
+    for (const auto &[call, state] : sources)
       if (reads_.at(call)->buffer->data.same_as(data))
         return true;
     return false;
   }
   void CrossBackedge(const StmtNode *loop, Sources *sources) const {
-    for (auto &[call, mask] : *sources) {
+    for (auto &[call, state] : *sources) {
       auto found = exact_reads_.find(call);
       if (found == exact_reads_.end())
         continue;
       for (size_t i = 0; i < found->second.size(); ++i)
         if (VariesIn(loop, found->second[i]))
-          mask &= ~(uint64_t{1} << i);
+          state.current &= ~(uint64_t{1} << i);
     }
   }
   bool Overlaps(const Sources &sources, const BufferRegions &writes,
-                bool at_leaf = false) const {
-    for (auto [call, current] : sources) {
+                const LoopPhase *phase, bool at_leaf = false) const {
+    for (const auto &[call, state] : sources) {
       const auto &src = reads_.at(call);
       for (const auto &w : writes) {
-        if (!BufferRegionsMayOverlap(src->buffer, src->region, w->buffer,
-                                     w->region))
+        if (!src->buffer->data.same_as(w->buffer->data))
           continue;
-        if (current && exact_reads_.count(call)) {
+        // Gate all three proofs, including the numeric envelope below.
+        if (may_alias_.count(src->buffer->data.get()) ||
+            !HasCompactSunmmioStrides(src->buffer) ||
+            !StructuralEqual()(src->buffer, w->buffer))
+          return true;
+        if (!RegionsMayOverlap(src->region, w->region))
+          continue;
+        auto exact = exact_reads_.find(call);
+        if (exact == exact_reads_.end())
+          return true;
+        auto formula = exact_writes_.find(w.get());
+        const Region &original =
+            formula != exact_writes_.end() ? formula->second : w->region;
+        const Region &write = at_leaf ? original : w->region;
+        if (state.current) {
           Region read = src->region;
           for (size_t i = 0; i < read.size(); ++i)
-            if (current & (uint64_t{1} << i))
-              read.Set(i, exact_reads_.at(call)[i]);
-          const Region &write = at_leaf && exact_writes_.count(w.get())
-                                    ? exact_writes_.at(w.get())
-                                    : w->region;
-          if (!BufferRegionsMayOverlap(src->buffer, read, w->buffer, write))
+            if (state.current & (uint64_t{1} << i))
+              read.Set(i, exact->second[i]);
+          if (!RegionsMayOverlap(read, write))
             continue;
         }
-        return true;
+        // The original index is only meaningful under separate bindings
+        // for the earlier send and the current write.
+        if (state.earlier.empty())
+          return true;
+        for (const auto *loop : state.earlier) {
+          auto outer = outer_bounds_.find(loop);
+          if (outer == outer_bounds_.end())
+            return true;
+          IterationDomain domain{*loop, outer->second};
+          domain.bounds = index_bounds_;
+          if (state.age == SourceState::Age::Previous)
+            domain.max_distance = 1;
+          else if (phase && phase->loop == loop)
+            domain.max_distance = phase->last_offset;
+          if (!CanProveDisjointAcrossIterations(
+                  BufferRegion(src->buffer, exact->second),
+                  BufferRegion(w->buffer, original), domain))
+            return true;
+        }
       }
     }
     return false;
@@ -218,10 +337,16 @@ private:
       if (kv.first.same_as(r->buffer) ||
           (!layouts_.count(r->buffer) &&
            kv.first->data.same_as(r->buffer->data))) {
-        if (auto *layout = kv.second.as<CuteLayoutNode>())
+        if (!StructuralEqual()(kv.first, r->buffer))
+          may_alias_.insert(r->buffer->data.get());
+        else if (auto *layout = kv.second.as<CuteLayoutNode>())
           shape = layout->GetCoveredShape();
         break;
       }
+    if (shape.size() != r->region.size()) {
+      may_alias_.insert(r->buffer->data.get());
+      return r;
+    }
     FiniteWidthInteger facts(&context_.analyzer, 1, &context_.definitions);
     for (size_t i = 0; i < r->region.size(); ++i) {
       auto range =
@@ -245,6 +370,11 @@ private:
       size_t depth = 0;
       auto visit = [&](const ObjectRef &node) {
         if (auto *v = node.as<VarNode>()) {
+          // Retain bounds only for IVs used in a physical access. The
+          // enclosing loop determines which of these are also invariant.
+          auto var = Downcast<Var>(node);
+          if (invariants_.count(var) && !index_bounds_.count(var))
+            index_bounds_.Set(var, context_.analyzer.const_int_bound(var));
           auto it = binding_depth_.find(v);
           depth =
               std::max(depth, it == binding_depth_.end() ? loop_stack_.size()
@@ -288,19 +418,40 @@ private:
   }
   void VisitStmt_(const LetStmtNode *op) final {
     binding_depth_[op->var.get()] = loop_stack_.size();
-    if (SideEffect(op->value) <= CallEffectKind::kPure)
+    if (const auto *call = op->value.as<CallNode>();
+        call && call->op.same_as(dist_wait_any_()) && call->args.size() == 6 &&
+        op->var.dtype() == DataType::Int(32)) {
+      // EmitDistWaitAny returns the selected logical member, never the
+      // signal base or the search sentinel. Only bind the SSA result.
+      auto count = FiniteWidthInteger::Literal(call->args[2]);
+      if (count && *count > 0 && *count <= INT32_MAX) {
+        arith::ConstIntBound bound(0, static_cast<int64_t>(*count) - 1);
+        context_.analyzer.const_int_bound.Update(op->var, bound);
+        index_bounds_.Set(op->var, bound);
+      }
+    } else if (SideEffect(op->value) <= CallEffectKind::kPure) {
       context_.definitions[op->var.get()] = op->value;
+    }
     VisitStmt(op->body);
     context_.definitions.erase(op->var.get());
     binding_depth_.erase(op->var.get());
   }
   void VisitStmt_(const ForNode *op) final {
     context_.Enter(op);
+    auto count = StaticSerialTripCount(op);
+    // Only enclosing serial IVs stay fixed throughout this loop. Never
+    // bind an inner IV as an invariant of an outer iteration.
+    if (count && *count > 0) {
+      outer_bounds_.emplace(op, invariants_);
+      invariants_.Set(op->loop_var, Range::FromMinExtent(op->min, op->extent));
+    }
     loop_stack_.push_back(op->body.get());
     binding_depth_[op->loop_var.get()] = loop_stack_.size();
     VisitNested(op->body);
     binding_depth_.erase(op->loop_var.get());
     loop_stack_.pop_back();
+    if (count && *count > 0)
+      invariants_ = outer_bounds_.at(op);
     context_.Leave(op);
   }
   void VisitNested(const Stmt &body) {
@@ -339,11 +490,14 @@ private:
         &context_.definitions, logical, &exact);
     RecordWrite(op, BufferRegion(op->buffer, region), exact);
   }
-  const Map<Buffer, Layout> &layouts_;
+  Map<Buffer, Layout> layouts_;
   const SunmmioTileProcessorConfig &config_;
   int depth_{0};
   SunmmioAccessContext context_;
-  std::unordered_set<const VarNode *> payload_, escaped_;
+  Map<Var, Range> invariants_;
+  Map<Var, arith::ConstIntBound> index_bounds_;
+  std::unordered_map<const ForNode *, Map<Var, Range>> outer_bounds_;
+  std::unordered_set<const VarNode *> payload_, escaped_, may_alias_;
   std::unordered_map<const VarNode *, int> store_count_;
   std::unordered_map<const StmtNode *, BufferRegions> leaves_, loops_;
   std::unordered_map<const CallNode *, BufferRegion> reads_;
@@ -354,6 +508,77 @@ private:
   std::unordered_map<const StmtNode *, std::unordered_set<const RangeNode *>>
       varying_;
 };
+
+std::vector<LoopPhase> SenderLoopPhases(const ForNode *loop, int64_t trips) {
+  const auto *seq = loop->body.as<SeqStmtNode>();
+  if (!seq && !loop->body.as<IfThenElseNode>())
+    return {};
+
+  const int64_t first = loop->min.as<IntImmNode>()->value;
+  const int64_t last = first + trips - 1;
+  auto decide = [&](const PrimExpr &condition, int64_t lo,
+                    int64_t hi) -> std::optional<bool> {
+    arith::Analyzer analyzer;
+    analyzer.const_int_bound.Update(loop->loop_var,
+                                    arith::ConstIntBound(lo, hi));
+    auto result = FiniteWidthInteger(&analyzer).Analyze(condition);
+    if (!result.valid || result.range.lo != result.range.hi)
+      return std::nullopt;
+    return result.range.lo != 0;
+  };
+
+  LoopPhase head{1, {}}, middle{trips - 2, {}}, tail{1, {}};
+  for (const Stmt &stmt : seq ? seq->seq : Array<Stmt>{loop->body}) {
+    const auto *branch = stmt.as<IfThenElseNode>();
+    if (!branch || SideEffect(branch->condition) > CallEffectKind::kPure ||
+        !UsesVar(branch->condition, [&](const VarNode *var) {
+          return var == loop->loop_var.get();
+        }))
+      continue;
+    bool changes_batch = false;
+    PostOrderVisit(stmt, [&](const ObjectRef &node) {
+      if (const auto *call = node.as<CallNode>())
+        changes_batch |= call->op.same_as(dist_submit_()) ||
+                         call->op.same_as(dist_wait_send());
+    });
+    if (!changes_batch)
+      continue;
+    // Both arms must be visited. Prove the entire interior range, not
+    // just its endpoints. For two trips the empty middle merges with head.
+    auto at_first = decide(branch->condition, first, first);
+    auto at_last = decide(branch->condition, last, last);
+    if (!at_first || !at_last || *at_first == *at_last)
+      continue;
+    auto between =
+        trips == 2 ? at_first : decide(branch->condition, first + 1, last - 1);
+    if (!between)
+      continue;
+    head.guards.emplace(branch, *at_first);
+    middle.guards.emplace(branch, *between);
+    tail.guards.emplace(branch, *at_last);
+  }
+  if (head.guards.empty())
+    return {};
+
+  // A jump can bypass a boundary branch or exit before the final phase.
+  bool jumps = false;
+  PostOrderVisit(loop->body, [&](const ObjectRef &node) {
+    if (const auto *call = node.as<CallNode>())
+      jumps |= call->op.same_as(builtin::break_loop()) ||
+               call->op.same_as(builtin::continue_loop()) ||
+               call->op.same_as(builtin::ret());
+  });
+  if (jumps)
+    return {};
+
+  if (head.guards == middle.guards)
+    head.count += middle.count;
+  else if (tail.guards == middle.guards)
+    tail.count += middle.count;
+  else
+    return {head, middle, tail};
+  return {head, tail};
+}
 
 // Track the implicit per-core send queue across structured control flow.
 class DistQueueValidator : public StmtVisitor {
@@ -389,36 +614,42 @@ public:
 
 private:
   explicit DistQueueValidator(const PrimFunc &func)
-      : layouts_(func->GetAttr<Map<Buffer, Layout>>(attr::kLayoutMap)
-                     .value_or(Map<Buffer, Layout>())),
-        config_(GetSunmmioTileProcessorConfig(
+      : config_(GetSunmmioTileProcessorConfig(
             func->GetAttr<Target>(tvm::attr::kTarget))),
-        writes_(func, layouts_, config_) {}
+        writes_(func, config_) {}
 
-  Map<Buffer, Layout> layouts_;
   SunmmioTileProcessorConfig config_;
   PhysicalWrites writes_;
+  // Empty batches do not drain the previous send. Track whether every
+  // reaching path enqueued a descriptor, including signal-only batches.
+  enum class Queue { kEmpty, kNonempty, kMaybeEmpty };
+
   struct State {
-    bool queue_pending;
+    Queue queue;
     bool strict_batch_open;
     bool channel_in_flight;
     bool falls_through;
     Sources queued_sources;
     Sources inflight_sources;
+    // A for loop can consume its input batch and yield an empty handle.
+    // Preserve its explicit consumer without treating it as a pending send.
+    bool carried_handle{false};
   };
 
   struct LoopExits {
-    State breaks{false, false, false, false};
-    State continues{false, false, false, false};
+    State breaks{Queue::kEmpty, false, false, false};
+    State continues{Queue::kEmpty, false, false, false};
   };
 
   State GetState() const {
-    return State{queue_pending_, strict_batch_open_, channel_in_flight_,
-                 falls_through_, queued_sources_,    inflight_sources_};
+    return State{queue_,         strict_batch_open_, channel_in_flight_,
+                 falls_through_, queued_sources_,    inflight_sources_,
+                 carried_handle_};
   }
 
   void SetState(const State &state) {
-    queue_pending_ = state.queue_pending;
+    queue_ = state.queue;
+    carried_handle_ = state.carried_handle;
     strict_batch_open_ = state.strict_batch_open;
     channel_in_flight_ = state.channel_in_flight;
     falls_through_ = state.falls_through;
@@ -434,16 +665,17 @@ private:
       return lhs;
     }
     ICHECK_EQ(lhs.strict_batch_open, rhs.strict_batch_open);
-    return State{lhs.queue_pending || rhs.queue_pending,
+    return State{lhs.queue == rhs.queue ? lhs.queue : Queue::kMaybeEmpty,
                  lhs.strict_batch_open,
                  lhs.channel_in_flight || rhs.channel_in_flight,
                  true,
                  JoinSources(lhs.queued_sources, rhs.queued_sources),
-                 JoinSources(lhs.inflight_sources, rhs.inflight_sources)};
+                 JoinSources(lhs.inflight_sources, rhs.inflight_sources),
+                 lhs.carried_handle || rhs.carried_handle};
   }
 
   static bool SameLoopState(const State &lhs, const State &rhs) {
-    return lhs.queue_pending == rhs.queue_pending &&
+    return lhs.queue == rhs.queue && lhs.carried_handle == rhs.carried_handle &&
            lhs.channel_in_flight == rhs.channel_in_flight &&
            lhs.queued_sources == rhs.queued_sources &&
            lhs.inflight_sources == rhs.inflight_sources;
@@ -453,20 +685,21 @@ private:
     ICHECK(!strict_batch_open_)
         << "T.dist submit=True batch is missing its submit boundary"
         << (before_return ? " before return" : "");
-    ICHECK(!queue_pending_) << "T.dist send queue is not submitted"
-                            << (before_return ? " before return" : "")
-                            << "; call T.dist.submit() or use submit=True";
+    ICHECK(queue_ == Queue::kEmpty)
+        << "T.dist send queue is not submitted"
+        << (before_return ? " before return" : "")
+        << "; call T.dist.submit() or use submit=True";
   }
 
   bool HandleWrites(const BufferRegions &writes, const char *description) {
     if (writes.empty()) {
       return false;
     }
-    ICHECK(!writes_.Overlaps(queued_sources_, writes, /*at_leaf=*/true))
+    ICHECK(!writes_.Overlaps(queued_sources_, writes, phase_, /*at_leaf=*/true))
         << "T.dist source is modified before its queued batch is submitted ("
         << description << ")";
     bool needs_wait =
-        writes_.Overlaps(inflight_sources_, writes, /*at_leaf=*/true);
+        writes_.Overlaps(inflight_sources_, writes, phase_, /*at_leaf=*/true);
     if (needs_wait) {
       // dist_wait_send completes the whole local send channel, not just the
       // conflicting region.
@@ -531,6 +764,16 @@ private:
 
   void VisitStmt_(const IfThenElseNode *op) final {
     VisitExpr(op->condition);
+    if (phase_) {
+      auto guard = phase_->guards.find(op);
+      if (guard != phase_->guards.end()) {
+        if (guard->second)
+          VisitBranch(op->then_case, GetState());
+        else if (op->else_case)
+          VisitBranch(op->else_case.value(), GetState());
+        return;
+      }
+    }
     State incoming = GetState();
     State then_state = VisitBranch(op->then_case, incoming);
     State else_state = incoming;
@@ -540,48 +783,111 @@ private:
     SetState(Join(then_state, else_state));
   }
 
-  void VisitLoop(const Stmt &body) {
+  void VisitLoop(const Stmt &body, const ForNode *loop = nullptr) {
     auto widen = [&](State state) {
       writes_.CrossBackedge(body.get(), &state.queued_sources);
       writes_.CrossBackedge(body.get(), &state.inflight_sources);
       return state;
     };
+    const auto trips = StaticSerialTripCount(loop);
+    // Bound the cost to a single partitioned level, even for nested loops.
+    const LoopPhase *outer = phase_;
+    std::vector<LoopPhase> phases;
+    if (!outer && trips && *trips > 1) {
+      phases = SenderLoopPhases(loop, *trips);
+      // Earlier iterations may precede this phase. Measure the largest
+      // possible distance from the loop minimum, not the phase start.
+      int64_t end = 0;
+      for (auto &part : phases) {
+        end += part.count;
+        part.loop = loop;
+        part.last_offset = end - 1;
+      }
+    }
+    size_t phase = 0;
     State incoming = GetState();
     State entry = incoming;
     loop_exits_.emplace_back();
     loop_allocation_depths_.push_back(active_allocations_.size());
     while (true) {
+      if (!phases.empty())
+        phase_ = &phases[phase];
       loop_exits_.back() = LoopExits{};
       State body_state = VisitBranch(body, entry);
       // Continue reaches the next iteration; break only reaches the loop exit.
       State backedge = Join(body_state, loop_exits_.back().continues);
-      State next = Join(incoming, widen(std::move(backedge)));
-      if (SameLoopState(next, entry)) {
-        // Include zero iterations and exhaustion after a normal/continue path.
-        SetState(Join(next, widen(loop_exits_.back().breaks)));
+      // A backedge separates all sends made inside this loop from the
+      // next iteration, even if some paths skipped submit. A site already
+      // present on entry may also represent a previous invocation.
+      // A delayed submit must preserve the age of the address at enqueue.
+      for (auto &[site, src] : backedge.queued_sources)
+        src.age = SourceState::Age::Unknown;
+      if (loop) {
+        for (auto &[site, src] : backedge.inflight_sources) {
+          if (incoming.queued_sources.count(site))
+            continue;
+          auto prior = incoming.inflight_sources.find(site);
+          if (prior != incoming.inflight_sources.end()) {
+            // The same put may have reached the header from an outer
+            // iteration or from this loop. Both must be proven disjoint.
+            if (prior->second.earlier.empty() || !src.earlier.empty())
+              continue;
+            src.earlier = prior->second.earlier;
+            src.earlier.insert(loop);
+            src.age = SourceState::Age::Unknown;
+            continue;
+          }
+          src.earlier = {loop};
+          src.age = src.age == SourceState::Age::Current
+                        ? SourceState::Age::Previous
+                        : SourceState::Age::Unknown;
+        }
+      }
+      // Keep all loop-entry possibilities. Otherwise a newly required wait
+      // can clear an older send and cause oscillation on the next visit.
+      State exhausted = widen(std::move(backedge));
+      State next = Join(entry, exhausted);
+      bool single = phases.empty() ? trips == 1 : phases[phase].count == 1;
+      if (single || SameLoopState(next, entry)) {
+        if (phase + 1 < phases.size()) {
+          // Only paths completing this phase can enter the next one.
+          entry = std::move(exhausted);
+          ++phase;
+          continue;
+        }
+        // The header includes the state before the first iteration. It can
+        // reach the exit directly only if the loop may execute zero times.
+        SetState(
+            Join(trips ? exhausted : next, widen(loop_exits_.back().breaks)));
+        if (loop && incoming.queue != Queue::kEmpty && queue_ == Queue::kEmpty)
+          carried_handle_ = true;
+        for (auto &[site, src] : inflight_sources_)
+          if (src.earlier.count(loop))
+            src.earlier.clear();
         break;
       }
       entry = next;
     }
+    phase_ = outer;
     loop_allocation_depths_.pop_back();
     loop_exits_.pop_back();
   }
 
   void VisitStmt_(const ForNode *op) final {
     if (!inflight_sources_.empty() &&
-        writes_.Overlaps(inflight_sources_, writes_.Loop(op->body))) {
+        writes_.Overlaps(inflight_sources_, writes_.Loop(op->body), phase_)) {
       for_loops_needing_wait_.insert(op);
       inflight_sources_.clear();
       channel_in_flight_ = false;
     }
     VisitExpr(op->min);
     VisitExpr(op->extent);
-    VisitLoop(op->body);
+    VisitLoop(op->body, op);
   }
 
   void VisitStmt_(const WhileNode *op) final {
     if (!inflight_sources_.empty() &&
-        writes_.Overlaps(inflight_sources_, writes_.Loop(op->body))) {
+        writes_.Overlaps(inflight_sources_, writes_.Loop(op->body), phase_)) {
       while_loops_needing_wait_.insert(op);
       inflight_sources_.clear();
       channel_in_flight_ = false;
@@ -660,7 +966,7 @@ private:
       return;
     }
     if (call->op.same_as(dist_batch_begin_())) {
-      ICHECK(!queue_pending_)
+      ICHECK(queue_ == Queue::kEmpty)
           << "T.dist operation with submit=True requires an empty send queue; "
              "call T.dist.submit() before it";
       ICHECK(!strict_batch_open_) << "Nested T.dist submit=True batch";
@@ -669,38 +975,37 @@ private:
     }
     if (call->op.same_as(dist_put_())) {
       ICHECK_EQ(call->args.size(), 6U);
-      queued_sources_.emplace(call, UINT64_MAX);
-      queue_pending_ = true;
+      queued_sources_.try_emplace(call);
+      queue_ = Queue::kNonempty;
       return;
     }
     if (call->op.same_as(dist_signal_put_())) {
-      queue_pending_ = true;
+      queue_ = Queue::kNonempty;
       return;
     }
     if (call->op.same_as(dist_submit_())) {
-      bool nonempty = queue_pending_;
-      // Loop analysis can revisit this node with a pending batch or an
-      // in-flight send that needs its channel-idle wait.
-      if (nonempty || (!loop_exits_.empty() && channel_in_flight_)) {
+      strict_batch_open_ = false;
+      // A later visit via a loop backedge can still make this site live.
+      if (queue_ != Queue::kEmpty || carried_handle_) {
         retained_submits_.insert(op);
         empty_submits_.erase(op);
       } else if (!retained_submits_.count(op)) {
         empty_submits_.insert(op);
-        // Removing an empty submit also removes its channel-idle wait. Keep
-        // earlier in-flight sources protected until a real wait completes them.
-        strict_batch_open_ = false;
+      }
+      carried_handle_ = false;
+      if (queue_ == Queue::kEmpty)
         return;
-      }
-      // Every retained submit receives a channel-idle wait during rewriting,
-      // so prior in-flight sources are complete before this batch starts.
-      inflight_sources_.clear();
-      if (nonempty) {
-        inflight_sources_ = queued_sources_;
-      }
+      // At most one batch is in flight. A nonempty submit replaces it;
+      // an empty submit leaves it unchanged. Keep both possible source
+      // sets until a conflicting write or a drain resolves the ambiguity.
+      if (queue_ == Queue::kNonempty)
+        inflight_sources_ = std::move(queued_sources_);
+      else
+        inflight_sources_ =
+            JoinSources(std::move(inflight_sources_), queued_sources_);
       queued_sources_.clear();
-      queue_pending_ = false;
-      strict_batch_open_ = false;
-      channel_in_flight_ |= nonempty;
+      queue_ = Queue::kEmpty;
+      channel_in_flight_ = true;
       return;
     }
     if (call->op.same_as(dist_wait_send())) {
@@ -714,7 +1019,9 @@ private:
     StmtVisitor::VisitStmt_(op);
   }
 
-  bool queue_pending_{false};
+  const LoopPhase *phase_{nullptr};
+  Queue queue_{Queue::kEmpty};
+  bool carried_handle_{false};
   bool strict_batch_open_{false};
   bool channel_in_flight_{false};
   bool falls_through_{true};
@@ -1764,9 +2071,7 @@ private:
       if (empty_submits_.count(evaluate_node)) {
         return Evaluate(0);
       }
-      Stmt wait_idle = Evaluate(Call(DataType::Handle(), dist_wait_send(), {}));
-      return SeqStmt::Flatten(
-          Array<Stmt>{wait_idle, tvm::ffi::GetRef<Stmt>(evaluate_node)});
+      return tvm::ffi::GetRef<Stmt>(evaluate_node);
     }
     if (call->op.same_as(dist_put_())) {
       ICHECK_EQ(call->args.size(), 6U)
@@ -1991,6 +2296,14 @@ private:
 // so each static occurrence of a dist operation needs its own identity.
 // Keep the arguments (in particular signal and buffer identities) shared.
 class DistCallNormalizer final : public StmtExprMutator {
+  Stmt VisitStmt_(const ForNode *op) final {
+    // Drop unreachable appends along with their other effects before
+    // deciding which submit sites are empty.
+    if (is_zero(op->extent) && StaticSerialTripCount(op) == 0)
+      return Evaluate(0);
+    return StmtExprMutator::VisitStmt_(op);
+  }
+
   PrimExpr VisitExpr_(const CallNode *op) final {
     PrimExpr expr = StmtExprMutator::VisitExpr_(op);
     if (op->op.same_as(dist_wait_any_())) {
