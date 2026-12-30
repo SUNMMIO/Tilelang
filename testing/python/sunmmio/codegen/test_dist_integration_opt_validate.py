@@ -1,6 +1,7 @@
 """Production collective/routing and computation integration for dist codegen."""
 
 import os
+import re
 
 import pytest
 import tilelang
@@ -12,6 +13,7 @@ from tilelang.utils import target as target_utils
 
 from testing.python.sunmmio.common.codegen_validation import (
     codegen_sunmmio_suvm_mlir,
+    simplify_suvm_mlir,
     validate_suvm_mlir_with_npuir_opt,
     write_sunmmio_codegen_logs,
 )
@@ -87,6 +89,40 @@ def collective_kernel(operation="gather", row=False, grouped=True, src_dram=Fals
             if operation == "barrier":
                 ready = T.dist.signal()
                 T.dist.barrier(signal=ready)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio")
+def singleton_exchange_kernel(world_size: int = 1):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId):
+        with T.Kernel():
+            src = T.alloc_shared((world_size, 32, 32), T.float32)
+            dst = T.alloc_shared((world_size, 32, 32), T.float32)
+            signals = T.dist.signals(1, kind=T.dist.SignalKind.SRAM_FLAGREG_INC)
+            T.fill(src, 1.0)
+            T.dist.barrier()
+            T.dist.all_to_all(src, dst, signal=signals[0], submit=True)
+            T.dist.wait_signal(signals[0])
+
+    return main
+
+
+@tilelang.jit(target="sunmmio")
+def static_member_phases_kernel(world_size: int = 1):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId):
+        with T.Kernel():
+            ready = T.dist.signals(2, kind=T.dist.SignalKind.SRAM_FLAGREG_INC)
+            T.dist.put_signal(ready[0], (rank_id + 1) % world_size, submit=True)
+            T.dist.wait_signal(ready[0])
+            T.dist.put_signal(ready[1], (rank_id + 1) % world_size)
+            T.dist.put_signal(ready[1], (rank_id + 2) % world_size)
+            T.dist.submit()
+            T.dist.wait_all(ready)
+            T.dist.put_signal(ready[0], (rank_id + 1) % world_size, submit=True)
+            T.dist.wait_all(ready)
 
     return main
 
@@ -381,6 +417,24 @@ def test_real_collective_expansions_validate(tmp_path, operation, row):
         assert "!suvm.tile_view<256xi32>" in source
 
 
+@pytest.mark.parametrize(
+    "kernel,expected",
+    [
+        # The barrier and the singleton can share a TIR name hint. Aliasing
+        # their counters would make the second wait require six notifications.
+        (singleton_exchange_kernel, [3, 3]),
+        # wait_all must neither consume an earlier target nor mix members.
+        (static_member_phases_kernel, [1, 1, 2, 2, 2]),
+    ],
+)
+def test_independent_constant_waits(tmp_path, kernel, expected):
+    _, source = generate(kernel, tmp_path)
+    simplified = simplify_suvm_mlir(source)
+    constants = {name: int(value) for name, value in re.findall(r"(%\w+) = arith.constant (\d+) : i64", simplified)}
+    waits = re.findall(r"suvm.dist.signal_wait .*?\], (%\w+) cmp", simplified)
+    assert [constants.get(value) for value in waits] == expected
+
+
 @pytest.mark.parametrize("src_dram,dst_dram", [(False, False), (False, True), (True, False), (True, True)])
 def test_gather_all_payload_spaces_and_aggregate_wait(tmp_path, src_dram, dst_dram):
     _, source = generate(collective_kernel, tmp_path, operation="gather", grouped=False, src_dram=src_dram, dst_dram=dst_dram)
@@ -437,6 +491,22 @@ def test_source_reuse_tiles_and_natural_exit_keep_completion_order(tmp_path):
     assert source.count("suvm.dist.batch_submit") == 2
 
 
+@pytest.mark.parametrize("flush", [False, True])
+def test_init_wait_before_flush_or_implicit_finalize(tmp_path, flush):
+    # Keep the signal plan even when no batch or receive survives lowering.
+    kernel = isolation_kernel.get_tir(mode="plain", world_size=2)
+    func = single_prim_func(lower_to_device_tir(kernel).device_mod)
+    func = func.with_attr("tl.dist.signal_counts", {"sram_memory": 1})
+    if flush:
+        wait_send = tvm.tir.Evaluate(tvm.tir.Call("handle", tvm.ir.Op.get("tl.dist_wait_send"), []))
+        func = func.with_body(tvm.tir.SeqStmt([func.body, wait_send]))
+    source = codegen_sunmmio_suvm_mlir(tvm.IRModule({"main_kernel": func}))
+    before, after = source.split("suvm.dist.init_wait")
+    assert before.index("suvm.dist.init ") < before.index("suvm.copy_async")
+    assert after.strip().startswith("suvm.dist.flush" if flush else "return")
+    validate_suvm_mlir_with_npuir_opt(source, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
+
+
 def test_multiple_functions_do_not_share_resources_or_capture_state(tmp_path):
     modes = ["capture", "receive", "send", "plain"]
     functions = {}
@@ -455,6 +525,9 @@ def test_multiple_functions_do_not_share_resources_or_capture_state(tmp_path):
         if mode == "plain":
             assert "suvm.dist." not in section and "peer_writable" not in section
         if mode == "receive":
+            before, after = section.split("suvm.dist.init_wait")
+            assert before.rindex("suvm.dist.signal_reset") < before.index("suvm.dist.init ") < before.index("suvm.tile.fill")
+            assert "scf.while" in after.strip().splitlines()[0]
             assert "suvm.dist.signal_fetch" in section and "count = 2" in section
             assert "peer_writable" not in section and "suvm.dist.batch_begin" not in section
         if mode == "send":

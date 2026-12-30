@@ -312,6 +312,9 @@ def OptimizeForSunmmio(mod: IRModule, target: Target) -> IRModule:
 
     mod = tilelang.transform.MergeIfStmt()(mod)
     mod = tilelang.transform.LowerDistSync()(mod)
+    # Group by the final physical banks, after dead allocation removal and
+    # device splitting. Unit synchronization must see the resulting aliases.
+    mod = tilelang.transform.ResolveSunmmioReuseGroups()(mod)
     mod = tilelang.transform.InjectSunmmioSync()(mod)
 
     mod = tilelang.transform.MakePackedAPI()(mod)

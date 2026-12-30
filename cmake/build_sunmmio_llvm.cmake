@@ -1,0 +1,32 @@
+# Preserve the explicit llvm-project source option for builds such as the
+# manylinux wheel. Keep the SDK in the build tree and use the same host ABI.
+set(_llvm_build "${TILELANG_NPUIR_BINARY_DIR}/llvm-project-build")
+set(NPUIR_USE_LLVM_INSTALL_DIR "${TILELANG_NPUIR_BINARY_DIR}/llvm-install")
+message(STATUS "Preparing the LLVM/MLIR SDK at ${NPUIR_USE_LLVM_INSTALL_DIR}")
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}"
+    -S "${NPUIR_USE_LLVM_SOURCE_DIR}/llvm" -B "${_llvm_build}"
+    "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
+    "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+    "-DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}"
+    "-DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}"
+    "-DCMAKE_INSTALL_PREFIX=${NPUIR_USE_LLVM_INSTALL_DIR}"
+    -DCMAKE_BUILD_TYPE=Release
+    -DLLVM_ENABLE_PROJECTS=mlir
+    -DLLVM_TARGETS_TO_BUILD=
+    -DLLVM_INCLUDE_TESTS=OFF
+    -DLLVM_INCLUDE_EXAMPLES=OFF
+    -DLLVM_INCLUDE_BENCHMARKS=OFF
+    -DLLVM_ENABLE_ASSERTIONS=OFF
+    -DLLVM_INSTALL_UTILS=ON
+    -DLLVM_PARALLEL_LINK_JOBS=2
+    -DMLIR_INCLUDE_TESTS=OFF
+    -DMLIR_ENABLE_BINDINGS_PYTHON=OFF
+    -DMLIR_ENABLE_EXECUTION_ENGINE=OFF
+  COMMAND_ERROR_IS_FATAL ANY
+)
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" --build "${_llvm_build}" --config Release --target install --parallel 8
+  COMMAND_ERROR_IS_FATAL ANY
+)
+unset(_llvm_build)

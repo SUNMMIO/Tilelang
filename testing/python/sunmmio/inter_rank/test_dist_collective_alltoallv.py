@@ -500,6 +500,11 @@ def test_lower_dist_collectives_emits_count_guarded_fixed_rank_routes():
     assert "tl.tileop.dist_alltoallv" not in names
     assert names.count("tl.tileop.dist_put") == 4
     assert names.count("tl.dist_signal_group_route") == 4
+    local = collect_calls(lowered, "tl.tileop.dist_put")[0]
+    rank = lowered["main"].params[0]
+    assert local.args[0].args[0].indices[0].same_as(rank)
+    active = local.args[4].args[3]
+    assert active.a.indices[0].same_as(rank)
     assert names.count("tl.dist_completion") == 1
     assert names.count("tl.dist_submit") == 1
     assert "tl.dist_wait_send" not in names
@@ -659,6 +664,10 @@ def test_alltoallv_accepts_explicit_inc_signal_group_member():
     planned = result.pass_snapshot("tl.PlanDistSignals").mod["main"]
 
     assert int(planned.attrs["tl.dist.signal_counts"]["sram_flagreg_inc"]) == 2
+    # A static member index does not make the recv_counts delta constant.
+    (wait,) = collect_calls(result.device_mod, "tl.dist_wait_signal_")
+    expected = strip_casts(wait.args[2])
+    assert expected.buffer.scope() == "shared.rsram" and int(expected.indices[0]) == 1
     device_script = result.device_mod.script()
     assert 'T.dist_wait_signal_("sram_flagreg_inc", 1' in device_script
     assert "tl.dist_wait_any_" not in collect_op_names(result.device_mod)

@@ -9,6 +9,7 @@
 #include <tvm/tir/transform.h>
 
 #include <algorithm>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -199,6 +200,30 @@ private:
     return lhs.same_as(rhs) || analyzer_->CanProve(lhs == rhs);
   }
 
+  // Enumerating a peer loop can leave one Select per distance even when
+  // every iteration delivers the same number of notifications. Prove this
+  // on the original loop domain, keeping the update at its original site.
+  PrimExpr FoldUniformPeerDelta(const PrimExpr &delta) {
+    if (delta.as<IntImmNode>() || static_loops_.empty())
+      return delta;
+    auto loops = RelevantStaticLoops({delta});
+    if (loops.size() != 1)
+      return delta;
+    const auto &loop = loops.front();
+    if (!loop.unit_step || loop.extent <= 0 || loop.extent > world_size_)
+      return delta;
+    PrimExpr common;
+    for (int64_t i = 0; i < loop.extent; ++i) {
+      PrimExpr value = analyzer_->Simplify(Substitute(
+          delta, {{loop.var, IntImm(loop.var.dtype(), loop.min + i)}}));
+      if (!value.as<IntImmNode>() ||
+          (common.defined() && !ExprEqual(common, value)))
+        return delta;
+      common = value;
+    }
+    return common;
+  }
+
   PrimExpr BuildDelta(std::vector<std::vector<PrimExpr>> deltas,
                       const PrimExpr &current_core) {
     for (auto &rank_deltas : deltas) {
@@ -214,7 +239,7 @@ private:
       }
     }
     if (all_equal) {
-      return uniform;
+      return FoldUniformPeerDelta(uniform);
     }
     PrimExpr current_row = CurrentRow(current_core);
 
@@ -947,6 +972,35 @@ private:
     return buffer;
   }
 
+  // Scalar counters are initialized by the backend. State arrays need
+  // explicit stores, including when only one element is addressable.
+  static Stmt AllocateSignalState(const std::vector<Buffer> &buffers,
+                                  Stmt body) {
+    Array<Stmt> statements;
+    for (const Buffer &buffer : buffers) {
+      if (!buffer.defined() || buffer.scope() == "local.var")
+        continue;
+      Var index(buffer->name + "_init", DataType::Int(32));
+      statements.push_back(
+          For(index, IntImm(DataType::Int(32), 0), buffer->shape[0],
+              ForKind::kSerial,
+              BufferStore(buffer, make_zero(buffer->dtype), {index})));
+    }
+    statements.push_back(body);
+    Stmt scoped = SeqStmt::Flatten(statements);
+    for (const Buffer &buffer : buffers) {
+      if (!buffer.defined())
+        continue;
+      Map<String, ffi::Any> annotations;
+      if (buffer.scope() == "local.var")
+        annotations.Set(tl::attr::kLocalVarInit, make_zero(buffer->dtype));
+      scoped =
+          Allocate(buffer->data, buffer->dtype, buffer->shape, const_true(),
+                   DeclBuffer(buffer, std::move(scoped)), annotations);
+    }
+    return scoped;
+  }
+
   struct SignalInfo {
     PrimExpr kind;
     PrimExpr index;
@@ -963,7 +1017,8 @@ private:
     PrimExpr base_index;
     int64_t count;
     const DistSignalKindInfo *kind_info;
-    Buffer expected;
+    // One addressable array, or one scalar per statically known member.
+    std::vector<Buffer> expected;
     Buffer generation;
     bool dense_generation{false};
     bool has_compiler_generation_index{false};
@@ -971,6 +1026,15 @@ private:
     std::string expect_mode;
     Buffer auto_completion_deltas;
     bool used{false};
+
+    BufferLoad ExpectedAt(const PrimExpr &index) const {
+      if (expected.size() == 1)
+        return BufferLoad(expected.front(), {index});
+      int64_t member = RequireIntImm(index, "scalar signal-group index");
+      ICHECK_GE(member, 0);
+      ICHECK_LT(member, count);
+      return BufferLoad(expected[member], {0});
+    }
   };
 
   struct CompletionInfo {
@@ -1048,40 +1112,88 @@ private:
           DistGenerationLayoutCollector(let_node->var.get(), /*is_group=*/true,
                                         mesh_ncols_)
               .Collect(let_node->body);
-      class CompletionDomainCollector : public StmtExprVisitor {
+      class GroupUseCollector : public StmtExprVisitor {
       public:
-        explicit CompletionDomainCollector(const VarNode *group)
-            : group_(group) {}
+        explicit GroupUseCollector(const VarNode *group) : group_(group) {}
+
+        void VisitStmt(const Stmt &stmt) final {
+          bool saved = in_control_flow_;
+          in_control_flow_ |= stmt.as<ForNode>() || stmt.as<WhileNode>() ||
+                              stmt.as<IfThenElseNode>();
+          StmtExprVisitor::VisitStmt(stmt);
+          in_control_flow_ = saved;
+        }
 
         void VisitExpr_(const CallNode *call) final {
           if (call->op.same_as(dist_completion()) &&
               call->args[0].as<VarNode>() == group_) {
+            needs_expect_array = true;
             std::string mode =
                 RequireStringImm(call->args.back(), "completion mode");
             uses_row_domain |= mode == "row" || mode == "all_to_all_row";
             uses_auto_completion |= mode == "auto";
+          }
+          if ((call->op.same_as(dist_signal_ref()) ||
+               call->op.same_as(dist_signal_group_route())) &&
+              call->args[0].as<VarNode>() == group_) {
+            // On A4E, scalarizing a multi-peer gather can slow down SuComm
+            // startup more than it saves in the exchange. Keep the original
+            // group storage for both all_gather and all_reduce's gather.
+            needs_expect_array |=
+                !call->args[1].as<IntImmNode>() ||
+                call->annotations.count(kDistGatherFanoutAttr);
+          }
+          if (call->op.same_as(dist_expect())) {
+            const auto *ref = call->args[0].as<CallNode>();
+            if (ref && ref->op.same_as(dist_signal_ref()) &&
+                ref->args[0].as<VarNode>() == group_) {
+              constant_updates &=
+                  !in_control_flow_ && call->args[1].as<IntImmNode>();
+            }
           }
           StmtExprVisitor::VisitExpr_(call);
         }
 
         bool uses_row_domain{false};
         bool uses_auto_completion{false};
+        bool needs_expect_array{false};
+        bool constant_updates{true};
 
       private:
         const VarNode *group_;
-      } completion_domain(let_node->var.get());
-      completion_domain(let_node->body);
+        bool in_control_flow_{false};
+      } uses(let_node->var.get());
+      uses(let_node->body);
       bool needs_generation =
           generation_layout.has_send &&
           kind_info->update_mode != DistSignalUpdateMode::kIncrement;
       bool generation_row_domain = generation_layout.has_compiler_index
-                                       ? completion_domain.uses_row_domain
+                                       ? uses.uses_row_domain
                                        : generation_layout.row_domain;
       PrimExpr count_imm = IntImm(DataType::Int(32), count);
       std::string base_name = let_node->var->name_hint;
       DataType software_dtype = DistSoftwareStateDType(*kind_info);
-      Buffer expected =
-          MakeStateArray(count_imm, software_dtype, base_name + "_expect");
+      std::string expect_mode =
+          RequireStringImm(signal_call_node->args[3], "signal-group expect");
+      // Only split larger groups when every update folds to a constant.
+      // INC capacity bounds the number of scalars. Keep all original markers
+      // for LowerDistSync's cumulative range checks and wait ordering.
+      bool foldable =
+          kind_info->update_mode == DistSignalUpdateMode::kIncrement &&
+          expect_mode == "auto" && uses.constant_updates;
+      std::vector<Buffer> expected;
+      if (!uses.needs_expect_array && (count == 1 || foldable)) {
+        for (int64_t i = 0; i < count; ++i) {
+          std::string name = base_name + "_expect";
+          if (count > 1)
+            name += "_" + std::to_string(i);
+          expected.push_back(decl_buffer({IntImm(DataType::Int(32), 1)},
+                                         software_dtype, name, "local.var"));
+        }
+      } else {
+        expected.push_back(
+            MakeStateArray(count_imm, software_dtype, base_name + "_expect"));
+      }
       int64_t generation_factor = 1;
       if (generation_layout.dense) {
         generation_factor =
@@ -1094,12 +1206,11 @@ private:
         generation = MakeStateArray(generation_count, software_dtype,
                                     base_name + "_generation");
       }
-      std::string expect_mode =
-          RequireStringImm(signal_call_node->args[3], "signal-group expect");
       Buffer auto_completion_deltas;
-      if (completion_domain.uses_auto_completion) {
-        auto_completion_deltas = MakeStateArray(
-            count_imm, expected->dtype, base_name + "_completion_deltas");
+      if (uses.uses_auto_completion) {
+        auto_completion_deltas =
+            MakeStateArray(count_imm, expected.front()->dtype,
+                           base_name + "_completion_deltas");
       }
       signal_group_info_.emplace(
           let_node->var.get(),
@@ -1115,53 +1226,9 @@ private:
         return body;
       }
 
-      Var expect_init_index(base_name + "_expect_init", DataType::Int(32));
-      Var generation_init_index(base_name + "_generation_init",
-                                DataType::Int(32));
-      Stmt initialize_expect =
-          For(expect_init_index, IntImm(DataType::Int(32), 0), count_imm,
-              ForKind::kSerial,
-              BufferStore(expected, make_zero(expected->dtype),
-                          {expect_init_index}));
-      Array<Stmt> statements{initialize_expect};
-      if (auto_completion_deltas.defined()) {
-        Var delta_index(base_name + "_completion_delta_init",
-                        DataType::Int(32));
-        statements.push_back(
-            For(delta_index, IntImm(DataType::Int(32), 0), count_imm,
-                ForKind::kSerial,
-                BufferStore(auto_completion_deltas,
-                            make_zero(auto_completion_deltas->dtype),
-                            {delta_index})));
-      }
-      if (generation.defined()) {
-        statements.push_back(
-            For(generation_init_index, IntImm(DataType::Int(32), 0),
-                generation_count, ForKind::kSerial,
-                BufferStore(generation, make_zero(generation->dtype),
-                            {generation_init_index})));
-      }
-      statements.push_back(body);
-      Stmt scoped = SeqStmt::Flatten(statements);
-      scoped = DeclBuffer(expected, std::move(scoped));
-      if (auto_completion_deltas.defined()) {
-        scoped = DeclBuffer(auto_completion_deltas, std::move(scoped));
-      }
-      if (generation.defined()) {
-        scoped = DeclBuffer(generation, std::move(scoped));
-      }
-      scoped = Allocate(expected->data, expected->dtype, expected->shape,
-                        const_true(), std::move(scoped));
-      if (auto_completion_deltas.defined()) {
-        scoped = Allocate(
-            auto_completion_deltas->data, auto_completion_deltas->dtype,
-            auto_completion_deltas->shape, const_true(), std::move(scoped));
-      }
-      if (generation.defined()) {
-        scoped = Allocate(generation->data, generation->dtype,
-                          generation->shape, const_true(), std::move(scoped));
-      }
-      return scoped;
+      expected.push_back(auto_completion_deltas);
+      expected.push_back(generation);
+      return AllocateSignalState(expected, std::move(body));
     }
     if (signal_call_node && signal_call_node->op.same_as(dist_completion())) {
       ICHECK(signal_call_node->args.size() == 2U ||
@@ -1191,7 +1258,9 @@ private:
       Stmt body = VisitStmt(let_node->body);
       completion_info_.erase(let_node->var.get());
 
-      PrimExpr group_expect = FullRegion(group.expected, /*access_mask=*/3);
+      ICHECK_EQ(group.expected.size(), 1U);
+      PrimExpr group_expect =
+          FullRegion(group.expected.front(), /*access_mask=*/3);
       PrimExpr completion_expect = FullRegion(expect, /*access_mask=*/2);
       PrimExpr pending_region = FullRegion(pending, /*access_mask=*/2);
       PrimExpr pending_count_load = BufferLoad(pending_count, {0});
@@ -1275,29 +1344,7 @@ private:
       return body;
     }
 
-    Stmt scoped = DeclBuffer(expected, std::move(body));
-    Map<String, ffi::Any> annotations;
-    annotations.Set(tl::attr::kLocalVarInit, make_zero(expected->dtype));
-    scoped = Allocate(expected->data, expected->dtype, expected->shape,
-                      const_true(), std::move(scoped), annotations);
-    if (!generation.defined()) {
-      return scoped;
-    }
-    if (!generation_layout.dense) {
-      scoped = DeclBuffer(generation, std::move(scoped));
-      return Allocate(generation->data, generation->dtype, generation->shape,
-                      const_true(), std::move(scoped), annotations);
-    }
-    Var generation_init_index(generation_name + "_init", DataType::Int(32));
-    Stmt initialize_generation =
-        For(generation_init_index, IntImm(DataType::Int(32), 0),
-            IntImm(DataType::Int(32), generation_extent), ForKind::kSerial,
-            BufferStore(generation, make_zero(generation->dtype),
-                        {generation_init_index}));
-    scoped = SeqStmt::Flatten(Array<Stmt>{initialize_generation, scoped});
-    scoped = DeclBuffer(generation, std::move(scoped));
-    return Allocate(generation->data, generation->dtype, generation->shape,
-                    const_true(), std::move(scoped));
+    return AllocateSignalState({expected, generation}, std::move(body));
   }
 
   // Keep the same payload prefix for direct and staged cross-row puts.
@@ -1440,7 +1487,7 @@ private:
       for (int64_t index = 0; index < group.count; ++index) {
         PrimExpr offset = IntImm(DataType::Int(32), index);
         Array<PrimExpr> args{group.kind, group.base_index + offset,
-                             BufferLoad(group.expected, {offset})};
+                             group.ExpectedAt(offset)};
         waits.push_back(Evaluate(Call(DataType::Handle(), dist_wait_signal_(),
                                       args, call->annotations, call->span)));
       }
@@ -1460,7 +1507,7 @@ private:
       for (int64_t index = 0; index < group.count; ++index) {
         PrimExpr offset = IntImm(DataType::Int(32), index);
         PrimExpr delta_index = deltas->region[0]->min + offset;
-        PrimExpr expected = BufferLoad(group.expected, {offset});
+        PrimExpr expected = group.ExpectedAt(offset);
         PrimExpr delta = BufferLoad(deltas->buffer, {delta_index});
         updates.push_back(Evaluate(Call(
             DataType::Handle(), dist_expect_(), {expected, delta},
@@ -1651,8 +1698,7 @@ private:
         index = saved;
       }
     }
-    return {group.kind, group.base_index + index,
-            BufferLoad(group.expected, {index})};
+    return {group.kind, group.base_index + index, group.ExpectedAt(index)};
   }
 
   Array<PrimExpr> ResolveCompletionDeltas(SignalGroupInfo &group,

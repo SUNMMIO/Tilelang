@@ -89,6 +89,28 @@ class SunmmioDramRequirement:
             return self.footprint
         return self._byte_count(self.dtype, [resolve_dimension(expr, bindings) for expr in self._operands])
 
+    def required_peer_bytes(self, rank_bindings: Sequence[dict[str, Any]], name: str) -> int:
+        """Check peer addressing and return the largest per-core span."""
+        if isinstance(self.footprint, int):
+            return self.footprint
+        required = 0
+        reference = None
+        for rank, bindings in enumerate(rank_bindings):
+            operands = tuple(resolve_dimension(expr, bindings) for expr in self._operands)
+            required = max(required, self._byte_count(self.dtype, operands))
+            # Only the outermost extent of each CuteLayout dimension can
+            # vary. Inner radices are constant in this kernel, so the origin
+            # and mode strides determine the address of every common index.
+            mapping = operands[::2]
+            if reference is None:
+                reference = mapping
+            elif mapping != reference:
+                raise ValueError(
+                    f"Sunmmio rank {rank} remote-writable DRAM argument {name!r} has an incompatible device layout. "
+                    f"Expected element offset and mode strides {reference} from rank 0, got {mapping}."
+                )
+        return required
+
 
 @dataclass(frozen=True)
 class SunmmioRuntimeScalar:

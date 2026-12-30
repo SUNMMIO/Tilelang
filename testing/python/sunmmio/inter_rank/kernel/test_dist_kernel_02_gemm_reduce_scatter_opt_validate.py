@@ -371,6 +371,22 @@ def test_full_workload_codegen_validates(tmp_path, factory, world_size):
     assert "suvm.tc.mma" in source
     assert "suvm.dist.signal_wait" in source or "suvm.dist.signal_fetch" in source
     assert source.rindex("suvm.dist.flush") < source.rindex("return")
+    if factory is gemm_reduce_scatter_ring_kernel_factory:
+        # The first round never sends. Later rounds always submit a barrier
+        # before overwriting current_chunk, so only the exit drain remains.
+        assert source.count("suvm.dist.batch_submit") == 2
+        assert source.count("suvm.dist.flush") == 1
+        assert source.rindex("suvm.copy_async") < source.index("suvm.dist.flush")
+    if factory in (gemm_reduce_scatter_direct_kernel_factory, gemm_reduce_scatter_direct_dual_slot_kernel_factory):
+        # Direct SuComm drains the previous chain inside each nonempty submit.
+        # Only the final drain remains in both schedules.
+        assert len(collect_calls(result.device_mod, "tl.dist_wait_send")) == 1
+        assert source.count("suvm.dist.flush") == 1
+        assert source.index("suvm.tc.mma") < source.index("suvm.dist.batch_put") < source.index("suvm.dist.batch_submit")
+        assert source.rindex("suvm.dist.batch_submit") < source.index("suvm.dist.flush")
+        if factory is gemm_reduce_scatter_direct_dual_slot_kernel_factory and world_size == 4:
+            # Slot 0 is reused in round 2 and still needs the receiver's consumed signal.
+            assert source.index("suvm.dist.signal_wait") < source.index("suvm.tc.mma")
 
 
 if __name__ == "__main__":

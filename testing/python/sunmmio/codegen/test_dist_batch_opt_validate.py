@@ -483,6 +483,17 @@ def test_guarded_put_data_loop_keeps_runtime_branch_and_peer(tmp_path, mode):
     assert [event for event in events if event[0] == "wait"] == ([("wait", 2)] if mode == "mixed" else [])
 
 
+@pytest.mark.parametrize("mode", ["branch_local", "for_local", "conditional_for_local", "while_local"])
+def test_init_wait_precedes_outermost_communication_scope(tmp_path, mode):
+    _, source = generate(batch_kernel, tmp_path, mode=mode, dynamic=True)
+    before, after = source.split("suvm.dist.init_wait")
+    assert "suvm.dist.init " in before
+    # The loop-invariant condition can be hoisted outside the for loop.
+    assert "scf." not in before
+    assert re.search(r"scf\.(if|for|while)\b", after.strip().splitlines()[0])
+    assert "suvm.dist.batch_begin" in after
+
+
 @pytest.mark.parametrize("mode", ["conditional_append", "nested_append"])
 def test_conditional_appends_share_outer_batch(tmp_path, mode):
     _, source = generate(batch_kernel, tmp_path, mode=mode)
@@ -663,9 +674,11 @@ def test_reconstruction_preserves_original_values_and_exact_send_order(tmp_path,
         append(64)
     submit()
     assert batches == expected
-    for i, event in enumerate(events):
-        if event[0] == "submit":
-            assert events[i - 1][0] == "flush"
+    # No source is overwritten here. Even a possibly empty batch needs
+    # only the exit drain, after the last submit.
+    assert source.count("suvm.dist.flush") == 1
+    assert source.rindex("suvm.dist.batch_submit") < source.index("suvm.dist.flush")
+    assert events[-1][0] == "flush"
     assert "memref." not in source
 
 
