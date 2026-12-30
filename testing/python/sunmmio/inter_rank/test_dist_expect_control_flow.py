@@ -9,6 +9,7 @@ from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import (
     base_mod,
     collect_calls,
+    collect_nodes,
 )
 
 
@@ -342,6 +343,21 @@ def static_destination_loop_kernel_factory(group_member=False, world_size: int =
 
 
 @tilelang.jit(target="sunmmio")
+def selective_distance_kernel_factory(world_size: int = 1):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId):
+        with T.Kernel():
+            ready = T.dist.signal()
+            for distance in T.serial(1, world_size):
+                if distance != 2:
+                    T.dist.put_signal(ready, (rank_id + distance) % world_size)
+                T.dist.submit()
+                T.dist.wait_signal(ready)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio")
 def collective_loop_kernel_factory(variable_counts=False, bounded=False, world_size: int = 1):
     @T.prim_func
     def main(rank_id: T.dist.RankId, rounds: T.int32):
@@ -610,9 +626,22 @@ def test_auto_supports_static_loop_destination_rank(group_member):
     lowered = result.pass_snapshot("tl.LowerDistCommunication").mod
     markers = collect_calls(lowered, "tl.dist_expect_")
     assert len(markers) == 1
-    assert "distance == 1" in str(markers[0].args[1])
-    assert "distance == 3" in str(markers[0].args[1])
-    assert "for distance in range(1, 4)" in lowered.script()
+    assert isinstance(markers[0].args[1], tvm.tir.IntImm) and int(markers[0].args[1]) == 1
+    (loop,) = collect_nodes(lowered, tvm.tir.For, lambda node: node.loop_var.name == "distance")
+    assert len(collect_calls(tvm.tir.PrimFunc([], loop.body), "tl.dist_expect_")) == 1
+
+
+def test_selective_distance_preserves_per_iteration_delta():
+    result = lower_to_device_tir(selective_distance_kernel_factory.get_tir(world_size=4), capture_passes="tl.LowerDistCommunication")
+    lowered = result.pass_snapshot("tl.LowerDistCommunication").mod
+    (loop,) = collect_nodes(lowered, tvm.tir.For, lambda node: node.loop_var.name == "distance")
+    body = tvm.tir.PrimFunc([], loop.body)
+    (marker,) = collect_calls(body, "tl.dist_expect_")
+    assert len(collect_calls(body, "tl.dist_wait_signal_")) == 1
+    analyzer = tvm.arith.Analyzer()
+    for i, expected in enumerate([1, 0, 1], start=1):
+        delta = tvm.tir.stmt_functor.substitute(marker.args[1], {loop.loop_var: tvm.tir.const(i, loop.loop_var.dtype)})
+        assert int(analyzer.simplify(delta)) == expected
 
 
 @pytest.mark.parametrize(

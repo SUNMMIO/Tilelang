@@ -186,6 +186,10 @@ def test_lower_dist_collectives_expands_alltoall_endpoint_domain(domain, logical
 
     assert "tl.tileop.dist_alltoall" not in names
     assert names.count("tl.tileop.dist_put") == logical_puts
+    local = collect_calls(lowered, "tl.tileop.dist_put")[0]
+    rank = lowered["main"].params[0]
+    assert local.args[2].same_as(rank)
+    assert local.args[0].args[0].indices[0].same_as(rank)
     assert names.count("tl.dist_wait_signal") == 1
     assert names.count("tl.dist_submit") == 1
     assert "tl.dist_wait_send" not in names

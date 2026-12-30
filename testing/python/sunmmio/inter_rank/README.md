@@ -13,7 +13,7 @@ SUVM MLIR 生成和 A4E 编译约束由[点对点 codegen 测试](../codegen/tes
 | `test_dist_p2p.py` | 基础 `put` / `wait_signal`、SRAM/DRAM payload、完整 lowering 与单卡边界 |
 | `test_dist_signal_planning.py` | signal/SignalList 声明、kind/scope、容量分配与 sender 约束 |
 | `test_dist_signal_state.py` | expected/generation 状态推进、多目的端、重复 wait 与循环复用 |
-| `test_dist_state_storage.py` | 普通软件状态的 RSRAM/i32 存储、padding、布局传递及信号边界转换 |
+| `test_dist_state_storage.py` | SignalList 的标量 expected、RSRAM 数组、padding、布局传递及信号边界转换 |
 | `test_dist_memory_state.py` | MEMORY uint32 软件存储、累计上界检查及 i64 接口零扩展 |
 | `test_dist_expected*.py` | 逻辑 u8 expected 最终峰值、分支合并和数值摘要的边界回归 |
 | `test_dist_auxiliary_scope.py` | 通信辅助数组的 RSRAM 准入、显式 copy、非零 region 和标量 delta 边界 |
@@ -33,6 +33,17 @@ SUVM MLIR 生成和 A4E 编译约束由[点对点 codegen 测试](../codegen/tes
 
 `lowering.py` 提供真实编译流水线和 pass 快照；`tir_test_utils.py` 提供公共 TIR 查询与单阶段 lowering。
 kernel factory 留在所属功能文件中，测试文件之间不相互导入。
+
+`LowerDistCommunication` 默认用零初始化的 `local.var` 保存静态单成员组的接收端 expected。
+多成员组还要求信号为 INC、计数模式为 auto，且每个计数更新都在循环和分支外、增量均为常量。
+动态索引或 Completion 需要整组保留 RSRAM 数组。当 `all_gather` 或
+`all_reduce` 向多个远端 Rank 发送同一份数据，并通过 `signal=signals[i]` 聚合通知时，
+该组也保留数组。四 Rank A4E gem5 复测中，这能避免标量化改变 SuComm 初始化代码布局导致的整核回退。
+独立 `signal()` 和双 Rank 交换不受这项保护影响。
+物理信号分配、索引检查、累计上界检查和发送端 generation 布局保持不变。
+[集合通信代码生成测试](../codegen/test_dist_integration_opt_validate.py) 检查 barrier 与数据计数相互独立，
+以及成员等待与整组等待交替使用时各自的累计目标。[普通局部变量测试](../codegen/test_alloc_var_opt_validate.py)
+检查外层和宏内同名计数器在循环、分支中保持独立。
 
 多 rank kernel 的 `T.dist.RankId` 取值范围为 `[0, world_size)`。编译器利用该范围消除可证明冗余的访存检查，普通整数参数不使用该范围。
 通过 `CommGroup` 启动时由适配器注入 RankId。直接启动时，调用方须传入范围内的整数，Sunsim 和 SuDeck 适配器会在启动前校验。

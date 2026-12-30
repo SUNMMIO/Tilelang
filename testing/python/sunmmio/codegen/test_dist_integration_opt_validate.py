@@ -1,6 +1,7 @@
 """Production collective/routing and computation integration for dist codegen."""
 
 import os
+import re
 
 import pytest
 import tilelang
@@ -12,6 +13,7 @@ from tilelang.utils import target as target_utils
 
 from testing.python.sunmmio.common.codegen_validation import (
     codegen_sunmmio_suvm_mlir,
+    simplify_suvm_mlir,
     validate_suvm_mlir_with_npuir_opt,
     write_sunmmio_codegen_logs,
 )
@@ -87,6 +89,40 @@ def collective_kernel(operation="gather", row=False, grouped=True, src_dram=Fals
             if operation == "barrier":
                 ready = T.dist.signal()
                 T.dist.barrier(signal=ready)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio")
+def singleton_exchange_kernel(world_size: int = 1):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId):
+        with T.Kernel():
+            src = T.alloc_shared((world_size, 32, 32), T.float32)
+            dst = T.alloc_shared((world_size, 32, 32), T.float32)
+            signals = T.dist.signals(1, kind=T.dist.SignalKind.SRAM_FLAGREG_INC)
+            T.fill(src, 1.0)
+            T.dist.barrier()
+            T.dist.all_to_all(src, dst, signal=signals[0], submit=True)
+            T.dist.wait_signal(signals[0])
+
+    return main
+
+
+@tilelang.jit(target="sunmmio")
+def static_member_phases_kernel(world_size: int = 1):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId):
+        with T.Kernel():
+            ready = T.dist.signals(2, kind=T.dist.SignalKind.SRAM_FLAGREG_INC)
+            T.dist.put_signal(ready[0], (rank_id + 1) % world_size, submit=True)
+            T.dist.wait_signal(ready[0])
+            T.dist.put_signal(ready[1], (rank_id + 1) % world_size)
+            T.dist.put_signal(ready[1], (rank_id + 2) % world_size)
+            T.dist.submit()
+            T.dist.wait_all(ready)
+            T.dist.put_signal(ready[0], (rank_id + 1) % world_size, submit=True)
+            T.dist.wait_all(ready)
 
     return main
 
@@ -379,6 +415,24 @@ def test_real_collective_expansions_validate(tmp_path, operation, row):
         # A4E link writes require 1024B even though scalar tile accesses need
         # only 64B. Transport the dedicated predicate buffer, including padding.
         assert "!suvm.tile_view<256xi32>" in source
+
+
+@pytest.mark.parametrize(
+    "kernel,expected",
+    [
+        # The barrier and the singleton can share a TIR name hint. Aliasing
+        # their counters would make the second wait require six notifications.
+        (singleton_exchange_kernel, [3, 3]),
+        # wait_all must neither consume an earlier target nor mix members.
+        (static_member_phases_kernel, [1, 1, 2, 2, 2]),
+    ],
+)
+def test_independent_constant_waits(tmp_path, kernel, expected):
+    _, source = generate(kernel, tmp_path)
+    simplified = simplify_suvm_mlir(source)
+    constants = {name: int(value) for name, value in re.findall(r"(%\w+) = arith.constant (\d+) : i64", simplified)}
+    waits = re.findall(r"suvm.dist.signal_wait .*?\], (%\w+) cmp", simplified)
+    assert [constants.get(value) for value in waits] == expected
 
 
 @pytest.mark.parametrize("src_dram,dst_dram", [(False, False), (False, True), (True, False), (True, True)])
