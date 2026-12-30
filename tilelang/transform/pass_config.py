@@ -140,6 +140,38 @@ class PassConfigKey(str, Enum):
     TL_SUNMMIO_PIPELINE_MODE = "tl.sunmmio_pipeline_mode"
     """Select Sunmmio pipeline implementation. Accepts: "greedy", "ilp". Default: "greedy"."""
 
+    TL_SUNMMIO_DELEGATE_TILE_WAITS = "tl.sunmmio_delegate_tile_waits"
+    """Let SUVM place eligible Vector and RSRAM waits for ordinary tile accesses.
+
+    Experimental and off by default. Requires the SUVM synchronization
+    insertion pass. TileLang retains explicit waits, waits involving other
+    units and required device library completions.
+    """
+
+    TL_SUNMMIO_MESH_BARRIERS = "tl.sunmmio_mesh_barriers"
+    """Choose SunMMIO multicast barrier groups. The default "lines" preserves
+    the original groups. "whole" allows a static mesh barrier only for proven
+    uniform full-line communication.
+    """
+
+    TL_SUNMMIO_SHARE_MCAST_BARRIERS = "tl.sunmmio_share_mcast_barriers"
+    """Share a common multicast barrier within a proven mesh batch.
+    Off by default. This option does not widen the participant set.
+    The legacy mesh policy "batch" implies "whole" and sharing unless
+    this switch is explicitly false.
+    """
+
+    TL_SUNMMIO_OVERLAP_BANKED_TC = "tl.sunmmio_overlap_banked_tc"
+    """Allow a pair of independent HLink and VLink transfers to start while
+    the tensor core consumes the opposite BF16 operand banks. Off by default.
+    """
+
+    TL_SUNMMIO_DEFER_TILE_UNITS = "tl.sunmmio_defer_tile_units"
+    """Move independent DMA, link or tensor completion waits to the exit
+    of a local tile loop. Off by default. This is independent of delegating
+    ordinary Vector and RSRAM waits to SUVM.
+    """
+
     TL_SUNMMIO_GEMM_TWO_COMMUNICATIONS = "tl.sunmmio_gemm_two_communications"
     """Use two Allgather-style transfers directly to ASRAM for supported BF16
     Broadcast/guarded Put GEMMs. Default: False (one transfer to RSRAM and two

@@ -812,6 +812,36 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 当循环体中存在累加、归约或跨迭代依赖时，不要把 `parallel` 设为 `True`。
 `unroll` 不会启用 fast-math，也不保证最终后端一定展开循环。后续优化可以保留、修改或忽略该提示，因此优化后的 LLVM IR 和最终 ELF 可能完全不变。应把它作为 kernel 调优参数，并针对目标 workload 检查正确性、代码尺寸、寄存器/栈使用量和 cycle 数。
 
+#### 实验性通信屏障优化
+
+通过 `pass_configs={"tl.sunmmio_mesh_barriers": "whole"}` 请求静态全核屏障。默认值 `"lines"` 保留原分组。只有能证明所有核按相同顺序参与整行或整列通信时，编译器才会复用一个全核屏障。数据路由和各链路的完成等待保持不变。全核屏障可能让独立的行或列互相等待。
+
+设置 `tl.sunmmio_share_mcast_barriers=True`，允许同批 HLink 和 VLink 在两条配置就绪后共享启动屏障。只有两条链路已完成且在同一位置结束时，才共享完成屏障。此开关默认关闭，要求已证明可用全核屏障，单独开启不会扩大参与范围。实验中的 `"batch"` 是 `"whole"` 加共享的简写，显式指定共享开关时以开关为准。
+
+设置 `tl.sunmmio_overlap_banked_tc=True`，可让 HLink 和 VLink 成对发起传输，同时 TC 继续读取另一组 BF16 激活和权重 bank。任一传输与 TC 可能冲突时，保留原有等待。该选项默认关闭，保留行列屏障时也可使用。
+
+设置 `tl.sunmmio_defer_tile_units=True`，可将与局部 RSRAM 上静态 `T.Tiles` 循环无关的 TC、DMA 或链路等待移到循环出口。进入循环前仍要等待输入就绪，即使循环执行零次也会完成后移的等待。此选项默认关闭，可独立于控制普通 tile 访存等待的 `tl.sunmmio_delegate_tile_waits` 使用。
+
+[配置和逐项消融数据](sync_ablation/README.md)
+
+#### 实验性 tile 同步优化
+
+在 SunMMIO 上，实验选项 `tl.sunmmio_delegate_tile_waits` 可以让 NPU-IR 为符合条件的普通 tile 读写安排 Vector 和 RSRAM 等待。该选项**默认关闭**，启用时需要运行 SUVM 同步插入 pass。通过 `tilelang.compile` 或 `tilelang.jit` 的 `pass_configs` 设置，对应的 Python 枚举为 `tilelang.PassConfigKey.TL_SUNMMIO_DELEGATE_TILE_WAITS`。
+
+跨版本使用时，先检查实际加载的编译器是否支持该选项。下面假设 `func` 是已有的 SunMMIO `PrimFunc`。
+
+```python
+import tilelang
+
+key = "tl.sunmmio_delegate_tile_waits"
+if key in tilelang.transform.PassContext.list_configs():
+    candidate = tilelang.compile(func, target="sunmmio", pass_configs={key: True})
+```
+
+例如，循环写入的数据供 `T.exp_refined` 使用时，逐次写入后的等待可以移到调用前，只执行一次。即使操作数互不重叠，库入口也可能需要等待。后续读取库写入的结果时，TileLang 仍保留必要的等待，包括读取 `T.topk` 原地修改的输入。用户显式写入的等待以及涉及其他单元的联合等待沿用原有规则。
+
+对比时固定 `tile_size`、`unroll` 和 `unroll_and_jam`。TIR 中的 `tl.sunmmio_tile_wait` 只表示候选位置。请检查 `suvm-insert-syncs` 之后的 IR，核对输出并对比开关两种状态下整个 kernel 的耗时。可参考[混合 kernel 回归测试](../../testing/python/sunmmio/codegen/test_tile_wait_delegation.py)。
+
 #### 调优目标与 Vector Core 寄存器利用率
 
 **保留自动推断作为基线，优先试较大的合法 tile。** `tile_size` 的首要用途是提高 Vector Core 寄存器利用率。增大 tile 可以让更多向量通道参与有效计算，减少循环迭代次数。即使一个寄存器已经填满，继续增大 tile 也可能让编译器一起调度更多独立计算，但同时存活的数据也会增多。

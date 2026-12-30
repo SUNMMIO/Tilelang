@@ -31,6 +31,7 @@
 #include <tvm/tir/builtin.h>
 #include <tvm/tir/expr.h>
 #include <tvm/tir/op.h>
+#include <tvm/tir/op_attr_types.h>
 #include <tvm/tir/stmt.h>
 #include <tvm/tir/stmt_functor.h>
 #include <tvm/tir/transform.h>
@@ -805,9 +806,9 @@ const CallNode *GetBroadcast(const Stmt &stmt) {
 
 class InjectUnitSyncRewriter : public StmtMutator {
 public:
-  explicit InjectUnitSyncRewriter(const PrimFunc &func,
-                                  arith::Analyzer *analyzer)
-      : analyzer_(analyzer),
+  InjectUnitSyncRewriter(const PrimFunc &func, arith::Analyzer *analyzer,
+                         bool preserve_carrier)
+      : preserve_carrier_(preserve_carrier), analyzer_(analyzer),
         layouts_(func->GetAttr<Map<Buffer, Layout>>(attr::kLayoutMap)
                      .value_or(Map<Buffer, Layout>())),
         config_(GetSunmmioTileProcessorConfig(
@@ -885,6 +886,16 @@ private:
     SunmmioSyncUnits forced_units{kSunmmioSyncNone};
   };
 
+  const bool preserve_carrier_;
+  const bool overlap_banked_tc_ =
+      PassContext::Current()
+          ->GetConfig<Bool>("tl.sunmmio_overlap_banked_tc", Bool(false))
+          .value();
+  const bool defer_tile_units_ =
+      PassContext::Current()
+          ->GetConfig<Bool>("tl.sunmmio_defer_tile_units", Bool(false))
+          .value();
+  Map<Var, String> banks_;
   MXViewMap views_;
   arith::Analyzer *analyzer_;
   std::unordered_map<const BufferStoreNode *, Region> store_regions_;
@@ -1586,6 +1597,114 @@ private:
             !IsSunmmioSramScope(rhs.buffer.scope()));
   }
 
+  bool IsLocalAllocation(const Buffer &buffer) const {
+    return std::any_of(active_allocations_.begin(), active_allocations_.end(),
+                       [&](const Var &v) { return v.same_as(buffer->data); });
+  }
+
+  // Both configurations must be safe before relaxing the first barrier.
+  // A conflict on the second sender must not split an existing H/V batch.
+  bool IndependentTcBatch(const CallNode *first, const CallNode *second) const {
+    if (!first || !second || PendingUnits() != kSunmmioSyncTc ||
+        !views_.empty() || !GetSunmmioOdmaUnit(first) ||
+        !GetSunmmioOdmaUnit(second) || OdmaUnits(first) == OdmaUnits(second))
+      return false;
+    SunmmioSyncUnits links = kSunmmioSyncNone;
+    for (const CallNode *call : {first, second}) {
+      Accesses accesses, loads;
+      bool inline_completion;
+      if (!GetAsyncAccesses(call, &accesses, &loads, &inline_completion) ||
+          inline_completion || !loads.empty() || accesses.size() != 2)
+        return false;
+      links |= accesses[0].units;
+      const auto &src = accesses[0].buffer;
+      const auto &dst = accesses[1].buffer;
+      if (!dst->dtype.is_bfloat16() || src->dtype != dst->dtype ||
+          (dst.scope() != "shared.asram" && dst.scope() != "shared.wsram") ||
+          (src.scope() != "global" &&
+           (!IsRsramBuffer(src) || !IsLocalAllocation(src))))
+        return false;
+      auto bank = banks_.find(dst->data);
+      if (bank == banks_.end())
+        return false;
+      bool opposite = false;
+      for (const UnitAccess &pending : pending_) {
+        const Buffer &operand = pending.buffer;
+        if (!IsLocalAllocation(operand) || operand->data.same_as(src->data) ||
+            operand->data.same_as(dst->data))
+          return false;
+        if (IsRsramBuffer(operand))
+          continue;
+        if (pending.write || operand->dtype != dst->dtype ||
+            (operand.scope() != "shared.asram" &&
+             operand.scope() != "shared.wsram"))
+          return false;
+        if (operand.scope() == dst.scope()) {
+          auto read_bank = banks_.find(operand->data);
+          if (read_bank == banks_.end() ||
+              (*read_bank).second == (*bank).second)
+            return false;
+          opposite = true;
+        }
+      }
+      if (!opposite)
+        return false;
+    }
+    return links == kLinkUnits;
+  }
+
+  // Keep the original per-iteration waits in the loop. Only the entry wait
+  // for an unrelated asynchronous unit moves to the unconditional exit.
+  SunmmioSyncUnits IndependentTileUnits(const ForNode *loop) const {
+    auto eligible =
+        PendingUnits() & (kLocalTransferAndComputeUnits | kLinkUnits);
+    if (!eligible || !views_.empty() ||
+        !loop->annotations.count(attr::kTileDomain))
+      return kSunmmioSyncNone;
+    std::unordered_set<const VarNode *> touched;
+    bool local = true;
+    auto touch = [&](const Buffer &buffer) {
+      local = IsRsramBuffer(buffer) && IsLocalAllocation(buffer);
+      touched.insert(buffer->data.get());
+    };
+    PostOrderVisit(ffi::GetRef<Stmt>(loop), [&](const ObjectRef &node) {
+      if (!local)
+        return;
+      if (const auto *load = node.as<BufferLoadNode>()) {
+        touch(load->buffer);
+      } else if (const auto *store = node.as<BufferStoreNode>()) {
+        touch(store->buffer);
+      } else if (const auto *nested = node.as<ForNode>()) {
+        local = !nested->thread_binding.defined() &&
+                nested->min.as<IntImmNode>() &&
+                nested->extent.as<IntImmNode>() &&
+                (!nested->step.has_value() ||
+                 nested->step.value().as<IntImmNode>());
+      } else if (const auto *call = node.as<CallNode>()) {
+        const auto *op = call->op.as<OpNode>();
+        local = op && (op->name == "tir.if_then_else" ||
+                       op->name == "tir.exp" || op->name == "tir.exp2" ||
+                       op->name == "tir.tanh" || op->name == "tir.sqrt" ||
+                       op->name == "tir.rsqrt" || op->name == "tir.log");
+      } else if (const auto *var = node.as<VarNode>()) {
+        local = !var->dtype.is_handle();
+      } else if (node.as<StmtNode>()) {
+        local = node.as<LetStmtNode>() || node.as<SeqStmtNode>();
+      }
+    });
+    if (!local || touched.empty())
+      return kSunmmioSyncNone;
+    for (const auto &pending : pending_) {
+      if (pending.producer_kind != AccessProducerKind::kAsync ||
+          touched.count(pending.buffer->data.get()))
+        eligible &= ~pending.units;
+    }
+    // Do not separate a pending multicast pair across a control boundary.
+    if ((eligible & kLinkUnits) != (PendingUnits() & kLinkUnits))
+      eligible &= ~kLinkUnits;
+    return eligible;
+  }
+
   SunmmioSyncUnits BroadcastWaits(const std::vector<UnitAccess> &state,
                                   const std::vector<UnitAccess> &accesses,
                                   SunmmioSyncUnits link,
@@ -2207,6 +2326,7 @@ private:
       return VisitStmt(flat);
     }
     Array<Stmt> sequence;
+    size_t independent_end = 0;
     for (size_t i = 0; i < seq->size(); ++i) {
       Stmt stmt = (*seq)[i];
       Stmt rewritten;
@@ -2222,9 +2342,16 @@ private:
         bool before_batch_or_loop =
             GetBroadcast(stmt) && i + 1 < seq->size() &&
             (GetBroadcast((*seq)[i + 1]) || (*seq)[i + 1].as<ForNode>());
+        if (overlap_banked_tc_ && straight_line_scope_ &&
+            i >= independent_end && before_batch_or_loop &&
+            IndependentTcBatch(GetBroadcast(stmt),
+                               GetBroadcast((*seq)[i + 1]))) {
+          independent_end = i + 2;
+        }
         bool saved =
             std::exchange(straight_line_scope_,
-                          straight_line_scope_ && !before_batch_or_loop);
+                          straight_line_scope_ &&
+                              (!before_batch_or_loop || i < independent_end));
         auto saved_launches = std::exchange(loop_entry_launches_,
                                             loop && uniform_loop_scope_ &&
                                                     IsStaticSerialLoop(loop)
@@ -2449,7 +2576,12 @@ private:
     if (op->attr_key == attr::kSunmmioCarrierAccess) {
       auto entry = DrainPending();
       Stmt body = VisitStmt(op->body);
-      return PrependSync(AppendSync(std::move(body), DrainPending()), entry);
+      body = PrependSync(AppendSync(std::move(body), DrainPending()), entry);
+      // The scalar read-modify-write may touch a wider physical carrier.
+      // Keep the boundary until the tile-wait planner has seen both drains.
+      if (preserve_carrier_)
+        return AttrStmt(op->node, op->attr_key, op->value, body, op->span);
+      return body;
     }
     std::vector<UnitAccess> accesses;
     CollectTileLoads(op->value, &accesses);
@@ -2472,7 +2604,19 @@ private:
     CollectTileLoads(op->condition, &accesses);
     SunmmioSyncUnits required = ProcessAccesses(accesses);
     active_allocations_.push_back(op->buffer_var);
+    if (overlap_banked_tc_) {
+      if (auto value = op->annotations.Get(attr::kSunmmioAllocPingPong)) {
+        String bank = Downcast<String>(*value);
+        if (bank == "ping" || bank == "pong")
+          banks_.Set(op->buffer_var, bank);
+      } else {
+        // SunmmioMlirMemory::Alloc assigns ping to unannotated A/W SRAM.
+        banks_.Set(op->buffer_var, String("ping"));
+      }
+    }
     Stmt body = VisitStmt(op->body);
+    if (overlap_banked_tc_)
+      banks_.erase(op->buffer_var);
     active_allocations_.pop_back();
     SunmmioSyncUnits lifetime_units = PendingUnitsForAllocation(op->buffer_var);
     CompleteUnits(lifetime_units);
@@ -2720,6 +2864,8 @@ private:
   }
 
   Stmt VisitStmt_(const ForNode *op) final {
+    ICHECK(!op->annotations.count(kSunmmioTileDeferredSync))
+        << "reserved TileLang deferred-tile annotation";
     if (UseFlowLoop(op)) {
       return RewriteLoop(op->body, op, nullptr);
     }
@@ -2732,7 +2878,10 @@ private:
     }
     if (!header_loads.empty() || !op->annotations.empty() ||
         op->thread_binding.defined()) {
-      SunmmioSyncUnits prefix = DrainPending();
+      SunmmioSyncUnits deferred = defer_tile_units_ && header_loads.empty()
+                                      ? IndependentTileUnits(op)
+                                      : kSunmmioSyncNone;
+      SunmmioSyncUnits prefix = DrainPending() & ~deferred;
       pending_.clear();
       RecordAccesses(header_loads);
       SunmmioSyncUnits header_units = PendingUnits();
@@ -2742,9 +2891,12 @@ private:
       in_tiles_ = parent_in_tiles;
       body = AppendSync(std::move(body), DrainPending());
       pending_.clear();
+      auto annotations = op->annotations;
+      if (deferred)
+        annotations.Set(kSunmmioTileDeferredSync, Integer(deferred));
       Stmt loop = For(op->loop_var, op->min, op->extent, op->kind, body,
-                      op->thread_binding, op->annotations, op->step, op->span);
-      loop = AppendSync(std::move(loop), header_units);
+                      op->thread_binding, annotations, op->step, op->span);
+      loop = AppendSync(std::move(loop), header_units | deferred);
       return PrependSync(std::move(loop), prefix);
     }
 
@@ -2879,9 +3031,15 @@ public:
     PostOrderVisit(before_sync, [&](const ObjectRef &node) {
       const auto *call = node.as<CallNode>();
       if (call && call->op.same_as(sunmmio_sync())) {
+        ICHECK(!call->annotations.count(kSunmmioTileWait))
+            << "reserved TileLang tile-wait annotation";
         explicit_syncs_.insert(ffi::GetRef<Call>(call));
       }
     });
+  }
+
+  bool IsExplicitSync(const CallNode *call) const {
+    return explicit_syncs_.count(ffi::GetRef<Call>(call)) != 0;
   }
 
 private:
@@ -2976,8 +3134,7 @@ private:
     if (!next || !previous || !wait || !wait->op.same_as(sunmmio_sync()) ||
         next->annotations.count(kCommPutBroadcastAttr) ||
         previous->annotations.count(kCommPutBroadcastAttr) ||
-        wait->annotations.count(kSunmmioCloseMcast) ||
-        explicit_syncs_.count(ffi::GetRef<Call>(wait)) ||
+        wait->annotations.count(kSunmmioCloseMcast) || IsExplicitSync(wait) ||
         next->annotations.count(kSunmmioCloseMcast)) {
       return;
     }
@@ -3065,12 +3222,98 @@ private:
   int core_count_{0};
 };
 
+// A static mesh rendezvous can replace the row/column barrier only when
+// every core participates in every round in the same order. Keep the
+// original partition for partial traffic or unproven control flow.
+bool CanUseMeshBarriers(const Stmt &body, const SunmmioMeshConfig &mesh) {
+  const int64_t cores = int64_t{mesh.nrow} * mesh.ncol;
+  if (mesh.nrow <= 1 || mesh.ncol <= 1 || cores >= 64)
+    return false;
+  Stmt launch = body;
+  while (const auto *decl = launch.as<DeclBufferNode>())
+    launch = decl->body;
+  if (const auto *seq = launch.as<SeqStmtNode>(); seq && seq->seq.size() == 2) {
+    const auto *exit = GetEvaluateCall(seq->seq.back());
+    if (exit && exit->op.same_as(builtin::ret()) && exit->args.size() == 1 &&
+        exit->args[0].as<IntImmNode>())
+      launch = seq->seq[0];
+  }
+  const auto *extent = launch.as<AttrStmtNode>();
+  if (!extent || extent->attr_key != tir::attr::thread_extent ||
+      !extent->node.as<IterVarNode>() ||
+      Downcast<IterVar>(extent->node)->thread_tag != "blockIdx.x" ||
+      !is_const_int(extent->value, cores))
+    return false;
+
+  bool safe = true;
+  bool collective = false;
+  PostOrderVisit(extent->body, [&](const ObjectRef &node) {
+    if (!safe)
+      return;
+    if (const auto *loop = node.as<ForNode>()) {
+      // Includes the vectorized interior of T.Tiles.
+      safe = !loop->thread_binding.defined() && loop->min.as<IntImmNode>() &&
+             loop->extent.as<IntImmNode>() &&
+             (!loop->step.has_value() || loop->step.value().as<IntImmNode>());
+    } else if (const auto *attr = node.as<AttrStmtNode>()) {
+      safe = attr->attr_key != tir::attr::thread_extent;
+    } else if (const auto *call = node.as<CallNode>()) {
+      const auto &op = call->op;
+      if (op.same_as(broadcast_())) {
+        const auto *axis = call->args[kBroadcastArgDirection].as<IntImmNode>();
+        if (!axis || (axis->value != 0 && axis->value != 1) ||
+            !call->annotations.empty() || !GetSunmmioOdmaUnit(call) ||
+            BroadcastCallHasSrcCore(call)) {
+          safe = false;
+          return;
+        }
+        const int lanes = axis->value == 0 ? mesh.ncol : mesh.nrow;
+        const int64_t full = (int64_t{1} << lanes) - 1;
+        safe = is_const_int(call->args[kBroadcastArgLaneMask], -1) &&
+               is_const_int(call->args[kBroadcastArgBarrierPeerMask], full) &&
+               is_const_int(call->args[kBroadcastArgSendMask], full) &&
+               is_const_int(call->args[kBroadcastArgRecvMask], full);
+        collective = true;
+      } else if (!op.same_as(odma_unit()) && !op.same_as(dma_copy()) &&
+                 !op.same_as(sunmmio_layout_transform()) &&
+                 !op.same_as(sunmmio_transpose()) &&
+                 !op.same_as(mma_sunmmio()) &&
+                 !op.same_as(vector_core_in_tile_reduce())) {
+        // Reject device libraries, external calls, rank protocols, explicit
+        // synchronization and jumps, including inside otherwise pure loops.
+        static auto effects =
+            Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");
+        auto name = op.as<Op>();
+        safe = name.has_value() && effects.count(name.value()) &&
+               effects[name.value()]->value <=
+                   static_cast<int>(CallEffectKind::kReadState);
+      }
+    } else if (auto stmt = node.as<Stmt>()) {
+      safe = IsUniformScope(stmt.value());
+    }
+  });
+  return safe && collective;
+}
+
 class InjectBroadcastBarriersRewriter : public StmtMutator {
 public:
   InjectBroadcastBarriersRewriter(const Target &target,
-                                  arith::Analyzer *analyzer)
+                                  arith::Analyzer *analyzer, const Stmt &body)
       : analyzer_(analyzer) {
     SunmmioMeshConfig mesh = GetSunmmioMeshConfig(target);
+    auto policy = PassContext::Current()
+                      ->GetConfig<ffi::String>("tl.sunmmio_mesh_barriers")
+                      .value_or("lines");
+    ICHECK(policy == "lines" || policy == "whole" || policy == "batch")
+        << "tl.sunmmio_mesh_barriers expects lines, whole or batch";
+    use_mesh_ = policy != "lines" && CanUseMeshBarriers(body, mesh);
+    // Sharing needs a common barrier. Enabling it alone must never widen
+    // the participant set. Preserve "batch" as a shorthand for both options.
+    batch_ =
+        use_mesh_ && PassContext::Current()
+                         ->GetConfig<Bool>("tl.sunmmio_share_mcast_barriers",
+                                           Bool(policy == "batch"))
+                         .value();
     mesh_nrow_ = mesh.nrow;
     mesh_ncol_ = mesh.ncol;
     ICHECK_LE(mesh_nrow_ * mesh_ncol_, 64)
@@ -3305,10 +3548,20 @@ private:
     if (!call || !call->op.same_as(broadcast_())) {
       return StmtMutator::VisitStmt_(op);
     }
+    ICHECK(!call->annotations.count(kSunmmioBatchBarrier))
+        << "reserved TileLang batch-barrier annotation";
     BarrierMaskInfo participant_mask = GetBroadcastBarrierMask(call);
+    // Only change the rendezvous, never the send, receive or lane masks.
+    if (use_mesh_)
+      participant_mask = {
+          I64Imm(static_cast<int64_t>(
+              (uint64_t{1} << current_kernel_core_extent_) - 1)),
+          {}};
     Call rewritten = ffi::GetRef<Call>(call);
     auto *node = rewritten.CopyOnWrite();
     node->annotations.Set(kCommBarrierMaskAttr, participant_mask.expr);
+    if (batch_)
+      node->annotations.Set(kSunmmioBatchBarrier, Integer(1));
     if (!participant_mask.candidates.empty()) {
       Array<Integer> candidates;
       for (int64_t mask : participant_mask.candidates) {
@@ -3380,6 +3633,8 @@ private:
   arith::Analyzer *analyzer_;
   Var current_kernel_core_id_;
   int current_kernel_core_extent_{-1};
+  bool use_mesh_{false};
+  bool batch_{false};
   CandidateDomains candidate_domains_;
   Map<Var, PrimExpr> let_bindings_;
 };
@@ -3537,13 +3792,182 @@ private:
   std::vector<Var> scoped_vars_;
 };
 
+// SUVM can restore ordinary tile hazards, including the idle-vector
+// requirement at a device-library entry. It cannot infer arbitrary protocol
+// fences. Walk backwards to find waits that can reach such a fence without
+// first crossing a guaranteed completion. The MLIR emitter must still check
+// the actual pending producers at each candidate.
+class TileWaitPlanner final : public StmtExprVisitor {
+public:
+  explicit TileWaitPlanner(const PlanMulticastBarriersRewriter &plan)
+      : plan_(plan) {}
+
+  Stmt Rewrite(const Stmt &body) {
+    VisitStmt(body);
+    if (!has_tiles_)
+      ordered_.clear();
+    const WaitSet sites(ordered_.begin(), ordered_.end());
+    return Mark(sites)(body);
+  }
+
+private:
+  using WaitSet = std::unordered_set<const CallNode *>;
+  class Mark final : public StmtMutator {
+  public:
+    explicit Mark(const WaitSet &sites) : sites_(sites) {}
+    Stmt VisitStmt_(const AttrStmtNode *op) final {
+      if (op->attr_key == attr::kSunmmioCarrierAccess)
+        return VisitStmt(op->body);
+      return StmtMutator::VisitStmt_(op);
+    }
+    Stmt VisitStmt_(const EvaluateNode *op) final {
+      const auto *call = op->value.as<CallNode>();
+      if (!call || !sites_.count(call))
+        return ffi::GetRef<Stmt>(op);
+      Call marked = ffi::GetRef<Call>(call);
+      marked.CopyOnWrite()->annotations.Set(kSunmmioTileWait, Integer(1));
+      return Evaluate(marked, op->span);
+    }
+
+  private:
+    const WaitSet &sites_;
+  };
+
+  // A protocol reached on either path must also protect waits before the
+  // branch. It must not prevent delegation in the other arm.
+  void VisitStmt_(const IfThenElseNode *op) final {
+    bool after = protected_;
+    const bool tail = std::exchange(at_exit_, false);
+    VisitStmt(op->then_case);
+    bool then_path = std::exchange(protected_, after);
+    if (op->else_case.defined())
+      VisitStmt(op->else_case.value());
+    protected_ |= then_path;
+    at_exit_ = tail;
+    VisitExpr(op->condition);
+  }
+
+  void VisitStmt_(const SeqStmtNode *op) final {
+    const bool tail = at_exit_;
+    for (size_t i = op->seq.size(); i > 0; --i) {
+      VisitStmt(op->seq[i - 1]);
+      at_exit_ = false;
+    }
+    at_exit_ = tail;
+  }
+
+  // Backedge or loop exit, including zero trips. There are just two
+  // states, so at most one more traversal is needed for a fixed point.
+  void VisitCycle(const Stmt &body) {
+    const bool after = protected_;
+    const bool tail = std::exchange(at_exit_, false);
+    size_t start = ordered_.size();
+    VisitStmt(body);
+    if (!after && protected_) {
+      ordered_.resize(start);
+      VisitStmt(body);
+    }
+    protected_ |= after;
+    at_exit_ = tail;
+  }
+  void VisitStmt_(const ForNode *op) final {
+    has_tiles_ |= op->annotations.count(attr::kTileDomain) != 0;
+    VisitCycle(op->body);
+    VisitExpr(op->min);
+    VisitExpr(op->extent);
+    if (op->step.has_value())
+      VisitExpr(op->step.value());
+  }
+  void VisitStmt_(const WhileNode *op) final {
+    VisitExpr(op->condition);
+    VisitCycle(op->body);
+  }
+  void VisitStmt_(const LetStmtNode *op) final {
+    VisitStmt(op->body);
+    VisitExpr(op->value);
+  }
+  void VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == attr::kSunmmioCarrierAccess) {
+      // Keep both fences and all internal read-modify-write dependencies.
+      protected_ = true;
+      return;
+    }
+    VisitStmt(op->body);
+    VisitExpr(op->value);
+  }
+  void VisitStmt_(const EvaluateNode *op) final {
+    const auto *call = op->value.as<CallNode>();
+    if (!call) {
+      VisitExpr(op->value);
+      return;
+    }
+    if (call->op.same_as(sunmmio_sync())) {
+      if (plan_.IsExplicitSync(call)) {
+        protected_ = true;
+        return;
+      }
+      if (!protected_ && !call->annotations.count(kSunmmioCloseMcast) &&
+          call->args.size() == 1 &&
+          is_const_int(call->args[0], kSunmmioSyncVector | kSunmmioSyncRsram))
+        ordered_.push_back(call);
+      return;
+    }
+    const auto &kind = call->op;
+    if (kind.same_as(device_lib())) {
+      // A4E device functions require vector and RSRAM idle on entry,
+      // even for disjoint operands (SUVM MissingSyncAnalysis).
+      protected_ = false;
+    } else if (!(kind.same_as(dma_copy()) ||
+                 kind.same_as(sunmmio_layout_transform()) ||
+                 kind.same_as(sunmmio_transpose()) ||
+                 kind.same_as(mma_sunmmio()) ||
+                 kind.same_as(vector_core_in_tile_reduce()) ||
+                 (kind.same_as(builtin::ret()) && at_exit_))) {
+      // broadcast_ (including a lowered put) emits a launch barrier before
+      // submit. SUVM only sees its memory effects at submit, too late to
+      // protect a receiver from a peer that has already crossed the barrier.
+      protected_ = true;
+    }
+    for (const auto &arg : call->args)
+      VisitExpr(arg);
+  }
+  void VisitExpr_(const CallNode *call) final {
+    // odma_unit is an opaque descriptor, not an actual DMA submission.
+    static auto effects = Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");
+    auto op = call->op.as<Op>();
+    if (!call->op.same_as(odma_unit()) &&
+        (!op.has_value() || !effects.count(op.value()) ||
+         effects[op.value()]->value >
+             static_cast<int>(CallEffectKind::kReadState)))
+      protected_ = true;
+    StmtExprVisitor::VisitExpr_(call);
+  }
+
+  const PlanMulticastBarriersRewriter &plan_;
+  bool at_exit_{true};
+  bool has_tiles_{false};
+  bool protected_{false};
+  std::vector<const CallNode *> ordered_;
+};
+
+// Plan dependencies and barriers with all waits present. When delegation is
+// enabled, keep carrier fences visible until TileWaitPlanner has marked the
+// candidates. Only SUVM emission can check the actual pending producers.
 PrimFunc RewriteSunmmioSync(PrimFunc func, arith::Analyzer *analyzer) {
   Target target = func->GetAttr<Target>(tvm::attr::kTarget).value();
-  InjectBroadcastBarriersRewriter inject_barriers(target, analyzer);
+  InjectBroadcastBarriersRewriter inject_barriers(target, analyzer, func->body);
   func.CopyOnWrite()->body = inject_barriers(func->body);
   PlanMulticastBarriersRewriter plan_mcast_barriers(func->body, analyzer);
-  InjectUnitSyncRewriter inject_unit_sync(func, analyzer);
+  const bool delegate =
+      PassContext::Current()
+          ->GetConfig<Bool>("tl.sunmmio_delegate_tile_waits", Bool(false))
+          .value();
+  InjectUnitSyncRewriter inject_unit_sync(func, analyzer, delegate);
   func.CopyOnWrite()->body = inject_unit_sync(func->body);
+  if (delegate) {
+    func.CopyOnWrite()->body =
+        TileWaitPlanner(plan_mcast_barriers).Rewrite(func->body);
+  }
   func.CopyOnWrite()->body = plan_mcast_barriers(func->body);
   InitReusableBarriersRewriter init_barriers;
   func.CopyOnWrite()->body = init_barriers(func->body);
@@ -3563,6 +3987,12 @@ tvm::transform::Pass InjectSunmmioSync() {
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.InjectSunmmioSync", {});
 }
+
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_delegate_tile_waits", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_mesh_barriers", ffi::String);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_share_mcast_barriers", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_overlap_banked_tc", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.sunmmio_defer_tile_units", Bool);
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;

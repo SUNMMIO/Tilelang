@@ -20,6 +20,17 @@ beta software, minor releases may still contain explicitly documented compatibil
 - SunMMIO `T.Tiles` accepts an exact per-loop `tile_size` in logical axis order.
   Omit it for automatic TileView inference. Incompatible sizes fail at compile
   time. See the [tile tuning guide](docs/sunmmio/sunmmio_tilelang_user_guide.md#35-tile-loop).
+- The experimental SunMMIO option [`tl.sunmmio_delegate_tile_waits`](docs/sunmmio/sunmmio_tilelang_user_guide.md#experimental-tile-synchronization)
+  lets NPU-IR place eligible waits for ordinary tile accesses, including in
+  kernels with device library calls. It is off by default.
+- SunMMIO can reuse one static mesh barrier for proven uniform full-line communication.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#static-full-mesh-barriers).
+- SunMMIO can share a common barrier across compatible multicast transfers.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#shared-multicast-barriers).
+- SunMMIO can overlap independent BF16 transfers with a tensor operation on the opposite banks.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#overlapping-tc-and-paired-transfers).
+- SunMMIO can defer independent asynchronous waits past a local tile loop.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#deferring-independent-waits-past-tile-loops).
 
 ### Fixed
 

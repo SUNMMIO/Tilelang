@@ -58,6 +58,7 @@ bool SameEpoch(const std::optional<SunmmioMlirContext::PendingMcastEpoch> &lhs,
   }
   return lhs->link == rhs->link && lhs->sending_odma == rhs->sending_odma &&
          lhs->link_complete == rhs->link_complete &&
+         lhs->batch_barrier == rhs->batch_barrier &&
          lhs->barrier_key == rhs->barrier_key &&
          lhs->participant_mask == rhs->participant_mask &&
          lhs->candidate_masks == rhs->candidate_masks &&
@@ -175,6 +176,20 @@ void SunmmioMlirFunction::BeginFor(
     ICHECK_EQ(ctx_.PendingSyncUnits() & frame.deferred_units,
               frame.deferred_units)
         << "SunMMIO loop entry is missing deferred synchronization units";
+  }
+  if (auto deferred = annotations.Get(tl::kSunmmioTileDeferredSync)) {
+    // Close a completed sibling on entry without draining a still-live
+    // independent link. VerifyPreservedEpochs checks its owner and mask.
+    const auto *mask = deferred->as<tir::IntImmNode>();
+    constexpr int64_t allowed = tl::kSunmmioSyncOdma0 | tl::kSunmmioSyncOdma1 |
+                                tl::kSunmmioSyncTc | tl::kSunmmioSyncHlink |
+                                tl::kSunmmioSyncVlink;
+    ICHECK(mask && mask->value > 0 && !(mask->value & ~allowed) &&
+           annotations.count(tl::attr::kTileDomain) && !frame.deferred_units);
+    // Codegen may have already completed a requested unit at a protocol
+    // boundary. Only require the still-pending subset at the backedge.
+    frame.deferred_units =
+        SunmmioMlirContext::MapSyncUnits(mask->value) & ctx_.PendingSyncUnits();
   }
   ctx_.CloseCompletedMcastsBeforeBoundary(
       type_.MakeDebugLoc("multicast_post_barrier"), false,

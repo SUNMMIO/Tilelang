@@ -1725,3 +1725,200 @@ def test_non_global_function_is_unchanged():
 
 if __name__ == "__main__":
     tilelang.testing.main()
+
+
+def _tile_loop(src, dst, name):
+    i = tvm.tir.Var(name, "int32")
+    store = tvm.tir.BufferStore(dst, tvm.tir.BufferLoad(src, [i, 0]), [i, 0])
+    return tvm.tir.For(i, 0, 32, tvm.tir.ForKind.SERIAL, store, annotations={"tile.domain": [32]})
+
+
+def _explicit_wait(mask=96, annotations=None):
+    return tvm.tir.Evaluate(tvm.tir.Call("handle", tvm.ir.Op.get("tl.sunmmio_sync"), [tvm.tir.IntImm("int32", mask)], annotations))
+
+
+def _delegated(mod, loop):
+    calls = _calls_in_loop(mod, loop, "tl.sunmmio_sync")
+    assert len(calls) == 1 and int(calls[0].args[0]) == 96
+    return "tl.sunmmio_tile_wait" in calls[0].annotations
+
+
+@pytest.mark.parametrize("boundary", ["explicit", "opaque", "barrier", "dist", "carrier"])
+def test_tile_waits_across_protocols(boundary):
+    def body(src, dst):
+        fence = {
+            "explicit": _explicit_wait(),
+            "opaque": tvm.tir.Evaluate(tvm.tir.call_extern("int32", "opaque")),
+            "barrier": tvm.tir.Evaluate(
+                tvm.tir.call_intrin("handle", tvm.ir.Op.get("tl.barrier_arrive_and_wait"), tvm.tir.IntImm("int64", 1))
+            ),
+            "dist": _dist_put(src, dst),
+            "carrier": tvm.tir.AttrStmt(src.data, "sunmmio.carrier_access", 1, tvm.tir.Evaluate(0)),
+        }[boundary]
+        return [_tile_loop(src, dst, "before"), fence, _tile_loop(dst, src, "after")]
+
+    with tvm.transform.PassContext(config={"tl.sunmmio_delegate_tile_waits": True}):
+        mod = _apply(_make_module(body))
+    assert not _delegated(mod, "before")
+    assert _delegated(mod, "after")
+    assert "sunmmio.carrier_access" not in mod.script()
+    if boundary == "explicit":
+        assert _call_lines(mod, "T.sunmmio_sync(96)") == ["T.sunmmio_sync(96)"] * 2
+
+
+@pytest.mark.parametrize("early_return", [False, True])
+def test_tile_waits_join_control_paths(early_return):
+    def body(src, dst):
+        stop = tvm.tir.Evaluate(tvm.tir.ret(0)) if early_return else _explicit_wait()
+        branch = tvm.tir.IfThenElse(tvm.tir.Var("cond", "bool"), stop, _tile_loop(dst, src, "other"))
+        return [_tile_loop(src, dst, "before"), branch]
+
+    with tvm.transform.PassContext(config={"tl.sunmmio_delegate_tile_waits": True}):
+        mod = _apply(_make_module(body))
+    assert not _delegated(mod, "before")
+    assert _delegated(mod, "other")
+
+
+@pytest.mark.parametrize("kind", ["for", "while"])
+def test_tile_waits_reach_next_iteration_protocol(kind):
+    def body(src, dst):
+        seq = tvm.tir.SeqStmt([_explicit_wait(), _tile_loop(src, dst, "inner")])
+        if kind == "while":
+            return tvm.tir.While(tvm.tir.Var("cond", "bool"), seq)
+        return tvm.tir.For(tvm.tir.Var("outer", "int32"), 0, 3, tvm.tir.ForKind.SERIAL, seq)
+
+    with tvm.transform.PassContext(config={"tl.sunmmio_delegate_tile_waits": True}):
+        mod = _apply(_make_module(body))
+    assert not _delegated(mod, "inner")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_user_cannot_forge_tile_wait(enabled):
+    mod = _make_module(
+        lambda src, dst: [_tile_loop(src, dst, "body"), _explicit_wait(annotations={"tl.sunmmio_tile_wait": tvm.tir.IntImm("int32", 1)})]
+    )
+    with (
+        tvm.transform.PassContext(config={"tl.sunmmio_delegate_tile_waits": enabled}),
+        pytest.raises(Exception, match="reserved TileLang tile-wait annotation"),
+    ):
+        _apply(mod)
+
+
+@pytest.mark.parametrize("share", [False, True])
+@pytest.mark.parametrize(
+    "case", ["full", "partial", "source", "branch", "dynamic", "explicit", "external", "while", "early", "nested", "lane", "peers", "recv"]
+)
+def test_static_mesh_requires_matching_rendezvous(case, share):
+    def body(src, dst):
+        send = _broadcast(src, dst, mask=3 if case == "partial" else 15, src_core=0 if case == "source" else None)
+        if case in ("lane", "peers", "recv"):
+            args = list(send.value.args)
+            args[{"recv": 4, "lane": 5, "peers": 6}[case]] = tvm.tir.IntImm("int64", 3)
+            return tvm.tir.Evaluate(tvm.tir.Call("handle", send.value.op, args))
+        cond = tvm.tir.Var("cond", "bool")
+        if case == "branch":
+            return tvm.tir.IfThenElse(cond, send, None)
+        if case == "early":
+            return [tvm.tir.IfThenElse(cond, tvm.tir.Evaluate(tvm.tir.ret(0)), None), send]
+        if case == "explicit":
+            return [_explicit_wait(), send]
+        if case == "external":
+            return [tvm.tir.Evaluate(tvm.tir.call_extern("int32", "side_effect")), send]
+        if case == "while":
+            return tvm.tir.While(cond, send)
+        if case == "nested":
+            return tvm.tir.AttrStmt(tvm.te.thread_axis("threadIdx.x"), "thread_extent", 1, send)
+        extent = tvm.tir.Var("n", "int32") if case == "dynamic" else 3
+        return tvm.tir.For(tvm.tir.Var("i", "int32"), 0, extent, tvm.tir.ForKind.SERIAL, send)
+
+    mod = tilelang.transform.ResolveSunmmioUnit()(_make_module(body))
+    config = {"tl.sunmmio_mesh_barriers": "whole", "tl.sunmmio_share_mcast_barriers": share}
+    with tvm.transform.PassContext(config=config):
+        planned = _apply(mod)
+    assert ("tl.sunmmio_batch_barrier" in planned.script()) == (case == "full" and share)
+    if case == "full":
+        assert "tl.comm_barrier_mask=T.int64(65535)" in planned.script()
+    else:
+        tvm.ir.assert_structural_equal(planned, _apply(mod), map_free_vars=True)
+
+
+def _local_module(buffers, statements, banks=None):
+    body = tvm.tir.SeqStmt(statements)
+    for buf in reversed(buffers):
+        annotations = {}
+        if banks and buf.name in banks:
+            annotations["tl.sunmmio_alloc_ping_pong"] = tvm.runtime.convert(banks[buf.name])
+        body = tvm.tir.Allocate(buf.data, buf.dtype, buf.shape, True, tvm.tir.DeclBuffer(buf, body), annotations)
+    body = tvm.tir.AttrStmt(tvm.te.thread_axis("blockIdx.x"), "thread_extent", 16, body)
+    f = tvm.tir.PrimFunc([], body).with_attr("tir.is_global_func", True)
+    return tvm.tir.transform.BindTarget(_target())(tvm.IRModule({"main": f}))
+
+
+def _shared(name, scope="shared.rsram"):
+    return tvm.tir.decl_buffer((32, 32), "bfloat16", name=name, scope=scope)
+
+
+@pytest.mark.parametrize("case", ["opposite", "same_a", "same_w", "source_alias", "disabled", "partial_batch", "reverse"])
+def test_defer_tc_wait_for_independent_mcast_pair(case):
+    a, na = (_shared(n, "shared.asram") for n in ("a", "na"))
+    w, nw = (_shared(n, "shared.wsram") for n in ("w", "nw"))
+    acc, src, src2 = (_shared(n) for n in ("acc", "src", "src2"))
+    mma = tvm.tir.Evaluate(
+        tvm.tir.Call(
+            "handle",
+            tvm.ir.Op.get("tl.mma_sunmmio"),
+            [
+                _region(a, 1),
+                _region(w, 1),
+                _region(acc, 3),
+                tvm.tir.const(False, "bool"),
+                tvm.tir.const(False, "bool"),
+                tvm.tir.const(True, "bool"),
+                tvm.tir.const(0, "int32"),
+            ],
+        )
+    )
+
+    def send(source, dst, direction, unit):
+        call = _broadcast(source, dst, direction=direction).value
+        tag = tvm.tir.call_intrin("handle", tvm.ir.Op.get("tl.odma_unit"), tvm.tir.StringImm(unit))
+        return tvm.tir.Evaluate(tvm.tir.Call("handle", call.op, [*call.args, tag]))
+
+    pair = [send(src, na, 0, "odma1"), send(acc if case == "source_alias" else src2, nw, 1, "odma0")]
+    if case == "reverse":
+        pair.reverse()
+    if case == "partial_batch":
+        pair[1] = send(src2, nw, 1, "odma1")
+    banks = {"na": "ping" if case == "same_a" else "pong", "nw": "ping" if case == "same_w" else "pong"}
+    mod = _local_module([a, na, w, nw, acc, src, src2], [mma, *pair, _explicit_wait(4)], banks)
+    with tvm.transform.PassContext(config={"tl.sunmmio_overlap_banked_tc": case != "disabled"}):
+        script = _apply(mod).script()
+    if case in ("opposite", "reverse"):
+        assert script.rindex("T.broadcast_") < script.index("T.sunmmio_sync(4)")
+        assert script.count("tl.comm_mcast_deferred_sync=4") == 2
+    else:
+        assert script.index("T.sunmmio_sync(4)") < script.index("T.broadcast_")
+
+
+@pytest.mark.parametrize("case", ["independent", "read", "write", "alias", "explicit", "opaque", "disabled", "zero", "dynamic"])
+def test_move_only_independent_tile_entry_waits(case):
+    a, b, x, y = (_shared(n) for n in ("a", "b", "x", "y"))
+    src = b if case == "read" else x
+    dst = a if case == "write" else y
+    if case == "alias":
+        src = tvm.tir.decl_buffer((32, 32), "bfloat16", name="alias", scope="shared.rsram", data=b.data)
+    loop = _tile_loop(src, dst, "tile")
+    body = loop.body
+    if case == "explicit":
+        body = tvm.tir.SeqStmt([body, _explicit_wait(1)])
+    if case == "opaque":
+        body = tvm.tir.SeqStmt([body, tvm.tir.Evaluate(tvm.tir.call_extern("int32", "opaque"))])
+    extent = 0 if case == "zero" else tvm.tir.Var("n", "int32") if case == "dynamic" else 32
+    loop = tvm.tir.For(loop.loop_var, 0, extent, loop.kind, body, annotations=loop.annotations)
+    mod = _local_module([a, b, x, y], [_dma(a, b), loop])
+    with tvm.transform.PassContext(config={"tl.sunmmio_defer_tile_units": case != "disabled"}):
+        planned = _apply(mod)
+    text = planned.script()
+    eligible = case in ("independent", "zero")
+    assert ("tl.sunmmio_tile_deferred_sync" in text) == eligible
+    assert (text.index("T.sunmmio_sync(1)") > text.index("for tile")) == eligible

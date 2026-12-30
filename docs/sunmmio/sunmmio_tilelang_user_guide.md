@@ -814,6 +814,36 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 When the loop body contains accumulation, reduction, or cross-iteration dependencies, do not set `parallel` to `True`.
 `unroll` does not request fast math and does not guarantee that the final backend will unroll the loop. Downstream optimization may preserve, change, or ignore the hint, so the optimized LLVM IR and final ELF can remain unchanged. Treat it as a kernel tuning parameter and validate correctness, code size, register/stack use, and cycles for the selected workload.
 
+#### Experimental communication barriers
+
+Use `pass_configs={"tl.sunmmio_mesh_barriers": "whole"}` to request a single static mesh barrier for uniform full-line transfers. The default `"lines"` preserves the original participants. The compiler keeps the data routes and link waits unchanged. If the cores can take different paths, it keeps the original barrier groups. Waiting for the entire mesh can slow independent rows or columns.
+
+Set `tl.sunmmio_share_mcast_barriers=True` to share a proven common barrier between compatible HLink and VLink transfers. This switch defaults to `False`. It requires a full-mesh barrier and never expands the participant group on its own. The compiler waits for both configurations before the first submit and combines completion barriers only when both links are already complete. The experimental `"batch"` mesh policy is shorthand for `"whole"` with sharing enabled. An explicit sharing flag takes precedence.
+
+Set `tl.sunmmio_overlap_banked_tc=True` to let an independent HLink and VLink pair start while the tensor core reads the opposite BF16 operand banks. The compiler keeps the original wait if either transfer could conflict. This switch is off by default and also works with the original line barriers.
+
+Set `tl.sunmmio_defer_tile_units=True` to move unrelated tensor, DMA or link completion waits past eligible static `T.Tiles` loops over local RSRAM. The compiler waits for loop inputs before entry and completes deferred work on exit, including a zero-trip exit. This option is off by default and is independent of `tl.sunmmio_delegate_tile_waits`, which controls waits for ordinary tile accesses.
+
+[Configuration and per-input ablations](sync_ablation/README.md)
+
+#### Experimental tile synchronization
+
+On SunMMIO, the experimental `tl.sunmmio_delegate_tile_waits` option lets NPU-IR place eligible Vector and RSRAM waits for ordinary tile loads and stores. It is **off by default** and requires SUVM synchronization insertion. Set it in `pass_configs` on `tilelang.compile` or `tilelang.jit`. The corresponding Python key is `tilelang.PassConfigKey.TL_SUNMMIO_DELEGATE_TILE_WAITS`.
+
+When working across compiler versions, check the loaded library before trying the option with an existing SunMMIO `PrimFunc` named `func`.
+
+```python
+import tilelang
+
+key = "tl.sunmmio_delegate_tile_waits"
+if key in tilelang.transform.PassContext.list_configs():
+    candidate = tilelang.compile(func, target="sunmmio", pass_configs={key: True})
+```
+
+A loop feeding `T.exp_refined` can wait once at library entry instead of after each store. Even disjoint operands may require an entry wait. TileLang still protects later consumers of library writes, including the input modified by `T.topk`. Explicit waits and combined waits involving other units keep their existing behavior.
+
+Keep `tile_size`, `unroll` and `unroll_and_jam` fixed for the comparison. A `tl.sunmmio_tile_wait` marker in TIR only identifies a candidate. Inspect the IR after `suvm-insert-syncs`, verify the outputs and compare full-kernel cycles with the option off and on. See the [mixed-kernel tests](../../testing/python/sunmmio/codegen/test_tile_wait_delegation.py).
+
 #### Autotuning for Vector Core register utilization
 
 **Keep automatic inference as the baseline, then try large legal tiles first.** The primary reason to set `tile_size` is to make better use of Vector Core registers. A larger tile can fill otherwise unused lanes and reduce the number of loop iterations. Once lanes are full, grouping more independent work can still help scheduling, at the cost of more live values.

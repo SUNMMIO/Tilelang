@@ -148,6 +148,13 @@ def Tiles(
         permits them. Layouts, offsets and explicit buffer TileViews still
         apply. Narrow 2D slices require complete tiles. An infeasible request
         fails at compile time.
+
+    On SunMMIO, repeated waits after ordinary tile accesses can be tuned
+    independently of the loop hints. Pass
+    ``pass_configs={"tl.sunmmio_delegate_tile_waits": True}`` to
+    ``tilelang.compile`` or ``tilelang.jit``. This experimental option is off
+    by default and requires SUVM sync insertion. Keep the loop parameters
+    fixed when comparing output correctness and full-kernel cycles.
     """
     extents = tuple(domain.shape if isinstance(domain, tir.Buffer) else domain)
     annotations: dict[str, Any] = {
