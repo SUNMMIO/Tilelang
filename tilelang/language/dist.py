@@ -370,12 +370,46 @@ def put(src, dst, dst_rank, *, dst_row=None, signal: Signal, submit: bool = Fals
     """Enqueue one region write to another Rank."""
 
     _check_signal(signal)
-    _begin_submit_sugar(submit)
+    return _enqueue_put(src, dst, dst_rank, dst_row, signal, submit)
+
+
+def put_data(src, dst, dst_rank, *, dst_row=None, submit: bool = False):
+    """Enqueue a region write without updating a receiver signal.
+
+    For several writes to the same remote peer on the current row, enqueue
+    put_signal after the writes and submit once. The receiver can then use
+    wait_signal before reading. Submission alone does not establish readiness.
+    """
+    _current_dist_builder()
+    return _enqueue_put(src, dst, dst_rank, dst_row, None, submit)
+
+
+def _put_signal_handle(signal: Signal | None, dst_rank) -> tir.PrimExpr:
+    if signal is None:
+        return tir.call_intrin("handle", tir.op.Op.get("tl.dist_no_signal"))
     manual_group_member = signal._expect_mode == ExpectMode.MANUAL and signal._group_member and signal._group_index is not None
     if signal._expect_mode is None and signal._group_member and isinstance(signal._group_index, tir.PrimExpr):
         raise ValueError(
             "A dynamic SignalList member passed to T.dist.put requires expect='manual'; expect=None is reserved for protocol inference"
         )
+    signal_handle = signal.handle
+    if manual_group_member:
+        member_index = signal._group_index
+        assert signal._group_handle is not None
+        generation_index = member_index * _current_world_size() + dst_rank
+        signal_handle = tir.call_intrin(
+            "handle",
+            tir.op.Op.get("tl.dist_signal_group_route"),
+            signal._group_handle,
+            member_index,
+            generation_index,
+            tir.IntImm("bool", 1),
+        )
+    return signal_handle
+
+
+def _enqueue_put(src, dst, dst_rank, dst_row, signal: Signal | None, submit: bool):
+    op_name = "T.dist.put_data" if signal is None else "T.dist.put"
     if isinstance(dst_rank, bool) or not isinstance(dst_rank, (int, tir.PrimExpr)):
         raise TypeError(f"dst_rank must be an integer or TIR PrimExpr, got {type(dst_rank).__name__}")
     dst_rank_int = int(dst_rank) if isinstance(dst_rank, (int, tir.IntImm)) else None
@@ -395,22 +429,11 @@ def put(src, dst, dst_rank, *, dst_row=None, signal: Signal, submit: bool = Fals
 
     from tilelang.language.comm import _prepare_one_to_one_operands
 
-    src_region, dst_region = _prepare_one_to_one_operands(src, dst, "T.dist.put")
+    src_region, dst_region = _prepare_one_to_one_operands(src, dst, op_name)
     if src_region.buffer.dtype != dst_region.buffer.dtype:
-        raise TypeError(f"T.dist.put source and destination dtypes must match, got {src_region.buffer.dtype} and {dst_region.buffer.dtype}")
-    signal_handle = signal.handle
-    if manual_group_member:
-        member_index = signal._group_index
-        assert signal._group_handle is not None
-        generation_index = member_index * current_world_size + dst_rank
-        signal_handle = tir.call_intrin(
-            "handle",
-            tir.op.Op.get("tl.dist_signal_group_route"),
-            signal._group_handle,
-            member_index,
-            generation_index,
-            tir.IntImm("bool", 1),
-        )
+        raise TypeError(f"{op_name} source and destination dtypes must match, got {src_region.buffer.dtype} and {dst_region.buffer.dtype}")
+    signal_handle = _put_signal_handle(signal, dst_rank)
+    _begin_submit_sugar(submit)
     call = tir.call_intrin(
         "handle",
         tir.op.Op.get("tl.tileop.dist_put"),
@@ -634,6 +657,7 @@ __all__ = [
     "completion",
     "placement",
     "put",
+    "put_data",
     "put_signal",
     "routed_put",
     "signal",

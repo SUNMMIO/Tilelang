@@ -277,6 +277,7 @@ class DeclBufferCollector final : public tir::StmtExprVisitor {
 public:
   std::unordered_map<const tir::VarNode *, tir::Buffer> buffer_data_to_buffer;
   std::unordered_map<const tir::VarNode *, int> reduce_register_temp_roles;
+  std::vector<const tir::AllocateNode *> reuse_backings;
 
 private:
   void VisitExpr_(const tir::CallNode *op) final {
@@ -291,6 +292,15 @@ private:
   }
 
   void VisitStmt_(const tir::AllocateNode *op) final {
+    if (op->annotations.count(tl::attr::kSunmmioAllocReuseGroup)) {
+      auto backing = op->annotations.Get(tl::attr::kSunmmioReuseBacking);
+      ICHECK(backing && op->annotations.count(tl::attr::kSunmmioReuseGroupId))
+          << "Missing storage plan for " << op->buffer_var
+          << ". Run ResolveSunmmioReuseGroups before synchronization";
+      if (Downcast<Bool>(backing.value())) {
+        reuse_backings.push_back(op);
+      }
+    }
     auto role_attr = op->annotations.Get(tl::attr::kSunmmioReduceRegisterTemp);
     if (role_attr) {
       const auto *role = role_attr.value().as<IntImmNode>();
@@ -734,11 +744,6 @@ bool SameTypeShape(const SunMMIOType &lhs, const SunMMIOType &rhs) {
   return true;
 }
 
-std::string LocalVarValueName(const tir::VarNode *var) {
-  ICHECK(var != nullptr);
-  return "%local_var_" + var->name_hint;
-}
-
 DataType ExpectedMXDataDType(DataType mx_dtype) {
   ICHECK(tl::sunmmio::IsMXDType(mx_dtype))
       << "MX pack/unpack expects mxfp8 or mxfp4, got " << mx_dtype;
@@ -978,11 +983,13 @@ void CodeGenTileLangSunMMIO::CollectExpectedCoverage(const tir::PrimFunc &f) {
   }
 }
 
-void CodeGenTileLangSunMMIO::CollectDeclBuffers(const tir::Stmt &stmt) {
+std::vector<const tir::AllocateNode *>
+CodeGenTileLangSunMMIO::CollectDeclBuffers(const tir::Stmt &stmt) {
   DeclBufferCollector collector;
   collector(stmt);
   buffer_data_to_buffer_ = std::move(collector.buffer_data_to_buffer);
   reduce_register_temp_roles_ = std::move(collector.reduce_register_temp_roles);
+  return std::move(collector.reuse_backings);
 }
 
 bool CodeGenTileLangSunMMIO::IsSunmmioReduceRegisterTempBuffer(
@@ -1157,7 +1164,7 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
                                           target_, flat_scalar_buffers_);
   CopyRegionAlignmentVerifier()(f->body);
   CollectExpectedCoverage(f);
-  CollectDeclBuffers(f->body);
+  auto reuse_backings = CollectDeclBuffers(f->body);
   AnalyzeDistFunction(f);
   for (const auto &[handle, info] : tl::CollectMXViews(f->body)) {
     layout_map.Set(info.parent,
@@ -1194,17 +1201,20 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
 
   const auto signal_counts = f->GetAttr<ffi::Map<ffi::String, Integer>>(
       tl::dist_transform::kDistSignalCountsAttr);
+  // A data-only peer write needs the SuComm heap even with zero signals.
   bool uses_dist =
-      signal_counts &&
-      std::any_of(signal_counts.value().begin(), signal_counts.value().end(),
-                  [](const auto &count) { return count.second->value > 0; });
+      !dist_destinations_.empty() ||
+      (signal_counts &&
+       std::any_of(signal_counts.value().begin(), signal_counts.value().end(),
+                   [](const auto &count) { return count.second->value > 0; }));
   DataType heap_dtype = DataType::UInt(64);
   SunMMIOValue heap_ctrl{heap_dtype, "%sucomm_heap_ctrl", MapType(heap_dtype)};
   if (uses_dist) {
     args.push_back({heap_ctrl.value, heap_ctrl.type});
     // Global memory signals are a single host-owned group. The planner
     // already assigned each logical signal its index within this group.
-    auto count = signal_counts.value().Get("dram_memory");
+    auto count = signal_counts ? signal_counts.value().Get("dram_memory")
+                               : Optional<Integer>();
     if (count && count.value()->value > 0) {
       SunMMIOType type;
       type.kind = SunMMIOType::Kind::kDistSignal;
@@ -1225,6 +1235,23 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
   BindDistCaptures();
   for (const PendingExternalBuffer &pending : pending_external_buffers) {
     BindExternalBufferLayout(pending);
+  }
+  // A larger backing panel can be declared later or in a sibling block.
+  // Emit each static root at function entry so it dominates all logical views.
+  reuse_roots_.clear();
+  for (const auto *op : reuse_backings) {
+    auto id =
+        Downcast<Integer>(op->annotations.at(tl::attr::kSunmmioReuseGroupId))
+            .IntValue();
+    auto bank =
+        Downcast<String>(op->annotations.at(tl::attr::kSunmmioAllocPingPong));
+    const auto &buffer = buffer_data_to_buffer_.at(op->buffer_var.get());
+    auto storage =
+        builder_->Alloc(NewValueName(), MapBufferType(buffer), {},
+                        buffer.scope(), buffer->dtype, std::string(bank));
+    bool inserted = reuse_roots_.emplace(id, std::move(storage)).second;
+    ICHECK(inserted) << "Multiple backing allocations for SRAM reuse group "
+                     << id;
   }
   VisitStmtTracked(f->body);
   builder_->EmitReturn();
@@ -1542,9 +1569,18 @@ void CodeGenTileLangSunMMIO::EmitAlloc(
         static_cast<std::string>(Downcast<ffi::String>((*ping_pong_it).second));
   }
 
-  SunMMIOValue alloc =
-      builder_->Alloc(NewValueName(), memtensor_type, dyn_extents, scope_hint,
-                      buffer->dtype, std::move(ping_pong));
+  SunMMIOValue alloc;
+  if (auto group = annotations.Get(tl::attr::kSunmmioReuseGroupId)) {
+    auto id = Downcast<Integer>(group.value()).IntValue();
+    auto root = reuse_roots_.find(id);
+    ICHECK(root != reuse_roots_.end())
+        << "Missing backing allocation for SRAM reuse group " << id;
+    alloc = builder_->ReinterpretAtOrigin(NewValueName(), root->second,
+                                          memtensor_type);
+  } else {
+    alloc = builder_->Alloc(NewValueName(), memtensor_type, dyn_extents,
+                            scope_hint, buffer->dtype, std::move(ping_pong));
+  }
   BindVar(buffer->data, alloc);
 
   auto it = buffer_registry_.find(buffer.get());
@@ -1572,8 +1608,9 @@ void CodeGenTileLangSunMMIO::EmitLocalVarAlloc(const tir::AllocateNode *op,
 
   DataType dtype = CanonicalizeSuvmDType(buffer->dtype);
   SunMMIOValue init_value = EnsureType(EvalExpr(init), MapType(dtype), dtype);
-  SunMMIOValue state = builder_->BindValueAlias(
-      LocalVarValueName(buffer->data.get()), init_value);
+  // Distinct local allocations can share a TIR name_hint. Stores rebind this
+  // alias, so each allocation needs its own identity for its entire lifetime.
+  SunMMIOValue state = builder_->BindValueAlias(NewValueName(), init_value);
   local_var_table_[buffer->data.get()] = state;
   scoped_local_vars_.push_back(buffer->data.get());
 }
@@ -2032,7 +2069,14 @@ void CodeGenTileLangSunMMIO::VisitStmt_(const tir::AttrStmtNode *op) {
     if (iv->thread_tag == "blockIdx.x") {
       EnterScope();
       BindVar(iv->var, builder_->GetCoreId(NewValueName(), iv->var.dtype()));
+      // A core ID is local to its mesh. Bound it in this scope so the
+      // finite-width proof can rule out wraparound in row * panel_width.
+      const auto mesh = tl::GetSunmmioMeshConfig(target_);
+      size_t mark = integer_constraints_.size();
+      integer_constraints_.push_back(iv->var >= 0);
+      integer_constraints_.push_back(iv->var < mesh.nrow * mesh.ncol);
       VisitStmtTracked(op->body);
+      integer_constraints_.resize(mark);
       ExitScope();
     } else {
       VisitStmtTracked(op->body);

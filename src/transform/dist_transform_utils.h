@@ -40,6 +40,7 @@ inline constexpr const char *kDistCompilerRegionAttr =
     "tl.dist.compiler_generated_region";
 inline constexpr const char *kDistSignalIndexInBoundsAttr =
     "tl.dist.signal_index_in_bounds";
+inline constexpr const char *kDistGatherFanoutAttr = "tl.dist.gather_fanout";
 inline constexpr const char *kDistExpectedSignalKindAttr =
     "tl.dist.expected_signal_kind";
 inline constexpr const char *kAutoSignalKind = "auto";
@@ -435,9 +436,10 @@ protected:
                                             : Optional<PrimExpr>(active);
   }
 
-  void ValidateRouteExpression(const PrimExpr &expr, const char *name) {
+  void ValidateRouteExpression(const PrimExpr &expr, const char *name,
+                               const char *op_name = "T.dist.routed_put") {
     ICHECK(!RouteExprBufferLoadDetector().Detect(expr))
-        << "T.dist.put " << name
+        << op_name << " " << name
         << " cannot depend on BufferLoad in automatic row routing";
   }
 

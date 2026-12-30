@@ -255,7 +255,7 @@ def test_signal_generation_is_reused_across_serial_loop(signal_kind, expect_mode
 
     assert op_names.count("tl.dist_put_") == 1
     assert op_names.count("tl.dist_wait_signal_") == 1
-    assert op_names.count("tl.dist_wait_send") == 2
+    assert op_names.count("tl.dist_wait_send") == 1
     assert "for _step in range(2):" in script
     state_dtype = "uint32" if signal_kind.value.endswith("memory") else "uint8"
     assert f"signal_expect_1[0] = signal_expect_1[0] + T.{state_dtype}(1)" in script

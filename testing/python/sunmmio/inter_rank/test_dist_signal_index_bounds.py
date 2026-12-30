@@ -220,11 +220,12 @@ def test_buffer_write_invalidates_old_branch_range():
     assert len(_bounds_asserts(result.device_mod)) == 1
 
 
+@pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("delta", [False, True])
 @pytest.mark.parametrize("index_kind", ["runtime", "buffer"])
-def test_unknown_wait_index_is_guarded_before_expected_and_wait(delta, index_kind):
+def test_unknown_wait_index_is_guarded_before_expected_and_wait(delta, index_kind, count):
     result = lower_to_device_tir(
-        wait_index_kernel.get_tir(index_kind=index_kind, delta=delta, world_size=4),
+        wait_index_kernel.get_tir(index_kind=index_kind, count=count, delta=delta, world_size=4),
         capture_passes=("tl.LowerDistCommunication", "tl.LowerDistSync"),
     )
     lowered = result.pass_snapshot("tl.LowerDistCommunication").mod
@@ -232,7 +233,8 @@ def test_unknown_wait_index_is_guarded_before_expected_and_wait(delta, index_kin
     assert len(guards) == 2
     for guard in guards:
         body = tir.PrimFunc([], guard.body)
-        assert len(collect_calls(body, "tl.dist_wait_signal_")) == 1
+        (wait,) = collect_calls(body, "tl.dist_wait_signal_")
+        assert strip_casts(wait.args[2]).buffer.scope() == "shared.rsram"
         assert len(collect_calls(body, "tl.dist_expect_")) == int(delta)
     assert len(_bounds_asserts(result.device_mod)) >= 1
 

@@ -457,6 +457,9 @@ def OptimizeForSunmmio_test(
     mod = tilelang.transform.MergeIfStmt()(mod)
     pass_output_process(mod, "MergeIfStmt", test_config)
 
+    mod = tilelang.transform.ResolveSunmmioReuseGroups()(mod)
+    pass_output_process(mod, "ResolveSunmmioReuseGroups", test_config)
+
     mod = tilelang.transform.InjectSunmmioSync()(mod)
     pass_output_process(mod, "InjectSunmmioSync", test_config)
 

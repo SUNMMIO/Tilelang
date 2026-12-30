@@ -18,6 +18,15 @@ using namespace tir;
 using namespace tl::dist_transform;
 
 namespace {
+// Payload and notification descriptors may occur together or independently.
+std::optional<size_t> SignalOffset(const CallNode *call) {
+  if (call->op.same_as(tl::dist_signal_put_()))
+    return 1;
+  if (tl::DistPutHasSignal(call))
+    return 3;
+  return std::nullopt;
+}
+
 struct DistBatchScopeFailure {
   const CallNode *evidence;
   const StmtNode *where;
@@ -622,13 +631,14 @@ void CodeGenTileLangSunMMIO::BindDistCaptures() {
   for (const CallNode *call : dist_capture_order_) {
     DistCapture &capture = dist_captures_.at(call);
     bool put = call->op.same_as(tl::dist_put_());
-    const auto &kind =
-        RequireDistSignalKindInfo(call->args[put ? 3 : 1], "signal kind");
     capture.valid = field(MapType(DataType::Bool()));
     capture.peer = field(MapType(DataType::Int(32)));
-    capture.index = field(index_type);
-    if (kind.update_mode != DistSignalUpdateMode::kIncrement) {
-      capture.generation = field(MapType(kind.state_dtype));
+    if (auto pos = SignalOffset(call)) {
+      const auto &kind =
+          RequireDistSignalKindInfo(call->args[*pos], "signal kind");
+      capture.index = field(index_type);
+      if (kind.update_mode != DistSignalUpdateMode::kIncrement)
+        capture.generation = field(MapType(kind.state_dtype));
     }
     if (put) {
       capture.src = tl::NormalizeToBufferRegion(call->args[0]);
@@ -655,7 +665,8 @@ void CodeGenTileLangSunMMIO::AppendDistCaptureLiveOut(
     if (!changed->second)
       continue;
     live_out->push_back(capture.peer);
-    live_out->push_back(capture.index);
+    if (capture.index)
+      live_out->push_back(*capture.index);
     if (capture.generation)
       live_out->push_back(*capture.generation);
     live_out->insert(live_out->end(), capture.src_indices.begin(),
@@ -668,8 +679,6 @@ void CodeGenTileLangSunMMIO::AppendDistCaptureLiveOut(
 void CodeGenTileLangSunMMIO::EmitDistCapture(const CallNode *op) {
   DistCapture &capture = dist_captures_.at(op);
   bool put = op->op.same_as(tl::dist_put_());
-  size_t pos = put ? 3 : 1;
-  MarkVisitedExprTree(op->args[pos]);
   auto save = [&](const SunMMIOValue &slot, const SunMMIOValue &value) {
     builder_->BindValueAlias(slot.value, value);
   };
@@ -692,11 +701,14 @@ void CodeGenTileLangSunMMIO::EmitDistCapture(const CallNode *op) {
     region(op->args[0], capture.src_indices);
     region(op->args[1], capture.dst_indices);
   }
-  save(capture.index, EnsureIndex(EvalExpr(op->args[pos + 1])));
-  if (capture.generation)
-    save(*capture.generation, EvalExpr(op->args[pos + 2]));
-  else
-    MarkVisitedExprTree(op->args[pos + 2]);
+  if (auto pos = SignalOffset(op)) {
+    MarkVisitedExprTree(op->args[*pos]);
+    save(*capture.index, EnsureIndex(EvalExpr(op->args[*pos + 1])));
+    if (capture.generation)
+      save(*capture.generation, EvalExpr(op->args[*pos + 2]));
+    else
+      MarkVisitedExprTree(op->args[*pos + 2]);
+  }
   save(capture.valid,
        builder_->ConstantInt(NewValueName(), 1, MapType(DataType::Bool()),
                              DataType::Bool()));
@@ -711,8 +723,6 @@ void CodeGenTileLangSunMMIO::PrepareDistRebuilds(const StmtNode *stmt) {
     for (const CallNode *call : dist_rebuild_submits_.at(submit)) {
       const DistCapture &capture = dist_captures_.at(call);
       bool put = call->op.same_as(tl::dist_put_());
-      const auto &kind =
-          RequireDistSignalKindInfo(call->args[put ? 3 : 1], "signal kind");
       builder_->BeginIf(capture.valid, {});
       if (put) {
         auto view = [&](const BufferRegion &region,
@@ -729,13 +739,16 @@ void CodeGenTileLangSunMMIO::PrepareDistRebuilds(const StmtNode *stmt) {
         SunMMIOValue dst = view(*capture.dst, capture.dst_indices);
         builder_->DistBatchPut(batch, capture.peer, src, dst);
       }
-      auto generation = capture.generation;
-      if (generation) {
-        generation = EmitCast(generation.value(), DataType::UInt(64));
+      if (auto pos = SignalOffset(call)) {
+        const auto &kind =
+            RequireDistSignalKindInfo(call->args[*pos], "signal kind");
+        auto generation = capture.generation;
+        if (generation)
+          generation = EmitCast(*generation, DataType::UInt(64));
+        builder_->DistBatchSignal(batch, capture.peer,
+                                  dist_signals_.at(kind.name), *capture.index,
+                                  generation);
       }
-      builder_->DistBatchSignal(batch, capture.peer,
-                                dist_signals_.at(kind.name), capture.index,
-                                generation);
       builder_->EndIf();
     }
     dist_rebuilt_batches_.emplace(submit, batch);
@@ -1106,10 +1119,6 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
     return result;
   }
   bool put = op->op.same_as(tl::dist_put_());
-  size_t kind_pos = put ? 3 : 1;
-  const auto &kind =
-      RequireDistSignalKindInfo(op->args[kind_pos], "signal kind");
-  MarkVisitedExprTree(op->args[kind_pos]);
   SunMMIOValue peer = EnsureType(EvalExpr(op->args[put ? 2 : 0]),
                                  MapType(DataType::Int(32)), DataType::Int(32));
   if (put) {
@@ -1117,12 +1126,17 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitDistCall(const CallNode *op) {
     SunMMIOValue dst = EmitDistRegion(op->args[1]);
     builder_->DistBatchPut(batch, peer, src, dst);
   }
-  SunMMIOValue index = EnsureIndex(EvalExpr(op->args[kind_pos + 1]));
+  auto pos = SignalOffset(op);
+  if (!pos)
+    return result;
+  const auto &kind = RequireDistSignalKindInfo(op->args[*pos], "signal kind");
+  MarkVisitedExprTree(op->args[*pos]);
+  SunMMIOValue index = EnsureIndex(EvalExpr(op->args[*pos + 1]));
   std::optional<SunMMIOValue> generation;
   if (kind.update_mode != DistSignalUpdateMode::kIncrement) {
-    generation = EmitCast(EvalExpr(op->args[kind_pos + 2]), DataType::UInt(64));
+    generation = EmitCast(EvalExpr(op->args[*pos + 2]), DataType::UInt(64));
   } else {
-    MarkVisitedExprTree(op->args[kind_pos + 2]);
+    MarkVisitedExprTree(op->args[*pos + 2]);
   }
   builder_->DistBatchSignal(batch, peer, dist_signals_.at(kind.name), index,
                             generation);

@@ -897,6 +897,20 @@ private:
           .value();
   Map<Var, String> banks_;
   MXViewMap views_;
+  std::unordered_map<const VarNode *, int64_t> reuse_ids_;
+
+  // Logical coordinates from different layouts are not comparable. A
+  // zero-offset reuse group therefore aliases at whole-allocation granularity.
+  bool SameReuseGroup(const UnitAccess &lhs, const UnitAccess &rhs) const {
+    if (reuse_ids_.empty() || lhs.buffer->data.same_as(rhs.buffer->data)) {
+      return false;
+    }
+    auto a = reuse_ids_.find(lhs.buffer->data.get());
+    auto b = reuse_ids_.find(rhs.buffer->data.get());
+    return a != reuse_ids_.end() && b != reuse_ids_.end() &&
+           a->second == b->second;
+  }
+
   arith::Analyzer *analyzer_;
   std::unordered_map<const BufferStoreNode *, Region> store_regions_;
   Map<Buffer, Layout> layouts_;
@@ -1196,7 +1210,8 @@ private:
         bool reuses_tc =
             (producer.units & consumer.units & kSunmmioSyncTc) != 0;
         if (reuses_mcast_odma || reuses_tc ||
-            (AccessRegionsMayOverlap(producer, consumer, views_, analyzer_) &&
+            ((SameReuseGroup(producer, consumer) ||
+              AccessRegionsMayOverlap(producer, consumer, views_, analyzer_)) &&
              NeedsUnitSync(producer, consumer))) {
           required |= producer.units;
         }
@@ -1207,6 +1222,8 @@ private:
 
   bool AccessesShareStorage(const UnitAccess &lhs,
                             const UnitAccess &rhs) const {
+    if (SameReuseGroup(lhs, rhs))
+      return true;
     auto left = views_.find(lhs.buffer->data.get());
     auto right = views_.find(rhs.buffer->data.get());
     if (left != views_.end() || right != views_.end()) {
@@ -2431,7 +2448,7 @@ private:
     }
 
     if (call && call->op.same_as(dist_put_())) {
-      ICHECK_EQ(call->args.size(), 6U);
+      CheckDistPutArgs(call);
       std::vector<UnitAccess> argument_loads;
       CollectRegionArgumentLoads(call, {0, 1}, &argument_loads);
       SunmmioSyncUnits required = SynchronizeBeforeLoads(argument_loads);
@@ -2597,6 +2614,10 @@ private:
   }
 
   Stmt VisitStmt_(const AllocateNode *op) final {
+    if (auto id = op->annotations.Get(attr::kSunmmioReuseGroupId)) {
+      reuse_ids_[op->buffer_var.get()] =
+          Downcast<Integer>(id.value()).IntValue();
+    }
     std::vector<UnitAccess> accesses;
     for (const PrimExpr &extent : op->extents) {
       CollectTileLoads(extent, &accesses);

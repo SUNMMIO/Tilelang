@@ -201,7 +201,7 @@ def test_allreduce_reaches_device_tir(reduce_type):
     assert int(planned.attrs["tl.dist.signal_counts"]["sram_flagreg_inc"]) == 1
     assert device_names.count("tl.dist_put_") == 3
     assert device_names.count("tl.dist_wait_signal_") == 1
-    assert device_names.count("tl.dist_wait_send") == 2
+    assert device_names.count("tl.dist_wait_send") == 1
     assert device_names.count("tl.dist_submit_") == 1
     assert "tl.tileop.dist_allreduce" not in device_names
     assert "tl.tileop.reduce" not in device_names

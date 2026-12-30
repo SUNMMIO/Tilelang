@@ -371,7 +371,8 @@ private:
       RegisterWrite(signal.value(), IsAggregate(signal.value()));
     } else if (call->op.same_as(DistPutOp::Get()) ||
                call->op.same_as(dist_rank_routed_put())) {
-      RegisterWrite(call->args[4], false);
+      if (!IsDistNoSignal(call->args[4]))
+        RegisterWrite(call->args[4], false);
     } else if (call->op.same_as(dist_routed_put())) {
       RegisterWrite(call->args[3], false);
     } else if (call->op.same_as(dist_signal_put()) ||
@@ -397,6 +398,14 @@ public:
 
 private:
   PrimExpr I32(int64_t value) const { return IntImm(DataType::Int(32), value); }
+
+  PrimExpr RankAtOffset(int64_t offset) const {
+    // RankId is already in [0, world_size). Keep the local slot and its
+    // count lookup indexed by the same value as the destination.
+    if (offset == 0)
+      return rank_id_;
+    return floormod(rank_id_ + I32(offset), I32(world_size_));
+  }
 
   Map<String, ObjectRef> CompilerRegionAnnotations() const {
     Map<String, ObjectRef> annotations;
@@ -998,6 +1007,17 @@ private:
     std::optional<PrimExpr> completion;
   };
 
+  // Preserve the origin of an aggregate member through routing. Once lowered
+  // to peer puts, a gather and an exchange otherwise look alike.
+  PrimExpr GatherSignal(const PrimExpr &signal) const {
+    const auto *ref = signal.as<CallNode>();
+    if (world_size_ <= 2 || !ref || !ref->op.same_as(dist_signal_ref()))
+      return signal;
+    auto annotations = ref->annotations;
+    annotations.Set(kDistGatherFanoutAttr, Bool(true));
+    return Call(ref->dtype, ref->op, ref->args, annotations, ref->span);
+  }
+
   AllgatherLowering LowerAllgather(const DistAllgatherOpNode *op) const {
     bool single_signal = ValidateAllgather(op);
     PrimExpr src = MakeRegionExpr(op->src, op->src_range, /*access_mask=*/1);
@@ -1010,9 +1030,10 @@ private:
                       CompilerRegionAnnotations())));
 
     PrimExpr dst_row = floordiv(op->current_core, I32(mesh_ncols_));
+    PrimExpr aggregate = GatherSignal(op->signal);
     for (int64_t offset = 1; offset < world_size_; ++offset) {
-      PrimExpr dst_rank = floormod(rank_id_ + I32(offset), I32(world_size_));
-      PrimExpr signal = op->signal;
+      PrimExpr dst_rank = RankAtOffset(offset);
+      PrimExpr signal = aggregate;
       if (!single_signal) {
         PrimExpr generation_index = rank_id_ * I32(world_size_) + dst_rank;
         signal = Call(DataType::Handle(), dist_signal_group_route(),
@@ -1065,12 +1086,13 @@ private:
         Evaluate(Call(DataType::Handle(), Copy::Get(), {src, gather_slot}))};
 
     PrimExpr current_row = floordiv(op->current_core, I32(mesh_ncols_));
+    PrimExpr signal = GatherSignal(op->signal);
     for (int64_t offset = 1; offset < world_size_; ++offset) {
-      PrimExpr dst_rank = floormod(rank_id_ + I32(offset), I32(world_size_));
-      schedule.push_back(Evaluate(Call(DataType::Handle(), DistPutOp::Get(),
-                                       {src, gather_slot, dst_rank, current_row,
-                                        op->signal, op->current_core},
-                                       CompilerRegionAnnotations())));
+      PrimExpr dst_rank = RankAtOffset(offset);
+      schedule.push_back(Evaluate(Call(
+          DataType::Handle(), DistPutOp::Get(),
+          {src, gather_slot, dst_rank, current_row, signal, op->current_core},
+          CompilerRegionAnnotations())));
     }
 
     PrimExpr gather_region =
@@ -1123,7 +1145,7 @@ private:
 
     Array<Stmt> schedule;
     for (int64_t offset = 0; offset < world_size_; ++offset) {
-      PrimExpr dst_rank = floormod(rank_id_ + I32(offset), I32(world_size_));
+      PrimExpr dst_rank = RankAtOffset(offset);
       int64_t row_count = row_domain ? mesh_nrows_ : 1;
       for (int64_t dst_row_value = 0; dst_row_value < row_count;
            ++dst_row_value) {
@@ -1166,7 +1188,7 @@ private:
 
     Array<Stmt> schedule;
     for (int64_t offset = 1; offset < world_size_; ++offset) {
-      PrimExpr dst_rank = floormod(rank_id_ + I32(offset), I32(world_size_));
+      PrimExpr dst_rank = RankAtOffset(offset);
       schedule.push_back(
           Evaluate(Call(DataType::Handle(), dist_signal_put(),
                         {call->args[0], dst_rank, call->args[1]})));
@@ -1236,7 +1258,7 @@ private:
                {op->signal_resource, AggregateRecvDelta(op, row_domain)})));
     }
     for (int64_t offset = 0; offset < world_size_; ++offset) {
-      PrimExpr dst_rank = floormod(rank_id_ + I32(offset), I32(world_size_));
+      PrimExpr dst_rank = RankAtOffset(offset);
       int64_t row_count = row_domain ? mesh_nrows_ : 1;
       for (int64_t dst_row_value = 0; dst_row_value < row_count;
            ++dst_row_value) {

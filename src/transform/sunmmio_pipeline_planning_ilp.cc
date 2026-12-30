@@ -98,6 +98,7 @@ struct FlowSpec {
   int mem{0};
   std::string buffer_name;
   int fixed_bank{-1};
+  int phase_anchor{-1};
   int precolor{-1};
   int fp{1};
   int initial_time{0};
@@ -108,6 +109,15 @@ struct FlowSpec {
   int write_resource{-1};
   int read_resource{-1};
 };
+
+using FrontendBankPhaseMap = std::unordered_map<const VarNode *, int>;
+
+int FlowBankAnchor(const FlowSpec &flow) {
+  ICHECK(flow.fixed_bank < 0 || flow.phase_anchor < 0)
+      << "buffer `" << flow.buffer_name
+      << "` cannot carry both a fixed physical bank and a logical phase anchor";
+  return flow.fixed_bank >= 0 ? flow.fixed_bank : flow.phase_anchor;
+}
 
 using SameWriteFlowKey = std::tuple<int, int>;
 
@@ -717,16 +727,17 @@ void WriteProblemJson(const Problem &prob, const std::string &path) {
   out << "},\n";
 
   std::vector<FlowSpec> sorted_flows = prob.flows;
-  std::sort(
-      sorted_flows.begin(), sorted_flows.end(),
-      [](const FlowSpec &a, const FlowSpec &b) {
-        return std::tie(a.resident, a.prod, a.cons, a.mem, a.buffer_name,
-                        a.fixed_bank, a.fp, a.initial_time, a.w_off, a.w_dur,
-                        a.r_off, a.r_dur, a.write_resource, a.read_resource) <
-               std::tie(b.resident, b.prod, b.cons, b.mem, b.buffer_name,
-                        b.fixed_bank, b.fp, b.initial_time, b.w_off, b.w_dur,
-                        b.r_off, b.r_dur, b.write_resource, b.read_resource);
-      });
+  std::sort(sorted_flows.begin(), sorted_flows.end(),
+            [](const FlowSpec &a, const FlowSpec &b) {
+              return std::tie(a.resident, a.prod, a.cons, a.mem, a.buffer_name,
+                              a.fixed_bank, a.phase_anchor, a.fp,
+                              a.initial_time, a.w_off, a.w_dur, a.r_off,
+                              a.r_dur, a.write_resource, a.read_resource) <
+                     std::tie(b.resident, b.prod, b.cons, b.mem, b.buffer_name,
+                              b.fixed_bank, b.phase_anchor, b.fp,
+                              b.initial_time, b.w_off, b.w_dur, b.r_off,
+                              b.r_dur, b.write_resource, b.read_resource);
+            });
   out << "  \"flows\": [";
   for (size_t i = 0; i < sorted_flows.size(); ++i) {
     const FlowSpec &flow = sorted_flows[i];
@@ -743,6 +754,7 @@ void WriteProblemJson(const Problem &prob, const std::string &path) {
     out << ", \"buffer_name\": ";
     WriteJsonString(out, flow.buffer_name);
     out << ", \"fixed_bank\": " << flow.fixed_bank;
+    out << ", \"phase_anchor\": " << flow.phase_anchor;
     out << ", \"precolor\": " << flow.precolor;
     out << ", \"fp\": " << flow.fp;
     out << ", \"initial_time\": " << flow.initial_time;
@@ -977,6 +989,16 @@ SolutionVerifyResult VerifySolution(const Problem &prob,
     result.errors.push_back(std::move(msg));
   };
 
+  for (const auto &[flow_id, position] : internal_pos) {
+    int bank = sol.z_bank[position];
+    int anchor = FlowBankAnchor(prob.flows[flow_id]);
+    if (anchor >= 0 && bank != anchor) {
+      fail(&result.bank_port_ok, "flow " + std::to_string(flow_id) +
+                                     " violates bank anchor " +
+                                     std::to_string(anchor));
+    }
+  }
+
   for (int i = 0; i < prob.N; ++i) {
     if (sol.m[i] < 0 || sol.m[i] >= sol.II) {
       fail(&result.node_time_ok, "node " + std::to_string(i) +
@@ -1186,6 +1208,8 @@ void WriteSolutionJson(
       out << ", \"memory\": " << flow.mem;
       out << ", \"memory_name\": ";
       WriteJsonString(out, MemName(flow.mem));
+      out << ", \"fixed_bank\": " << flow.fixed_bank;
+      out << ", \"phase_anchor\": " << flow.phase_anchor;
       out << ", \"bank\": ";
       WriteJsonString(out, Name(bank));
       out << ", \"start_bank\": ";
@@ -1234,6 +1258,8 @@ void WriteSolutionJson(
     out << ", \"memory\": " << flow.mem;
     out << ", \"memory_name\": ";
     WriteJsonString(out, MemName(flow.mem));
+    out << ", \"fixed_bank\": " << flow.fixed_bank;
+    out << ", \"phase_anchor\": " << flow.phase_anchor;
     out << ", \"bank\": ";
     WriteJsonString(out, Name(bank));
     out << ", \"start_bank\": ";
@@ -2043,7 +2069,8 @@ bool CommandUsesResource(const CommandSpec &spec, int resource) {
 
 FlowSpec MakeInternalFlowSpec(const Problem &problem, int prod, int cons,
                               int delta, int mem,
-                              const std::string &buffer_name) {
+                              const std::string &buffer_name,
+                              int frontend_phase) {
   FlowSpec flow;
   flow.resident = false;
   flow.prod = prod;
@@ -2052,6 +2079,7 @@ FlowSpec MakeInternalFlowSpec(const Problem &problem, int prod, int cons,
   flow.mem = mem;
   flow.buffer_name = buffer_name;
   flow.fixed_bank = -1;
+  flow.phase_anchor = frontend_phase;
   // Keep the initial ILP input coarse-grained: each SRAM flow currently counts
   // as one bank-capacity unit until a more precise footprint model is wired in.
   flow.fp = 1;
@@ -2066,7 +2094,8 @@ FlowSpec MakeInternalFlowSpec(const Problem &problem, int prod, int cons,
 }
 
 FlowSpec MakeResidentFlowSpec(const Problem &problem, int cons, int mem,
-                              const std::string &buffer_name) {
+                              const std::string &buffer_name,
+                              int frontend_phase) {
   FlowSpec flow;
   flow.resident = true;
   flow.prod = -1;
@@ -2075,6 +2104,7 @@ FlowSpec MakeResidentFlowSpec(const Problem &problem, int cons, int mem,
   flow.mem = mem;
   flow.buffer_name = buffer_name;
   flow.fixed_bank = -1;
+  flow.phase_anchor = frontend_phase;
   flow.fp = 1;
   flow.initial_time = 0;
   flow.w_off = 0;
@@ -2598,12 +2628,11 @@ std::vector<Buffer> DetectVersionedBuffers(
   return versioned_buffers;
 }
 
-void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
-                                  int iter_mod,
-                                  const std::vector<Buffer> &versioned_buffers,
-                                  const Var &pipeline_loop_var,
-                                  const BankFlipMode &mode, Problem *problem,
-                                  const PipelineStorageRoots &scalar_storage) {
+void BuildTemplateDependencyGraph(
+    const std::vector<TemplateCommand> &commands, int iter_mod,
+    const std::vector<Buffer> &versioned_buffers, const Var &pipeline_loop_var,
+    const BankFlipMode &mode, const FrontendBankPhaseMap &frontend_bank_phases,
+    Problem *problem, const PipelineStorageRoots &scalar_storage) {
   std::unordered_set<const BufferNode *> versioned;
   std::unordered_set<const BufferNode *> banked_versioned;
   std::unordered_set<const BufferNode *> bank_rotating_versioned;
@@ -2791,11 +2820,17 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
     if (it == flow_key_to_index.end()) {
       int flow_index = static_cast<int>(problem->flows.size());
       flow_key_to_index[flow_key] = flow_index;
-      FlowSpec flow =
-          MakeInternalFlowSpec(*problem, src_id, dst_id, delta, mem, buf->name);
+      auto frontend_it = frontend_bank_phases.find(buf->data.get());
+      int frontend_phase =
+          frontend_it == frontend_bank_phases.end() ? -1 : frontend_it->second;
+      FlowSpec flow = MakeInternalFlowSpec(*problem, src_id, dst_id, delta, mem,
+                                           buf->name, frontend_phase);
       auto phase = access_phases.find({src_id, src_access_idx});
       if (phase != access_phases.end()) {
         flow.precolor = phase->second;
+        if (flow.phase_anchor >= 0) {
+          flow.phase_anchor ^= flow.precolor;
+        }
       }
       problem->flows.push_back(std::move(flow));
     } else {
@@ -3046,7 +3081,11 @@ void BuildTemplateDependencyGraph(const std::vector<TemplateCommand> &commands,
       continue;
     }
     problem->flows.push_back(MakeResidentFlowSpec(
-        *problem, candidate.cmd_id, candidate.mem, candidate.buffer_name));
+        *problem, candidate.cmd_id, candidate.mem, candidate.buffer_name,
+        [&]() {
+          auto it = frontend_bank_phases.find(candidate.buffer->data.get());
+          return it == frontend_bank_phases.end() ? -1 : it->second;
+        }()));
   }
 }
 
@@ -3395,6 +3434,11 @@ ModelVars BuildModel(Highs &highs, const Problem &prob, int II, bool optimize_t,
   vars.col_z.resize(internal_count);
   for (int vv = 0; vv < internal_count; ++vv) {
     vars.col_z[vv] = AddCol(highs, 0, 1, 0, true);
+    int anchor = FlowBankAnchor(prob.flows[vars.internal_flow_ids[vv]]);
+    if (anchor >= 0) {
+      ICHECK(anchor == 0 || anchor == 1);
+      AddEq(highs, {vars.col_z[vv]}, {1.0}, anchor);
+    }
   }
 
   {
@@ -3747,7 +3791,41 @@ private:
                            return roots;
                          }),
         storage_versioning_(f, /*ilp=*/true), traverser_(f), mx_accesses_(f),
-        debug_(debug) {}
+        debug_(debug) {
+    CollectFrontendBankPhases();
+  }
+
+  void RecordFrontendBankPhases(const Map<Var, String> &banks) {
+    for (const auto &[var, bank] : banks) {
+      ICHECK(bank == "ping" || bank == "pong")
+          << "Invalid SunMMIO SRAM bank `" << bank << "`";
+      int phase = bank == "ping" ? 0 : 1;
+      auto [it, inserted] = frontend_bank_phases_.emplace(var.get(), phase);
+      ICHECK(inserted || it->second == phase)
+          << "Conflicting SunMMIO SRAM banks for allocation `" << var->name_hint
+          << "`";
+    }
+  }
+
+  void CollectFrontendBankPhases() {
+    if (auto banks =
+            func_->GetAttr<Map<Var, String>>(tl::attr::kSunmmioAllocPingPong)) {
+      RecordFrontendBankPhases(banks.value());
+    }
+    PostOrderVisit(func_->body, [&](const ObjectRef &obj) {
+      const auto *block = obj.as<BlockNode>();
+      if (block == nullptr ||
+          !block->annotations.count(tl::attr::kSunmmioAllocPingPong)) {
+        return;
+      }
+      auto banks = block->annotations.Get(tl::attr::kSunmmioAllocPingPong)
+                       ->as<Map<Var, String>>();
+      ICHECK(banks.has_value())
+          << "Expected `" << tl::attr::kSunmmioAllocPingPong
+          << "` to be Map<Var, String>";
+      RecordFrontendBankPhases(banks.value());
+    });
+  }
 
   Optional<For> FindPipelineLoop(const Stmt &stmt) {
     Optional<For> result;
@@ -3999,7 +4077,8 @@ private:
     }
     BuildTemplateDependencyGraph(result.commands, num_stages,
                                  result.versioned_buffers, loop->loop_var, mode,
-                                 &result.prob, ordinary_single_slot_storage);
+                                 frontend_bank_phases_, &result.prob,
+                                 ordinary_single_slot_storage);
     result.graph_valid = ValidateProblemGraph(result.commands, result.prob);
     return result;
   }
@@ -4687,6 +4766,7 @@ private:
   ASTTraverser traverser_;
   MXPipelineAccesses mx_accesses_;
   bool debug_{false};
+  FrontendBankPhaseMap frontend_bank_phases_;
 };
 
 tvm::transform::Pass SunmmioPipelinePlanningILP(bool debug = false) {

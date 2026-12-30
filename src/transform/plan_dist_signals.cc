@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
@@ -253,7 +254,7 @@ private:
         ICHECK_EQ(route->args.size(), 2U);
         ICHECK(route->args[0].dtype().is_bool() &&
                route->args[1].dtype().is_bool());
-      } else {
+      } else if (!IsDistNoSignal(call->args[4])) {
         RegisterUse(call->args[4], NormalizeToBufferRegion(call->args[1]),
                     "T.dist.put");
       }
@@ -579,8 +580,10 @@ private:
 
 class DistLoopDependencyDetector : public StmtExprVisitor {
 public:
-  DistLoopDependencyDetector(const VarNode *loop_var, bool static_bounds)
-      : loop_var_(loop_var), static_bounds_(static_bounds) {}
+  DistLoopDependencyDetector(const VarNode *loop_var, bool static_bounds,
+                             std::function<bool(const CallNode *)> fixed_peer)
+      : loop_var_(loop_var), static_bounds_(static_bounds),
+        fixed_peer_(std::move(fixed_peer)) {}
 
   bool Detect(const Stmt &stmt) {
     VisitStmt(stmt);
@@ -594,7 +597,7 @@ private:
       PostOrderVisit(ffi::GetRef<Stmt>(op), [&](const ObjectRef &n) {
         auto *c = n.as<CallNode>();
         found_ |= c && (c->op.same_as(dist_signal_put()) ||
-                        c->op.same_as(DistPutOp::Get()) ||
+                        (c->op.same_as(DistPutOp::Get()) && !fixed_peer_(c)) ||
                         c->op.same_as(dist_routed_put()) ||
                         c->op.same_as(dist_rank_routed_put()));
       });
@@ -646,6 +649,7 @@ private:
 
   const VarNode *loop_var_;
   bool static_bounds_;
+  std::function<bool(const CallNode *)> fixed_peer_;
   bool found_{false};
   Map<Var, PrimExpr> let_bindings_;
 };
@@ -863,12 +867,16 @@ private:
 
     PrimExpr dst_rank = ResolveExpr(dst_rank_expr, substitution);
     PrimExpr dst_row = ResolveExpr(dst_row_expr, substitution);
+    const bool data_only = IsDistNoSignal(signal);
+    const char *name = data_only ? "T.dist.put_data" : "T.dist signal topology";
     ICHECK(!RouteExprBufferLoadDetector().Detect(dst_rank) &&
            !RouteExprBufferLoadDetector().Detect(dst_row))
-        << "T.dist signal destination cannot depend on BufferLoad";
-    ValidateResolvedEndpoint(dst_rank, dst_row, "T.dist signal topology");
-    int64_t dst_rank_value = RequireIntImm(dst_rank, "signal dst_rank");
-    int64_t dst_row_value = RequireIntImm(dst_row, "signal dst_row");
+        << name << " destination cannot depend on BufferLoad";
+    ValidateResolvedEndpoint(dst_rank, dst_row, name);
+    int64_t dst_rank_value = RequireIntImm(
+        dst_rank, data_only ? "T.dist.put_data dst_rank" : "signal dst_rank");
+    int64_t dst_row_value = RequireIntImm(
+        dst_row, data_only ? "T.dist.put_data dst_row" : "signal dst_row");
     if (plan) {
       bool local = dst_rank_value == src_rank;
       plan->locality |= local ? kPutLocal : kPutRemote;
@@ -897,6 +905,18 @@ private:
             << "local cross-row barrier requires loop bounds and active "
                "condition uniform across rows; use a row-uniform condition or "
                "separate slots";
+      }
+      return;
+    }
+    if (data_only) {
+      if (dst_row_value != src_row) {
+        // The staging multicast has a column-wide barrier. Expand snapshots
+        // before checking participation, but keep the row symbolic.
+        auto at_rank = Substitute(Substitute(predicate_, let_bindings_),
+                                  {{rank_id_, I32(src_rank)}});
+        ICHECK(IsRowInvariantPredicate(at_rank, current_core))
+            << "Cross-row T.dist.put_data requires a condition uniform across "
+               "rows in each column";
       }
       return;
     }
@@ -1013,6 +1033,23 @@ private:
     return tvm::ffi::GetRef<Stmt>(op);
   }
 
+  // A runtime guard cannot change the route of a fixed, same-row data
+  // transfer. Require a legal peer even without the guard: otherwise only
+  // enumeration can distinguish invalid endpoints from unreachable ones.
+  bool HasFixedDataPeer(const CallNode *call) {
+    if (!IsDistNoSignal(call->args[4]) ||
+        !StructuralEqual()(call->args[3], CurrentRow(call->args[5])))
+      return false;
+    for (int64_t rank = 0; rank < world_size_; ++rank) {
+      PrimExpr dst = ResolveExpr(call->args[2], {{rank_id_, I32(rank)}});
+      const auto *peer = dst.as<IntImmNode>();
+      if (!peer || peer->value < 0 || peer->value >= world_size_ ||
+          peer->value == rank)
+        return false;
+    }
+    return true;
+  }
+
   Stmt VisitStmt_(const ForNode *op) final {
     PrimExpr min_expr = analyzer_->Simplify(Substitute(op->min, let_bindings_));
     PrimExpr extent_expr =
@@ -1024,10 +1061,13 @@ private:
     if (uniform) {
       uniform_loop_vars_.insert(op->loop_var.get());
     }
-    if (!DistLoopDependencyDetector(op->loop_var.get(),
-                                    min_expr.as<IntImmNode>() &&
-                                        extent_expr.as<IntImmNode>())
-             .Detect(op->body)) {
+    const auto *extent_imm = extent_expr.as<IntImmNode>();
+    DistLoopDependencyDetector dependencies(
+        op->loop_var.get(), min_expr.as<IntImmNode>() && extent_imm,
+        [&](const CallNode *call) {
+          return extent_imm && extent_imm->value > 0 && HasFixedDataPeer(call);
+        });
+    if (!dependencies.Detect(op->body)) {
       VisitStmt(op->body);
     } else {
       ICHECK(!op->step || is_one(op->step.value()))
@@ -1184,9 +1224,8 @@ PrimFunc PlanSignalResources(PrimFunc func) {
   collector.Collect(func->body);
   std::vector<DistSignalRecord> &records = collector.Records();
   std::vector<DistSignalGroupRecord> &groups = collector.Groups();
-  if (records.empty() && groups.empty()) {
-    return func;
-  }
+  // Even with no declarations, topology analysis plans local and remote
+  // routes for put_data. Signal counts then remain zero.
 
   auto legalize_expect = [](auto *record, const char *resource_name) {
     ICHECK(!(record->has_manual_expect && record->has_protocol_expect))
@@ -1909,20 +1948,22 @@ private:
     ICHECK_EQ(call->args.size(), 6);
     BufferRegion src = NormalizeToBufferRegion(call->args[0]);
     BufferRegion dst = NormalizeToBufferRegion(call->args[1]);
-    ValidateStaticTransfer(src, dst, "T.dist.put");
+    const char *name = DistPutName(call->args[4]);
+    ValidateStaticTransfer(src, dst, name);
     ICHECK(src->buffer->dtype == dst->buffer->dtype)
-        << "T.dist.put source and destination dtypes must match";
+        << name << " source and destination dtypes must match";
     ICHECK_EQ(StaticElementCount(src), StaticElementCount(dst))
-        << "T.dist.put source and destination regions must contain the same "
+        << name
+        << " source and destination regions must contain the same "
            "number of elements";
     ICHECK(call->args[2].dtype().is_int())
-        << "T.dist.put dst_rank must have integer dtype";
+        << name << " dst_rank must have integer dtype";
     ICHECK(call->args[3].dtype().is_int())
-        << "T.dist.put dst_row must have integer dtype";
+        << name << " dst_row must have integer dtype";
     ICHECK(call->args[4].dtype().is_handle())
-        << "T.dist.put signal must be a signal handle";
+        << name << " signal must be a signal handle";
     ICHECK(call->args[5].dtype().is_int())
-        << "T.dist.put current_core must have integer dtype";
+        << name << " current_core must have integer dtype";
   }
 
   void ValidateWaitAll(const CallNode *call) {

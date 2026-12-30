@@ -439,10 +439,7 @@ private:
 
   Stmt GuardDynamicSignal(const PrimExpr &signal, Stmt stmt) {
     const auto *ref = signal.as<CallNode>();
-    if (!ref) {
-      return stmt;
-    }
-    if (ref->op.same_as(dist_signal_ref())) {
+    if (!ref || IsDistNoSignal(signal) || ref->op.same_as(dist_signal_ref())) {
       return stmt;
     }
     if (ref->op.same_as(dist_signal_route())) {
@@ -459,8 +456,9 @@ private:
     const auto *current_core_node = call->args[5].as<VarNode>();
     ICHECK(current_core_node);
     Var current_core = tvm::ffi::GetRef<Var>(current_core_node);
-    ValidateRouteExpression(call->args[2], "dst_rank");
-    ValidateRouteExpression(call->args[3], "dst_row");
+    const char *name = DistPutName(call->args[4]);
+    ValidateRouteExpression(call->args[2], "dst_rank", name);
+    ValidateRouteExpression(call->args[3], "dst_row", name);
     int locality =
         Downcast<Integer>(call->annotations.at(kDistPutLocality))->value;
     if (!locality)
@@ -504,8 +502,7 @@ private:
           continue;
         }
         if (src_row != dst_row && !HasCompilerGeneratedRegion(call))
-          ValidateCrossRowRegionOffsets(call->args[0], call->args[1],
-                                        "T.dist.put");
+          ValidateCrossRowRegionOffsets(call->args[0], call->args[1], name);
         PrimExpr col = CurrentCol(current_core);
         LocalRowEnables hop;
         if (paired) {
@@ -742,8 +739,9 @@ private:
     ICHECK(current_core_node)
         << "T.dist.put current_core must be the T.Kernel block binding";
     Var current_core = tvm::ffi::GetRef<Var>(current_core_node);
-    ValidateRouteExpression(call->args[2], "dst_rank");
-    ValidateRouteExpression(call->args[3], "dst_row");
+    const char *name = DistPutName(call->args[4]);
+    ValidateRouteExpression(call->args[2], "dst_rank", name);
+    ValidateRouteExpression(call->args[3], "dst_row", name);
 
     bool all_peer = false;
     std::vector<NormalRouteEntry> routes =
@@ -752,14 +750,21 @@ private:
     bool is_dynamic_route =
         signal_ref && (signal_ref->op.same_as(dist_signal_route()) ||
                        signal_ref->op.same_as(dist_signal_group_route()));
-    if (!all_peer || !is_dynamic_route) {
+    // A direct data-only put has neither a column barrier nor a receiver
+    // expectation to infer. Its predicate can be private to the sender.
+    const bool data_only = IsDistNoSignal(call->args[4]);
+    if (!all_peer || (!is_dynamic_route && !data_only)) {
       ICHECK(IsRowInvariantPredicate(route_predicate_, current_core))
-          << "Cross-row T.dist.put is guarded by a row-dependent condition. "
-             "Use T.dist.routed_put to select source rows explicitly; only "
-             "Rank- or column-uniform outer conditions are supported";
+          << "Cross-row " << name
+          << " is guarded by a row-dependent condition. "
+          << (data_only
+                  ? ""
+                  : "Use T.dist.routed_put to select source rows explicitly. ")
+          << "Only Rank- or column-uniform outer conditions are supported";
     }
     ICHECK(all_peer || loop_depth_ == 0)
-        << "Cross-row T.dist.put inside loops is not supported until routed "
+        << "Cross-row " << name
+        << " inside loops is not supported until routed "
            "staging lifetime waits are implemented";
     if (all_peer) {
       Stmt peer = MakePeerPut(call->args[0], call->args[1], call->args[2],
@@ -775,7 +780,7 @@ private:
     }
 
     if (!HasCompilerGeneratedRegion(call)) {
-      ValidateCrossRowRegionOffsets(call->args[0], call->args[1], "T.dist.put");
+      ValidateCrossRowRegionOffsets(call->args[0], call->args[1], name);
     }
 
     Array<PrimExpr> entries;
@@ -1007,7 +1012,8 @@ private:
         return LowerDynamicRoutedPut(tvm::ffi::GetRef<Call>(call), current_core,
                                      signal_ref);
       }
-      ICHECK(signal_ref->op.same_as(dist_signal_ref()));
+      ICHECK(IsDistNoSignal(call->args[3]) ||
+             signal_ref->op.same_as(dist_signal_ref()));
     }
 
     std::vector<NormalRouteEntry> routes = ParseNormalRouteTable(call->args[2]);

@@ -296,7 +296,10 @@ def test_full_workload_codegen_validates(tmp_path, factory, world_size):
         assert token in source
     assert "suvm.tc.mma" in source
     assert "suvm.dist.signal_wait" in source or "suvm.dist.signal_fetch" in source
-    assert source.rindex("suvm.dist.flush") < source.rindex("return")
+    # Only the exit drain should remain, after the final output copy.
+    assert len(collect_calls(result.device_mod, "tl.dist_wait_send")) == 1
+    assert source.count("suvm.dist.flush") == 1
+    assert source.rindex("suvm.copy_async") < source.index("suvm.dist.flush") < source.index("return")
 
 
 if __name__ == "__main__":

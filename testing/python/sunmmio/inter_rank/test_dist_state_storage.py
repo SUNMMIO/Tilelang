@@ -14,10 +14,133 @@ from testing.python.sunmmio.common.codegen_validation import (
     write_sunmmio_codegen_logs,
 )
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
-from testing.python.sunmmio.inter_rank.tir_test_utils import collect_calls, collect_nodes, single_prim_func
+from testing.python.sunmmio.inter_rank.tir_test_utils import collect_calls, collect_nodes, single_prim_func, strip_casts
 
 os.environ.setdefault("SUNMMIO_TEST_PRINT", "0")
 os.environ.setdefault("SUNMMIO_TEST_LOG_IR", "0")
+
+
+@tilelang.jit(target="sunmmio")
+def singleton_wait_kernel(kind, delta=0, world_size: int = 1):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId):
+        with T.Kernel():
+            signals = T.dist.signals(1, kind=kind, expect="manual")
+            T.dist.put_signal(signals[0], (rank_id + 1) % world_size, submit=True)
+            T.dist.wait_signal(signals[0], expected_delta=1)
+            T.dist.wait_signal(signals[0], expected_delta=delta)
+
+    return main
+
+
+@pytest.mark.parametrize("kind", list(T.dist.SignalKind))
+def test_static_singleton_reuses_one_zero_initialized_scalar(kind):
+    result = lower_to_device_tir(singleton_wait_kernel.get_tir(kind, world_size=2))
+    first, second = collect_calls(result.device_mod, "tl.dist_wait_signal_")
+    expected = strip_casts(first.args[2]).buffer
+    assert expected.scope() == "local.var"
+    assert expected.dtype == ("uint32" if kind.value.endswith("memory") else "uint8")
+    assert strip_casts(second.args[2]).buffer.data.same_as(expected.data)
+    (alloc,) = collect_nodes(result.device_mod, tvm.tir.Allocate, lambda node: node.buffer_var.same_as(expected.data))
+    assert int(alloc.annotations["tl.local_var_init"]) == 0
+
+
+def test_singleton_flag_still_checks_cumulative_overflow():
+    with pytest.raises(tvm.error.InternalError, match="cumulative expected"):
+        lower_to_device_tir(singleton_wait_kernel.get_tir(T.dist.SignalKind.SRAM_FLAGREG_INC, delta=255, world_size=2))
+
+
+@tilelang.jit(target="sunmmio")
+def aggregate_wait_kernel(op, members, world_size: int = 1):
+    shape = (32, 32)
+    slots = (world_size, *shape)
+
+    @T.prim_func
+    def main(rank_id: T.dist.RankId):
+        with T.Kernel():
+            src = T.alloc_shared(slots if op == "exchange" else shape, T.float32)
+            dst = T.alloc_shared(shape if op == "reduce" else slots, T.float32)
+            if members:
+                signals = T.dist.signals(members, kind=T.dist.SignalKind.SRAM_FLAGREG_INC)
+                if members == 2:
+                    T.dist.put_signal(signals[0], (rank_id + 1) % world_size, submit=True)
+                    T.dist.wait_signal(signals[0])
+                ready = signals[members - 1]
+            else:
+                ready = T.dist.signal(kind=T.dist.SignalKind.SRAM_FLAGREG_INC)
+            if op == "reduce":
+                T.dist.all_reduce(src, dst, "sum", signal=ready)
+            else:
+                if op == "gather":
+                    T.dist.all_gather(src, dst, signal=ready, submit=True)
+                else:
+                    T.dist.all_to_all(src, dst, signal=ready, submit=True)
+                T.dist.wait_signal(ready)
+
+    return main
+
+
+@pytest.mark.parametrize("op", ["gather", "reduce", "exchange"])
+@pytest.mark.parametrize("members", [0, 1, 2], ids=["standalone", "singleton", "mixed"])
+@pytest.mark.parametrize("world", [2, 4])
+def test_aggregate_expected_storage(op, members, world):
+    result = lower_to_device_tir(aggregate_wait_kernel.get_tir(op, members, world_size=world))
+    waits = collect_calls(result.device_mod, "tl.dist_wait_signal_")
+    states = [strip_casts(wait.args[2]) for wait in waits]
+    assert len(states) == max(1, members)
+    if world == 4 and members and op in ("gather", "reduce"):
+        assert states[0].buffer.scope() == "shared.rsram"
+        assert all(state.buffer.data.same_as(states[0].buffer.data) for state in states)
+        assert [int(state.indices[0]) for state in states] == list(range(members))
+    else:
+        assert all(state.buffer.scope() == "local.var" for state in states)
+
+
+@tilelang.jit(target="sunmmio")
+def member_wait_kernel(mode, kind=T.dist.SignalKind.SRAM_FLAGREG_INC, world_size: int = 1):
+    @T.prim_func
+    def main(rank_id: T.dist.RankId):
+        with T.Kernel():
+            ready = T.dist.signals(2, kind=kind, expect="manual" if mode == "manual" else "auto")
+            peer = (rank_id + 1) % world_size
+            if mode == "loop":
+                for _ in T.serial(2):
+                    T.dist.put_signal(ready[0], peer, submit=True)
+                    T.dist.wait_signal(ready[0])
+            elif mode == "conditional":
+                if rank_id == 0:
+                    T.dist.put_signal(ready[0], peer)
+                T.dist.submit()
+                T.dist.wait_signal(ready[0])
+            else:
+                T.dist.put_signal(ready[0], peer, submit=True)
+                T.dist.wait_signal(ready[0], expected_delta=1 if mode == "manual" else None)
+            T.dist.put_signal(ready[1], peer, submit=True)
+            if mode == "manual":
+                T.dist.wait_signal(ready[1], expected_delta=1)
+            else:
+                T.dist.wait_all(ready)
+
+    return main
+
+
+@pytest.mark.parametrize("kind", [T.dist.SignalKind.SRAM_FLAGREG_INC, T.dist.SignalKind.DRAM_FLAGREG_INC])
+def test_constant_member_counts_share_state_with_wait_all(kind):
+    result = lower_to_device_tir(member_wait_kernel.get_tir("static", kind, world_size=4))
+    first, repeated, second = collect_calls(result.device_mod, "tl.dist_wait_signal_")
+    assert [int(wait.args[1]) for wait in (first, repeated, second)] == [0, 0, 1]
+    a, b, c = (strip_casts(wait.args[2]).buffer for wait in (first, repeated, second))
+    assert a.scope() == c.scope() == "local.var"
+    assert a.data.same_as(b.data) and not a.data.same_as(c.data)
+
+
+@pytest.mark.parametrize("mode", ["loop", "conditional", "manual"])
+def test_nonconstant_or_manual_group_keeps_one_array(mode):
+    result = lower_to_device_tir(member_wait_kernel.get_tir(mode, world_size=4))
+    waits = collect_calls(result.device_mod, "tl.dist_wait_signal_")
+    first, last = (strip_casts(wait.args[2]) for wait in (waits[0], waits[-1]))
+    assert first.buffer.scope() == "shared.rsram" and first.buffer.data.same_as(last.buffer.data)
+    assert int(first.indices[0]) == 0 and int(last.indices[0]) == 1
 
 
 @tilelang.jit(target="sunmmio")
@@ -64,6 +187,10 @@ def test_state_arrays_use_rsram_and_padded_layout(count):
         shape = tvm.ffi.get_global_func("tl.CuteLayout_mode_shape")(layout)
         assert [int(x) for x in shape] == [((count + 15) // 16) * 16]
     assert collect_calls(lowered, "tl.dist_completion_init_")
+    if count == 1:
+        # Completion snapshots still consume the persistent expected region.
+        wait = collect_calls(lowered, "tl.dist_wait_signal_")[0]
+        assert strip_casts(wait.args[2]).buffer.scope() == "shared.rsram"
 
 
 @tilelang.jit(target="sunmmio")

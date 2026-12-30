@@ -89,6 +89,28 @@ class SunmmioDramRequirement:
             return self.footprint
         return self._byte_count(self.dtype, [resolve_dimension(expr, bindings) for expr in self._operands])
 
+    def required_peer_bytes(self, rank_bindings: Sequence[dict[str, Any]], name: str) -> int:
+        """Check peer addressing and return the largest per-core span."""
+        if isinstance(self.footprint, int):
+            return self.footprint
+        required = 0
+        reference = None
+        for rank, bindings in enumerate(rank_bindings):
+            operands = tuple(resolve_dimension(expr, bindings) for expr in self._operands)
+            required = max(required, self._byte_count(self.dtype, operands))
+            # Only the outermost extent of each CuteLayout dimension can
+            # vary. Inner radices are constant in this kernel, so the origin
+            # and mode strides determine the address of every common index.
+            mapping = operands[::2]
+            if reference is None:
+                reference = mapping
+            elif mapping != reference:
+                raise ValueError(
+                    f"Sunmmio rank {rank} remote-writable DRAM argument {name!r} has an incompatible device layout. "
+                    f"Expected element offset and mode strides {reference} from rank 0, got {mapping}."
+                )
+        return required
+
 
 @dataclass(frozen=True)
 class SunmmioRuntimeScalar:
@@ -463,9 +485,9 @@ def _read_device_signature(mod: tvm.IRModule | None) -> _DeviceSignature:
         param_names.append(param.name)
         param_dtypes.append(str(param.dtype))
     counts = device_func.attrs.get("tl.dist.signal_counts", {}) if device_func.attrs else {}
-    requires_sucomm = any(int(count) > 0 for count in counts.values())
     rank_index = int(device_func.attrs["tl.dist.rank_id_param_index"]) if "tl.dist.rank_id_param_index" in device_func.attrs else None
-    peer = _read_peer_writable_dram(device_func) if requires_sucomm else ()
+    has_put, peer = _read_peer_puts(device_func) if rank_index is not None or counts else (False, ())
+    requires_sucomm = has_put or any(int(count) > 0 for count in counts.values())
     local = ()
     if rank_index is not None:
         # Use the lowered per-core layout including any physical padding.
@@ -494,17 +516,20 @@ def _read_device_signature(mod: tvm.IRModule | None) -> _DeviceSignature:
     )
 
 
-def _read_peer_writable_dram(func: tir.PrimFunc) -> tuple[SunmmioDramRequirement, ...]:
-    """Find device parameters used as DRAM destinations of lowered inter-rank puts."""
+def _read_peer_puts(func: tir.PrimFunc) -> tuple[bool, tuple[SunmmioDramRequirement, ...]]:
+    """All peer puts need SuComm, including writes to SRAM with no signal."""
     dist_put = tvm.ir.Op.get("tl.dist_put_")
     region = tvm.ir.Op.get("tl.tileop.region")
     param_indices = {param: index for index, param in enumerate(func.params)}
     layouts = func.attrs.get("global_layout_map", {})
     destinations = {}
+    has_put = False
 
     def visit(node: Any) -> None:
+        nonlocal has_put
         if not isinstance(node, tir.Call) or not node.op.same_as(dist_put):
             return
+        has_put = True
         destination = node.args[1]
         if isinstance(destination, tir.Call) and destination.op.same_as(region):
             destination = destination.args[0]
@@ -519,7 +544,7 @@ def _read_peer_writable_dram(func: tir.PrimFunc) -> tuple[SunmmioDramRequirement
                 destinations[buffer] = SunmmioDramRequirement.from_buffer(index, buffer, layouts[buffer])
 
     post_order_visit(func.body, visit)
-    return tuple(sorted(destinations.values(), key=lambda item: item.index))
+    return has_put, tuple(sorted(destinations.values(), key=lambda item: item.index))
 
 
 def _read_host_launch(host_mod: tvm.IRModule | None, kernel_name: str, expected_arg_count: int) -> _HostLaunch:

@@ -17,6 +17,8 @@ def pipeline_dist_kernel_factory(op="put", stages=2, nested="none", world_size: 
             T.dist.put(src, dst, (rank_id + 1) % world_size, signal=signal, submit=True)
         if op == "routed_put":
             T.dist.routed_put(src, dst, routes=[[0, (rank_id + 1) % world_size, 1]], signal=signal, submit=True)
+        if op == "put_data":
+            T.dist.put_data(src, dst, (rank_id + 1) % world_size, submit=True)
         if op == "put_signal":
             T.dist.put_signal(signal, (rank_id + 1) % world_size, submit=True)
         if op == "barrier":
@@ -128,6 +130,7 @@ def _plan_signals(func):
     [
         "put",
         "routed_put",
+        "put_data",
         "put_signal",
         "barrier",
         "wait_signal",

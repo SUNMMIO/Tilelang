@@ -17,6 +17,9 @@ beta software, minor releases may still contain explicitly documented compatibil
 - Layout inference, memory effects, synchronization, and pipeline scheduling
   support for these operations. Device library linking and execution belong to
   the downstream integration; this change does not add runtime library packaging.
+- SunSim's `SymmetricTensorSpec.per_rank` supports different logical shapes across
+  ranks when per-core capacities match and the device layouts map shared
+  coordinates to the same offsets.
 - SunMMIO `T.Tiles` accepts an exact per-loop `tile_size` in logical axis order.
   Omit it for automatic TileView inference. Incompatible sizes fail at compile
   time. See the [tile tuning guide](docs/sunmmio/sunmmio_tilelang_user_guide.md#35-tile-loop).
@@ -32,8 +35,23 @@ beta software, minor releases may still contain explicitly documented compatibil
 - SunMMIO can defer independent asynchronous waits past a local tile loop.
   [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#deferring-independent-waits-past-tile-loops).
 
+### Changed
+
+- SunSim kernels that write to another rank's DRAM now require targets allocated
+  through `SymmetricMemory.create`. Declare all remote targets and pass all kernels
+  sharing the `CommGroup` before its first communication launch. The DRAM signal
+  pool has a fixed capacity once allocated. See the
+  [migration example](testing/python/sunmmio/inter_rank/README.md#sunsim-对称内存).
+- SunMMIO kernels can overlap local work with SuComm initialization. In Direct
+  mode, the compiler skips redundant send waits before submission and preserves
+  waits that protect source buffers from early reuse.
+
 ### Fixed
 
+- SunMMIO SRAM reuse recognizes complete batched matrix transfers and
+  full single-participant gathers.
+- Two-pass BF16 GEMM keeps a hoisted activation gather outside dynamic
+  loops and replays local copies from RSRAM.
 - SunMMIO narrow matrix tiles pack rows for broadcasts in either direction.
   Rank-reduced loops retain their vector axis after a logical axis swap.
 - Automatic tile selection honors projected vector TileViews that require

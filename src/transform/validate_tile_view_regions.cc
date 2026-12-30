@@ -97,10 +97,14 @@ private:
       ValidateAllreduceOp(op);
     } else if (op->op.same_as(DistPeerPutOp::Get()) ||
                op->op.same_as(DistPutOp::Get())) {
-      ValidateTwoRegionOp(op, "T.dist.put", 0, /*dist=*/true);
+      const auto &signal = op->args[op->op.same_as(DistPutOp::Get()) ? 4 : 3];
+      ValidateTwoRegionOp(op, DistPutName(signal), 0, /*dist=*/true);
     } else if (op->op.same_as(DistRoutedPeerPutOp::Get())) {
       for (size_t i = 3; i + 1 < op->args.size(); i += 2) {
-        ValidateTwoRegionOp(op, "T.dist.routed_peer_put", i, /*dist=*/true);
+        const char *name = IsDistNoSignal(op->args[1])
+                               ? "T.dist.put_data"
+                               : "T.dist.routed_peer_put";
+        ValidateTwoRegionOp(op, name, i, /*dist=*/true);
       }
     }
     StmtExprVisitor::VisitExpr_(op);
