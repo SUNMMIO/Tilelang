@@ -478,20 +478,21 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
   const auto link_units =
       SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::hlink) |
       SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vlink);
+  const auto tile_units =
+      SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vector) |
+      SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::rsram);
   auto emit_sync = [&](SunmmioMlirContext::SyncUnitMask requested_units) {
     SunmmioMlirContext::SyncUnitMask units_mask =
         requested_units & ctx_.PendingSyncUnits();
     if (units_mask == SunmmioMlirContext::kNoSyncUnits) {
       return;
     }
-    mlir::suvm::SyncUnits units = SunmmioMlirContext::ToSyncUnits(units_mask);
     // The TIR marker only identifies a candidate. A device library call can
     // leave the same units pending on just one incoming path. SUVM can repair
     // waits for ordinary tile accesses, but needs that completion explicitly.
-    bool delegated =
-        callee == "tl.sunmmio_sync" && !close_mcast &&
-        get_bool_attr(tl::kSunmmioTileWait).value_or(false) &&
-        units == (mlir::suvm::SyncUnits::vector | mlir::suvm::SyncUnits::rsram);
+    bool delegated = callee == "tl.sunmmio_sync" && !close_mcast &&
+                     get_bool_attr(tl::kSunmmioTileWait).value_or(false) &&
+                     units_mask == tile_units;
     if (delegated) {
       for (const auto &[operation, pending] :
            ctx_.pending_sync_state.operations) {
@@ -504,6 +505,7 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
       }
     }
     if (!delegated) {
+      const auto units = SunmmioMlirContext::ToSyncUnits(units_mask);
       mlir::suvm::SyncOp::create(
           ctx_.builder, type.MakeDebugLoc("sunmmio_sync"),
           mlir::suvm::SyncUnitsAttr::get(&ctx_.mlir_ctx, units));
