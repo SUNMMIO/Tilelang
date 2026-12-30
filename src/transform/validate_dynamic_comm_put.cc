@@ -80,7 +80,10 @@ private:
     if (op->init.defined())
       unconditional_ = false;
     for (const Buffer &buffer : op->alloc_buffers) {
-      if (buffer.scope() == kSunmmioScopeRSRAM && buffer->dtype.is_int()) {
+      const auto dtype = buffer->dtype;
+      if (buffer.scope() == kSunmmioScopeRSRAM &&
+          (dtype.is_int() ||
+           (dtype.is_uint() && !dtype.is_predicate_dtype()))) {
         buffers_.emplace(buffer->data.get(), Control{buffer, {}});
       }
     }

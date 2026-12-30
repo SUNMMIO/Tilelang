@@ -57,20 +57,20 @@ def comm_put_kernel():
 
 
 @target("Sunmmio")
-def comm_row_controlled_put_kernel():
+def comm_row_controlled_put_kernel(dtype):
     @T.prim_func
-    def main(counts: T.Tensor((1, 256), T.int32)):
+    def main(counts: T.Tensor((1, 256), dtype)):
         with T.Kernel() as cid:
-            stage = T.alloc_shared((1, 256), T.int32, scope="shared.rsram")
-            ctrl = T.alloc_shared((1, 256), T.int32, scope="shared.rsram")
-            dst = T.alloc_shared((1, 256), T.int32, scope="shared.rsram")
-            row = make_aligned_row_major((1, 256), T.int32, align_bytes=1024)
+            stage = T.alloc_shared((1, 256), dtype, scope="shared.rsram")
+            ctrl = T.alloc_shared((1, 256), dtype, scope="shared.rsram")
+            dst = T.alloc_shared((1, 256), dtype, scope="shared.rsram")
+            row = make_aligned_row_major((1, 256), dtype, align_bytes=1024)
             T.annotate_layout({stage: row, ctrl: row, dst: row})
             if cid % 4 == 0:
                 T.copy(counts, stage)
             T.comm.broadcast(stage, ctrl, cid // 4 * 4, direction="h")
-            limit = ctrl[0, 4]
-            count = ctrl[0, cid // 4]
+            limit = T.cast(ctrl[0, 4], T.int32)
+            count = T.cast(ctrl[0, cid // 4], T.int32)
             for i in T.serial(limit):
                 if i < count:
                     T.comm.put(stage, dst, 0, 1)
@@ -480,9 +480,10 @@ def test_comm_put_kernel_codegen_validates_with_npuir_opt(tmp_path):
         assert end == "}"
 
 
-def test_comm_row_controlled_put_waits_for_broadcast(tmp_path):
+@pytest.mark.parametrize("dtype", ["int32", "uint32"])
+def test_comm_row_controlled_put_waits_for_broadcast(tmp_path, dtype):
     src = _validate_kernel(
-        comm_row_controlled_put_kernel(),
+        comm_row_controlled_put_kernel(dtype),
         tmp_path,
         mlir_filename="comm_row_controlled_put_suvm.mlir",
         opt_args=STRICT_OPT_ARGS,
