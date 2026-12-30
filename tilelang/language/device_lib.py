@@ -1,4 +1,10 @@
-"""Sunmmio device library operations on rank-two RSRAM regions."""
+"""Sunmmio device library operations on rank-two RSRAM regions.
+
+On A4E, library calls require the vector unit to be idle on entry even
+when earlier tile accesses use disjoint buffers. With the experimental
+``tl.sunmmio_delegate_tile_waits`` option, SUVM can insert that entry wait.
+TileLang still protects consumers of pending device library operations.
+"""
 
 from __future__ import annotations
 
@@ -40,6 +46,9 @@ def topk(input: BufferLikeType, values: BufferLikeType, indices: BufferLikeType,
     row must have at least k elements greater than -inf. Output widths must
     hold k elements and have vector-aligned explicit widths; unused values/indices are
     filled with -inf/-1. This is a local operation, with no cross-core merge.
+
+    The compiler must account for pending writes to all three regions,
+    including the modified input, even when tile waits are delegated to SUVM.
     """
     return _device_lib(
         "topk",
@@ -63,6 +72,9 @@ def exp_refined(input: BufferLikeType, output: BufferLikeType):
     The vector PWL coefficient tables must have their default contents.
     ZZ regions require whole hardware blocks. Region starts must be multiples
     of their extents; implicit padding and rounded-down slice starts are not used.
+
+    A preceding tile loop may defer its wait to the call. A dependent read
+    of the result still requires completion, including for in-place use.
     """
     return _unary("exp_fast", input, output)
 

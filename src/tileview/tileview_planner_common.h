@@ -71,15 +71,12 @@ enum class AlignmentMode {
 /*!
  * \brief Selects the semantic extent limit used by a TileView consumer.
  *
- * Execution TileViews may span the layout-defined contiguous envelope and be
- * split into register-sized partitions later by NPU-IR. Reduction uses a
- * separate policy because its lowering and cost model impose additional
- * capability checks. Scalar carrier TileViews remain register-bounded.
+ * All candidates must fit the layout. Consumers can additionally restrict
+ * candidates to the default BF16 element budget.
  */
 enum class TileExtentPolicy {
   kRegisterBounded,
-  kTilesExecutionLayoutBounded,
-  kReductionLayoutBounded,
+  kLayoutBounded,
 };
 
 struct TilePatternOptions {
@@ -99,20 +96,21 @@ int64_t GetStaticIntValue(const PrimExpr &expr, int64_t fallback = -1);
 /*!
  * \brief Return the scalar element bit-width used by the buffer.
  *
- * TileView planning models register capacity in elements, so the planners first
- * normalize Sunmmio register width against the buffer element type.
+ * Physical transfer sizes and register alignment depend on the actual dtype.
  */
 int GetElementBits(const Buffer &buffer);
 
 /*!
- * \brief Return the modeled Sunmmio register capacity in buffer elements.
+ * \brief Return the modeled Sunmmio tile capacity in BF16 elements.
  *
- * This converts `config.register_bits` into an element count using the buffer
- * dtype and checks that the modeled register width is divisible by the scalar
- * element size.
+ * Share one logical budget across dtypes. With a per-buffer one-register
+ * limit, a full FP32 operand reduced an 8x32 BF16 tile to 4x32 and left
+ * half the BF16 lanes unused. A4E now budgets 256 elements for both, so
+ * one 8x32 FP32 operand can span two 4096-bit registers. The budget guides
+ * inference only. Smaller aligned tiles and wider explicit tiles are legal
+ * when the access pattern supports them.
  */
-int GetCapacityElems(const Buffer &buffer,
-                     const SunmmioTileProcessorConfig &config);
+int GetDefaultTileElements(const SunmmioTileProcessorConfig &config);
 
 /*!
  * \brief Check whether a tile chunk occupies an alignment-sized number of
@@ -229,8 +227,7 @@ std::vector<TrailingTilePattern> EnumerateInferredTrailingTilePatterns(
 TrailingTilePattern ValidateManualTrailingTileView(
     const Buffer &buffer, const TileView &manual_tv, int exec_rank,
     const Map<Buffer, Layout> &layout_map,
-    const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer,
-    TilePatternOptions options, const char *usage);
+    const SunmmioTileProcessorConfig &config, const char *usage);
 
 } // namespace tl
 } // namespace tvm

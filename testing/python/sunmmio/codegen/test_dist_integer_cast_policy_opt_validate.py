@@ -127,7 +127,7 @@ def frontend_cast_kernel(mode, strict=False, world_size: int = 1):
 
 
 @tilelang.jit(target="sunmmio")
-def tile_cast_kernel(source_type, dest_type, notify=True, indexed=False, world_size: int = 1):
+def tile_cast_kernel(source_type, dest_type, notify=True, indexed=False, world_size: int = 1, tile_size=None):
     src_dtype, dst_dtype = getattr(T, source_type), getattr(T, dest_type)
 
     rows = 64 if indexed else 32
@@ -143,7 +143,7 @@ def tile_cast_kernel(source_type, dest_type, notify=True, indexed=False, world_s
             src = T.alloc_shared((rows, 64), src_dtype)
             dst = T.alloc_shared((32, 64), dst_dtype)
             T.copy(A, src)
-            for i, j in T.Tiles([32, 64]):
+            for i, j in T.Tiles([32, 64], tile_size=tile_size):
                 base = T.truncdiv(T.Cast("int32", T.Cast("uint8", n % 2 - 1)), 128) * 32 if indexed else 0
                 value = T.Cast(dest_type, src[base + i, j])
                 dst[i, j] = value
@@ -308,11 +308,12 @@ def test_frontend_cast_metadata_is_not_a_static_constant(mode):
 
 
 @pytest.mark.parametrize("source_type,dest_type,bits", [("int32", "int16", 16), ("int32", "uint16", 16), ("uint32", "int32", 32)])
-def test_tile_payload_cast_uses_native_conversion(tmp_path, source_type, dest_type, bits):
-    _, source = generate(tile_cast_kernel, tmp_path, source_type=source_type, dest_type=dest_type)
-    assert re.search(rf"suvm.tile.cast [^:]+: !suvm.tile<32x32xi32> -> !suvm.tile<32x32xi{bits}>", source)
+@pytest.mark.parametrize(("tile_size", "rows"), [(None, 8), ((32, 32), 32)])
+def test_tile_payload_cast_uses_native_conversion(tmp_path, source_type, dest_type, bits, tile_size, rows):
+    _, source = generate(tile_cast_kernel, tmp_path, source_type=source_type, dest_type=dest_type, tile_size=tile_size)
+    assert re.search(rf"suvm.tile.cast [^:]+: !suvm.tile<{rows}x32xi32> -> !suvm.tile<{rows}x32xi{bits}>", source)
     assert "suvm.dist.batch_signal" in source
-    _, isolated = generate(tile_cast_kernel, tmp_path, source_type=source_type, dest_type=dest_type, notify=False)
+    _, isolated = generate(tile_cast_kernel, tmp_path, source_type=source_type, dest_type=dest_type, notify=False, tile_size=tile_size)
     llvm = validate_suvm_mlir_with_npuir_opt(isolated, tmp_path, opt_args=("--suvm-to-llvm-pipeline",)).stdout
     # This A4E intrinsic preserves the low 16 bits for either source sign.
     assert ("vcvt.uint16.uint32" in llvm) == (bits == 16)
@@ -324,7 +325,9 @@ def test_unavailable_tile_integer_narrowing_is_diagnosed(tmp_path):
 
 
 def test_tile_payload_and_address_casts_keep_their_own_width(tmp_path):
-    result, source = generate(tile_cast_kernel, tmp_path, source_type="int32", dest_type="int16", indexed=True)
+    # Use one tile per 32-row region so specializing n yields a constant
+    # source partition, independent of the planner's default tile height.
+    result, source = generate(tile_cast_kernel, tmp_path, source_type="int32", dest_type="int16", indexed=True, tile_size=(32, 32))
     for n, partition in ((0, 1), (1, 0)):
         fixed = specialize_n(result, source, n)
         view = re.search(r"suvm.tile.load (%[\w-]+) : !suvm.tile_view<32x32xi32>", fixed)[1]

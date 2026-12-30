@@ -110,16 +110,9 @@ int GetElementBits(const Buffer &buffer) {
   return buffer->dtype.bits();
 }
 
-int GetCapacityElems(const Buffer &buffer,
-                     const SunmmioTileProcessorConfig &config) {
-  int element_bits = GetElementBits(buffer);
-  ICHECK_GT(element_bits, 0)
-      << "TileView planning requires a positive element bit-width for buffer "
-      << buffer->name << ".";
-  ICHECK_EQ(config.register_bits % element_bits, 0)
-      << "Sunmmio tile register size " << config.register_bits
-      << " is not divisible by element bit-width " << element_bits
-      << " for buffer " << buffer->name << ".";
+int GetDefaultTileElements(const SunmmioTileProcessorConfig &config) {
+  int element_bits = DataType::BFloat(16).bits();
+  ICHECK_EQ(config.register_bits % element_bits, 0);
   return config.register_bits / element_bits;
 }
 
@@ -418,16 +411,24 @@ std::vector<TrailingTilePattern> EnumerateInferredTrailingTilePatterns(
     return patterns;
   }
 
-  if (options.extent_policy == TileExtentPolicy::kTilesExecutionLayoutBounded ||
-      options.extent_policy == TileExtentPolicy::kReductionLayoutBounded) {
-    if (auto envelope =
-            GetTilesExecutionEnvelope(buffer, exec_rank, layout_map)) {
-      return EnumerateLayoutBoundedPatterns(buffer, exec_rank, config,
-                                            *envelope, options.alignment_mode);
+  // The register budget constrains the size, never the physical layout.
+  // A height of 6 divides 96 covered rows but crosses a 32-row ZZ block.
+  int capacity_elems = GetDefaultTileElements(config);
+  if (auto envelope =
+          GetTilesExecutionEnvelope(buffer, exec_rank, layout_map)) {
+    patterns = EnumerateLayoutBoundedPatterns(
+        buffer, exec_rank, config, *envelope, options.alignment_mode);
+    if (options.extent_policy == TileExtentPolicy::kRegisterBounded) {
+      patterns.erase(std::remove_if(patterns.begin(), patterns.end(),
+                                    [&](const TrailingTilePattern &pattern) {
+                                      return TileElements(pattern.tile_shape) >
+                                             capacity_elems;
+                                    }),
+                     patterns.end());
     }
+    return patterns;
   }
 
-  int capacity_elems = GetCapacityElems(buffer, config);
   auto steps = GetBufferContiguousSteps(buffer, layout_map);
 
   // Identify the trailing buffer dimensions (width = last, height =
@@ -546,14 +547,32 @@ std::vector<TrailingTilePattern> EnumerateInferredTrailingTilePatterns(
     }
   }
 
+  if (check_alignment && layout_map.count(buffer)) {
+    if (const auto *layout = layout_map[buffer].as<CuteLayoutNode>()) {
+      auto extents = layout->GetCoveredShape();
+      patterns.erase(
+          std::remove_if(
+              patterns.begin(), patterns.end(),
+              [&](const TrailingTilePattern &pattern) {
+                for (size_t axis = 0; axis < pattern.tile_shape.size();
+                     ++axis) {
+                  const auto extent =
+                      GetStaticIntValue(extents[pattern.mapped_dims[axis]]);
+                  if (extent > 0 && extent % pattern.tile_shape[axis] != 0)
+                    return true;
+                }
+                return false;
+              }),
+          patterns.end());
+    }
+  }
   return patterns;
 }
 
 TrailingTilePattern ValidateManualTrailingTileView(
     const Buffer &buffer, const TileView &manual_tv, int exec_rank,
     const Map<Buffer, Layout> &layout_map,
-    const SunmmioTileProcessorConfig &config, arith::Analyzer *analyzer,
-    TilePatternOptions options, const char *usage) {
+    const SunmmioTileProcessorConfig &config, const char *usage) {
   int tv_rank = static_cast<int>(manual_tv->TileDim());
   int buffer_rank = static_cast<int>(buffer->shape.size());
   ICHECK_EQ(static_cast<int>(manual_tv->BufferShape().size()), buffer_rank)
@@ -574,14 +593,10 @@ TrailingTilePattern ValidateManualTrailingTileView(
       << usage << " must target trailing " << tv_rank << " buffer dims for "
       << buffer->name << ".";
 
-  std::optional<TrailingTileEnvelope> execution_envelope;
-  if (options.extent_policy == TileExtentPolicy::kTilesExecutionLayoutBounded ||
-      options.extent_policy == TileExtentPolicy::kReductionLayoutBounded) {
-    execution_envelope =
-        GetTilesExecutionEnvelope(buffer, exec_rank, layout_map);
-  }
+  auto execution_envelope =
+      GetTilesExecutionEnvelope(buffer, tv_rank, layout_map);
   bool register_bounded = !execution_envelope.has_value();
-  int capacity_elems = GetCapacityElems(buffer, config);
+  int capacity_elems = GetDefaultTileElements(config);
   int width_dim = buffer_rank - 1;
   int width = GetStaticIntValue(manual_tv->TileShape()[tv_rank - 1]);
   ICHECK_GT(width, 0) << usage
@@ -590,7 +605,7 @@ TrailingTilePattern ValidateManualTrailingTileView(
   if (register_bounded) {
     ICHECK_LE(width, capacity_elems)
         << usage << " width " << width
-        << " exceeds the Sunmmio register capacity of " << capacity_elems
+        << " exceeds the default Sunmmio tile budget of " << capacity_elems
         << " elements for buffer " << buffer->name << ".";
   }
 
@@ -627,8 +642,8 @@ TrailingTilePattern ValidateManualTrailingTileView(
         << buffer->name << ".";
     if (execution_envelope.has_value()) {
       ICHECK(ContainsTileShape(EnumerateLayoutBoundedPatterns(
-                                   buffer, exec_rank, config,
-                                   *execution_envelope, options.alignment_mode),
+                                   buffer, tv_rank, config, *execution_envelope,
+                                   AlignmentMode::kStrict),
                                {width}))
           << usage << " width " << width
           << " is outside the layout-bounded execution envelope for buffer "
@@ -645,7 +660,7 @@ TrailingTilePattern ValidateManualTrailingTileView(
   if (register_bounded) {
     ICHECK_LE(TileElements(std::vector<int>{height, width}), capacity_elems)
         << usage << " shape (" << height << ", " << width
-        << ") exceeds the Sunmmio register capacity of " << capacity_elems
+        << ") exceeds the default Sunmmio tile budget of " << capacity_elems
         << " elements for buffer " << buffer->name << ".";
   }
   ICHECK(TileChunkRsramAligned(buffer, config, height, width))
@@ -655,8 +670,8 @@ TrailingTilePattern ValidateManualTrailingTileView(
 
   if (execution_envelope.has_value()) {
     ICHECK(ContainsTileShape(EnumerateLayoutBoundedPatterns(
-                                 buffer, exec_rank, config, *execution_envelope,
-                                 options.alignment_mode),
+                                 buffer, tv_rank, config, *execution_envelope,
+                                 AlignmentMode::kStrict),
                              {height, width}))
         << usage << " shape (" << height << ", " << width
         << ") is outside the layout-bounded execution envelope for buffer "

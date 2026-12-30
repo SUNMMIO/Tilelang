@@ -76,9 +76,12 @@ def conditional_matrix(mode):
             a = T.alloc_shared((32, 32), T.int32)
             b = T.alloc_shared((32, 32), T.int32)
             T.copy(src, a)
-            T.fill(b, -1)
+            if mode == "partial":
+                T.fill(b[:16, :], -1)
+            else:
+                T.fill(b, -1)
             for i, j in T.Tiles([23, 32]):
-                if mode == "col":
+                if mode == "col" or mode == "partial":
                     if j < limit:
                         b[i, j] = a[i, j]
                 elif mode == "row":
@@ -93,7 +96,7 @@ def conditional_matrix(mode):
 
 
 def _kernel(mode, extent=256):
-    if mode in ("row", "col", "triangle"):
+    if mode in ("row", "col", "triangle", "partial"):
         return conditional_matrix.get_tir(mode)
     return conditional_vector.get_tir(mode, 512 if mode == "bf16" else extent)
 
@@ -121,6 +124,7 @@ def test_tile_if_codegen(tmp_path, monkeypatch, mode):
         ("shifted", "one-sided guard around an interior loop"),
         ("mixed_or", "mixed conditions"),
         ("uninitialized", "initialized"),
+        ("partial", "initialized"),
         ("bf16", "32-bit destination"),
         ("wide", "wide tile operand"),
     ],

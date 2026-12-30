@@ -45,8 +45,12 @@ std::vector<BufferAccessRecord> CollectBufferAccesses(const Stmt &stmt);
  *
  * The planner derives feasible TileView candidates from each buffer access,
  * intersects those candidates across the scope, and returns the selected
- * execution TileView for legalization and lowering. Returns std::nullopt when
- * the scope must fall back to scalar serial loops.
+ * execution TileView for legalization and lowering. Inference prefers larger
+ * compatible tiles within its budget. An explicit T.Tiles tile_size filters
+ * the plans by logical axis, allowing a tuner to try wider tiles for better
+ * Vector Core register utilization or smaller tiles to reduce live state.
+ * A null result permits scalar fallback for inference. Legalization reports
+ * an error for an unsatisfied explicit request.
  */
 std::optional<TileViewPlan> TryPlanTileViewsForTilesScope(
     const Array<PrimExpr> &domain,

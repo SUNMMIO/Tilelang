@@ -18,6 +18,7 @@
 #include <tvm/tir/stmt_functor.h>
 
 #include <utility>
+#include <vector>
 
 namespace tvm {
 namespace tl {
@@ -470,24 +471,35 @@ ForFrame TilesFor(const Array<PrimExpr> &extents,
                     const Array<Optional<PrimExpr>> &steps, Stmt body) -> Stmt {
     ICHECK_EQ(vars.size(), doms.size());
     int n = vars.size();
-    String tile_domain_key(attr::kTileDomain);
-    String tile_unroll_key(attr::kTileLoopUnroll);
+    // Split per-axis hints once. The original scalar FFI form stays on axis 0.
+    std::vector<Map<String, ObjectRef>> axes(n);
+    for (const auto &[key, value] : annotations) {
+      bool hint =
+          key == attr::kTileLoopUnroll || key == attr::kTileLoopUnrollAndJam;
+      if (hint && value.as<ffi::ArrayObj>()) {
+        auto factors = Downcast<Array<Optional<Integer>>>(value);
+        ICHECK_EQ(factors.size(), n);
+        for (int i = 0; i < n; ++i) {
+          if (auto factor = factors[i])
+            axes[i].Set(key, factor.value());
+        }
+      } else if (hint || key == attr::kTileDomain ||
+                 key == attr::tile_tile_size) {
+        ICHECK_GT(n, 0);
+        axes[0].Set(key, value);
+      } else {
+        for (auto &axis : axes)
+          axis.Set(key, value);
+      }
+    }
     for (int i = n - 1; i >= 0; --i) {
       Range dom = doms[i];
       Var var = vars[i];
       Optional<PrimExpr> step =
           i < steps.size() ? steps[i] : Optional<PrimExpr>(std::nullopt);
-      Map<String, ObjectRef> loop_annotations;
-      for (const auto &kv : annotations) {
-        if (i != 0 &&
-            (kv.first == tile_domain_key || kv.first == tile_unroll_key)) {
-          continue;
-        }
-        loop_annotations.Set(kv.first, kv.second);
-      }
       body = For(var, dom->min, dom->extent, ForKind::kSerial, body,
                  /*thread_binding=*/std::nullopt,
-                 /*annotations=*/loop_annotations,
+                 /*annotations=*/axes[i],
                  /*step=*/step);
     }
     return body;

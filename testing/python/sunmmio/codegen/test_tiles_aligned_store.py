@@ -250,6 +250,7 @@ def _make_small_2d_zz_carrier_func(
     matrix_shape=(64, 64),
     matrix_layout_kind="zz",
     explicit_predicate=False,
+    scalar_predicate=False,
     interior_shape=(4, 4),
 ):
     elem_type = tvm.ir.PrimType(dtype)
@@ -274,6 +275,8 @@ def _make_small_2d_zz_carrier_func(
         row = tile_i * height + ki
         col = tile_j * width + kj
         predicate = tvm.tir.And(ki < 3, kj < 2) if explicit_predicate else None
+        if scalar_predicate:
+            predicate = tile_i < 1
         rhs = tvm.tir.BufferLoad(src, [row, col], predicate=predicate)
         rhs *= tvm.tir.BufferLoad(side, [row]) if with_side_tile else tvm.tir.FloatImm(dtype, 2.0)
         store = tvm.tir.BufferStore(dst, rhs, [row, col], predicate=predicate)
@@ -469,7 +472,9 @@ def test_sunmmio_codegen_small_2d_zz_slice_uses_register_carrier(tmp_path):
     )
     assert "!suvm.tile_view<4x32xf32>" in src
     assert "suvm.tile.extract_slice" in src
-    assert "[4, 4]" in src
+    for row in range(4):
+        assert f"[{row}, 0] [1, 4] : !suvm.tile<1x4xf32> into !suvm.tile<4x4xf32>" in src
+        assert f"[{row}, 0] [1, 4] : !suvm.tile<4x4xf32> to !suvm.tile<1x4xf32>" in src
     assert "suvm.tile.mulf" in src
     assert "suvm.tile.insert_slice" in src
     assert "suvm.tile.store" in src
@@ -486,12 +491,12 @@ def test_sunmmio_codegen_small_2d_zz_carrier_uses_dynamic_slice_offset(tmp_path)
     assert "!suvm.tile_view<4x32xf32>" in src
     assert "arith.divsi" in src
     assert "arith.remsi" in src
-    extract_lines = [line for line in src.splitlines() if "suvm.tile.extract_slice" in line and "[4, 4]" in line]
-    insert_lines = [line for line in src.splitlines() if "suvm.tile.insert_slice" in line and "[4, 4]" in line]
-    assert extract_lines
-    assert insert_lines
-    assert any("[%" in line for line in extract_lines)
-    assert any("[%" in line for line in insert_lines)
+    extracts = [line for line in src.splitlines() if "suvm.tile.extract_slice" in line and "[1, 4] : !suvm.tile<4x32xf32>" in line]
+    inserts = [
+        line for line in src.splitlines() if "suvm.tile.insert_slice" in line and "[1, 4]" in line and "into !suvm.tile<4x32xf32>" in line
+    ]
+    assert len(extracts) == len(inserts) == 4
+    assert all("[%" in line for line in extracts + inserts)
 
 
 def test_sunmmio_codegen_small_2d_bf16_zz_slice_uses_taller_carrier(tmp_path):
@@ -505,7 +510,9 @@ def test_sunmmio_codegen_small_2d_bf16_zz_slice_uses_taller_carrier(tmp_path):
     )
     assert "!suvm.tile_view<8x32xbf16>" in src
     assert "suvm.tile.extract_slice" in src
-    assert "[4, 4]" in src
+    for row in range(4):
+        assert f"[{row}, 0] [1, 4] : !suvm.tile<1x4xbf16> into !suvm.tile<4x4xbf16>" in src
+        assert f"[{row}, 0] [1, 4] : !suvm.tile<4x4xbf16> to !suvm.tile<1x4xbf16>" in src
     assert "suvm.tile.insert_slice" in src
 
 
@@ -548,8 +555,11 @@ def test_sunmmio_codegen_small_2d_carrier_masks_tail_load_and_store(tmp_path):
             if token in line:
                 logical_ops.append(op_name)
                 break
-    assert any(logical_ops[i : i + 3] == ["extract", "select", "mul"] for i in range(len(logical_ops) - 2))
-    assert any(logical_ops[i : i + 3] == ["extract", "select", "insert"] for i in range(len(logical_ops) - 2))
+    # Both load and store masks operate on packed rows. Unpack the selected
+    # store value back into the carrier, preserving neighboring columns.
+    rows = ["extract", "insert"] * 4
+    for pattern in (rows + ["select", "mul"], rows + ["select"] + rows):
+        assert any(logical_ops[i : i + len(pattern)] == pattern for i in range(len(logical_ops) - len(pattern) + 1))
 
 
 @pytest.mark.parametrize(
@@ -623,3 +633,16 @@ def test_sunmmio_codegen_small_2d_carrier_honors_explicit_load_store_predicates(
     assert "suvm.tile.cmpi" in src
     assert "suvm.tile.andi" in src
     assert src.count("suvm.tile.select") >= 2
+
+
+def test_small_2d_uniform_predicate_uses_scalar_control_flow(tmp_path):
+    src = _build_sunmmio_source_from_func(_make_small_2d_zz_carrier_func(tile_rows=2, scalar_predicate=True))
+    validate_suvm_mlir_with_npuir_opt(
+        src,
+        tmp_path,
+        mlir_filename="small_2d_uniform_predicate.mlir",
+        opt_args=("--verify-each", "--suvm-to-llvm-pipeline"),
+    )
+    assert src.count("scf.if") >= 2
+    assert "suvm.tile.insert_slice" in src
+    assert "!suvm.tile<4x4xi1>" not in src

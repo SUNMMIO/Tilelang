@@ -567,22 +567,22 @@ def test_reduce_tiled_in_tile_codegen_generates_expected_ops(tmp_path, reduce_ax
         assert_source_contains(
             src,
             (
-                "!suvm.tile<32x32xbf16>",
+                "!suvm.tile<8x32xbf16>",
                 "suvm.tile.squeeze",
                 "suvm.tile.unsqueeze",
-                "!suvm.tile<1x32xbf16>",
+                "!suvm.tile<8x1xbf16>",
             ),
         )
 
 
-def test_reduce_layout_bounded_zz_block_reaches_raw_suvm(tmp_path):
+def test_reduce_register_sized_zz_tile_reaches_raw_suvm(tmp_path):
     src = validate_sunmmio_codegen_loose(
         reduce_kernel_builder((512, 128), 1, dtype="bfloat16", clear=True),
         tmp_path,
-        mlir_filename="reduce_layout_bounded_zz_block_suvm.mlir",
-        expected_tokens=("suvm.tile.reduce", "!suvm.tile<32x32xbf16>"),
+        mlir_filename="reduce_register_sized_zz_tile_suvm.mlir",
+        expected_tokens=("suvm.tile.reduce", "!suvm.tile<8x32xbf16>"),
     )
-    assert_source_contains(src, ("suvm.tile.reduce", "!suvm.tile<32x32xbf16>"))
+    assert_source_contains(src, ("suvm.tile.reduce", "!suvm.tile<8x32xbf16>"))
 
 
 def test_reduce_register_aliases_distinguish_same_named_mixed_dtype_temps(tmp_path):
@@ -590,7 +590,7 @@ def test_reduce_register_aliases_distinguish_same_named_mixed_dtype_temps(tmp_pa
         mixed_dtype_reduce_pipeline_builder(),
         tmp_path,
         mlir_filename="reduce_mixed_dtype_register_alias_suvm.mlir",
-        expected_tokens=("!suvm.tile<32x32xbf16>", "!suvm.tile<32x32xf32>"),
+        expected_tokens=("!suvm.tile<8x32xbf16>", "!suvm.tile<8x32xf32>"),
     )
     assert src.count("suvm.tile.reduce") == 2
 

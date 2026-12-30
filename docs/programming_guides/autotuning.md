@@ -11,6 +11,10 @@ This guide covers two workflows:
 It also explains input tensor supply, validation, caching, and environment
 variables that affect parallelism and cache behavior.
 
+For SunMMIO A4E vector loops, see [tuning `T.Tiles(tile_size=...)`](../sunmmio/sunmmio_tilelang_user_guide.md#35-tile-loop).
+Keep the inferred tile as a baseline and try larger legal tiles first to
+improve Vector Core register utilization, especially with mixed BF16 and FP32.
+
 ## 1) Decorator‑based Autotune
 
 Use `@tilelang.autotune` above `@tilelang.jit` and expose tunable parameters as

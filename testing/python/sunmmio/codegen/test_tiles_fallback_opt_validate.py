@@ -4,6 +4,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang import tvm
 from tilelang.layout import make_aligned_row_major, make_zz_layout
 
 from testing.python.sunmmio.common.codegen_validation import (
@@ -141,7 +142,7 @@ def packed_2d_to_1d_rank1_fallback_kernel(h=4, base=8, vector_size=128, matrix_s
 
 
 @target("Sunmmio")
-def mixed_rank_unit_side_load_kernel(rows=64, cols=128, dtype=T.float32):
+def mixed_rank_unit_side_load_kernel(rows=64, cols=128, dtype=T.float32, tile_size=None):
     matrix_layout = make_aligned_row_major((rows, cols), dtype, align_bytes=64)
     vector_layout = make_aligned_row_major((rows,), dtype, align_bytes=64)
 
@@ -154,14 +155,14 @@ def mixed_rank_unit_side_load_kernel(rows=64, cols=128, dtype=T.float32):
 
             T.fill(A_shared, 1)
             T.fill(B_shared, 2)
-            for i, j in T.Tiles([rows, cols], parallel=True):
+            for i, j in T.Tiles([rows, cols], parallel=True, tile_size=tile_size):
                 A_shared[i, j] = A_shared[i, j] + B_shared[i]
 
     return main
 
 
 @target("Sunmmio")
-def exact_small_2d_fallback_baseline_kernel(dtype=T.float32):
+def exact_small_2d_fallback_baseline_kernel(dtype=T.float32, domain=(4, 4), tile_size=None):
     matrix_shape = (64, 64)
     vector_shape = (500,)
     matrix_layout = make_zz_layout(matrix_shape, [0, 1], (32, 32))
@@ -176,14 +177,14 @@ def exact_small_2d_fallback_baseline_kernel(dtype=T.float32):
 
             T.fill(A_shared, 1)
             T.fill(B_shared, 2)
-            for i, j in T.Tiles([4, 4], parallel=True):
+            for i, j in T.Tiles(domain, parallel=True, tile_size=tile_size):
                 A_shared[i, j] = A_shared[i, j] * B_shared[i]
 
     return main
 
 
 @target("Sunmmio")
-def cross_carrier_rank1_kernel(dtype=T.float32):
+def cross_carrier_rank1_kernel(dtype=T.float32, tile_size=None):
     layout = make_aligned_row_major((64,), dtype, align_bytes=64)
 
     @T.prim_func
@@ -194,7 +195,7 @@ def cross_carrier_rank1_kernel(dtype=T.float32):
             T.annotate_layout({src: layout, dst: layout})
 
             for segment in T.serial(4):
-                for lane in T.Tiles([14], parallel=True):
+                for lane in T.Tiles([14], parallel=True, tile_size=tile_size):
                     dst[segment * 14 + lane] = src[segment * 14 + lane]
 
     return main
@@ -364,7 +365,7 @@ def test_packed_2d_to_1d_falls_back_to_rank1_carriers(tmp_path):
 
 def test_mixed_rank_unit_side_load_broadcasts_rank1_tile(tmp_path):
     src = validate_sunmmio_codegen_with_npuir_opt(
-        mixed_rank_unit_side_load_kernel(),
+        mixed_rank_unit_side_load_kernel(tile_size=(64, 128)),
         tmp_path,
         mlir_filename="mixed_rank_unit_side_load_suvm.mlir",
         expected_tokens=("!suvm.tile<64x128xf32>", "!suvm.tile_view<64xf32>", "suvm.tile.unsqueeze"),
@@ -374,17 +375,53 @@ def test_mixed_rank_unit_side_load_broadcasts_rank1_tile(tmp_path):
     assert "suvm.tile.pick" not in src
 
 
-def test_exact_small_2d_fallback_uses_register_carrier(tmp_path):
+def test_register_sized_mixed_rank_side_load_slices_aligned_carrier(tmp_path):
     src = validate_sunmmio_codegen_with_npuir_opt(
-        exact_small_2d_fallback_baseline_kernel(),
+        mixed_rank_unit_side_load_kernel(),
         tmp_path,
-        mlir_filename="exact_small_2d_fallback_baseline_suvm.mlir",
-        expected_tokens=("!suvm.tile_view<4x32xf32>", "suvm.tile.extract_slice", "suvm.tile.mulf"),
+        mlir_filename="mixed_rank_register_side_load_suvm.mlir",
+        expected_tokens=("!suvm.tile<2x128xf32>", "!suvm.tile_view<16xf32>", "suvm.tile.extract_slice", "suvm.tile.unsqueeze"),
         opt_args=RAW_MLIR_OPT_ARGS,
     )
     assert "suvm.tile.pick" not in src
-    assert "suvm.tile.set" not in src
+
+
+@pytest.mark.parametrize("dtype", [T.float32, T.bfloat16])
+def test_replay_small_2d_tile_size(dtype, tmp_path):
+    def compile_tile(tile_size):
+        return validate_sunmmio_codegen_with_npuir_opt(
+            exact_small_2d_fallback_baseline_kernel(dtype, tile_size=tile_size),
+            tmp_path,
+            mlir_filename=f"small_2d_{dtype}_{'explicit' if tile_size else 'auto'}.mlir",
+            opt_args=STRICT_MLIR_OPT_ARGS,
+        )
+
+    src = compile_tile(None)
+    assert compile_tile((4, 4)) == src
+    assert ("!suvm.tile_view<4x32xf32>" if dtype == T.float32 else "!suvm.tile_view<8x32xbf16>") in src
+    assert "suvm.tile.extract_slice" in src and "suvm.tile.insert_slice" in src
+    assert "suvm.tile.mulf" in src
+    assert "suvm.tile.pick" not in src and "suvm.tile.set" not in src
+
+
+@pytest.mark.parametrize(("domain", "size"), [((8, 8), (4, 4)), ((7, 64), (4, 32))])
+def test_small_2d_tiles_cover_multiple_iterations(domain, size, tmp_path):
+    # A narrow slice can repeat within a carrier. A full-width tile also
+    # supports a partial row at the end of the outer loop.
+    src = validate_sunmmio_codegen_with_npuir_opt(
+        exact_small_2d_fallback_baseline_kernel(T.bfloat16, domain, size),
+        tmp_path,
+        mlir_filename="small_2d_repeated.mlir",
+        opt_args=STRICT_MLIR_OPT_ARGS,
+    )
+    assert f"!suvm.tile<4x{size[1]}xbf16>" in src
     assert "suvm.tile.insert_slice" in src
+
+
+def test_small_2d_slice_rejects_partial_rectangle():
+    kernel = exact_small_2d_fallback_baseline_kernel(T.bfloat16, (55, 55), (4, 4))
+    with pytest.raises(tvm.error.InternalError, match="Cannot realize T.Tiles tile_size"):
+        lower_sunmmio_kernel_to_device_tir(kernel)
 
 
 @pytest.mark.parametrize(
@@ -394,9 +431,10 @@ def test_exact_small_2d_fallback_uses_register_carrier(tmp_path):
         (T.float32, 16, 32, "f32"),
     ],
 )
-def test_cross_carrier_rank1_full_pipeline(dtype, carrier, wide, mlir_dtype, tmp_path):
+@pytest.mark.parametrize("tile_size", [None, (14,)])
+def test_cross_carrier_rank1_full_pipeline(dtype, carrier, wide, mlir_dtype, tile_size, tmp_path):
     src = validate_sunmmio_codegen_with_npuir_opt(
-        cross_carrier_rank1_kernel(dtype),
+        cross_carrier_rank1_kernel(dtype, tile_size),
         tmp_path,
         mlir_filename=f"rank1_cross_pipeline_{mlir_dtype}.mlir",
         expected_tokens=(
@@ -482,6 +520,96 @@ def test_independent_tile_rows_keep_scalar_sync_without_reuse(dtype, stride, acc
     assert body.count("suvm.sync") == 1
     assert body.index("suvm.tile.store") < body.index("suvm.sync vector,rsram")
     assert "suvm.sync" not in after.split("suvm.copy_async", 1)[0]
+
+
+@target("Sunmmio")
+def _matrix_bias(dtype, by_column, size=None, manual=None):
+    shape = (64, 64)
+    vector = (512 if dtype == T.bfloat16 else 256,)
+    p = T.placement.replicated()
+    zz = make_zz_layout(shape)
+
+    @T.prim_func
+    def main(
+        X: T.MeshTensor(shape, p, dtype, layout=zz),
+        V: T.MeshTensor(vector, p, dtype),
+        Y: T.MeshTensor(shape, p, dtype, layout=zz),
+    ):
+        with T.Kernel(T.mesh_ncores()):
+            x = T.alloc_shared(shape, dtype)
+            v = T.alloc_shared(vector, dtype)
+            y = T.alloc_shared(shape, dtype)
+            if manual is not None:
+                T.annotate_tileview({v: ([manual], [-1])})
+            T.copy(X, x)
+            T.copy(V, v)
+            for i, j in T.Tiles(shape, parallel=True, tile_size=size):
+                if by_column:
+                    y[i, j] = x[i, j] + v[j]
+                else:
+                    y[i, j] = x[i, j] + v[i]
+            T.copy(y, Y)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype,extent", [(T.bfloat16, 32), (T.float32, 32), (T.float32, 16)])
+def test_projected_manual_view_can_require_a_larger_matrix_tile(dtype, extent, tmp_path):
+    inferred = tilelang.lower(_matrix_bias(dtype, False, manual=extent), target="sunmmio").kernel_source
+    explicit = tilelang.lower(_matrix_bias(dtype, False, (extent, 32), extent), target="sunmmio").kernel_source
+    assert inferred == explicit
+    assert f"!suvm.tile<{extent}x32x" in inferred
+    validate_suvm_mlir_with_npuir_opt(inferred, tmp_path, opt_args=STRICT_MLIR_OPT_ARGS)
+    with pytest.raises(tvm.error.InternalError, match="Cannot realize T.Tiles tile_size"):
+        tilelang.lower(_matrix_bias(dtype, False, (8, 32), extent), target="sunmmio")
+
+
+def test_projected_column_view_keeps_default_budget():
+    src = tilelang.lower(_matrix_bias(T.float32, True, manual=32), target="sunmmio").kernel_source
+    assert "!suvm.tile<8x32xf32>" in src
+
+
+@pytest.mark.sunmmio_sunsim
+@pytest.mark.sunmmio_closed_runtime
+@pytest.mark.parametrize("dtype", [T.bfloat16, T.float32])
+@pytest.mark.parametrize("by_column", [False, True])
+def test_narrow_tile_broadcast_keeps_logical_row_pitch(tmp_path, dtype, by_column):
+    import numpy as np
+
+    sunsim = pytest.importorskip("sunsim")
+    dt = pytest.importorskip("ml_dtypes").bfloat16 if dtype == T.bfloat16 else np.float32
+    kernel = tilelang.compile(_matrix_bias(dtype, by_column, (4, 4)), target="sunmmio", execution_backend="sunmmio_sunsim")
+    x = (np.arange(4096).reshape(64, 64) % 91 - 45).astype(dt)
+    v = np.zeros(1024 // x.itemsize, dtype=dt)
+    v[:64] = np.arange(1, 65)
+    zz = sunsim.layout.blockwise(dims=(0, 1))
+    y = sunsim.Output(x.shape, dt, layout=zz)
+    result = kernel(sunsim.Input(x, layout=zz), sunsim.Input(v, layout=sunsim.layout.row_major()), y, working_dir=tmp_path, timeout=90)
+    assert result.exit_code == 0
+    bias = v[:64].astype(np.float32)
+    np.testing.assert_array_equal(np.asarray(y.data).astype(np.float32), x.astype(np.float32) + (bias if by_column else bias[:, None]))
+
+
+@pytest.mark.parametrize("width,columns", [(8, 64), (16, 64), (16, 55), (32, 64)])
+def test_swapped_rank_reduction_keeps_interior_loop(width, columns, tmp_path):
+    shape = (64, 64)
+    p = T.placement.replicated()
+    zz = make_zz_layout(shape)
+
+    @T.prim_func
+    def main(X: T.MeshTensor(shape, p, T.bfloat16, layout=zz), Y: T.MeshTensor(shape, p, T.bfloat16, layout=zz)):
+        with T.Kernel(T.mesh_ncores()):
+            a = T.alloc_shared(shape, T.bfloat16)
+            c = T.alloc_shared(shape, T.bfloat16)
+            T.copy(X, a)
+            T.clear(c)
+            for j, i in T.Tiles((columns, 64), parallel=True, tile_size=(width, 1)):
+                c[i, j] = a[i, j] + a[i, j]
+            T.copy(c, Y)
+
+    src = tilelang.lower(main, target="sunmmio").kernel_source
+    assert "suvm.tile.addf" in src
+    validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=STRICT_MLIR_OPT_ARGS)
 
 
 if __name__ == "__main__":

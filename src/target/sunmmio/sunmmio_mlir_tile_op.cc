@@ -4,6 +4,7 @@
 #include "sunmmio_mlir_expr.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
@@ -761,6 +762,29 @@ SunMMIOValue SunmmioMlirTileOp::TileSelect(const std::string &result_name,
                                            const SunMMIOValue &false_value,
                                            const SunMMIOType &result_type,
                                            DataType dtype) {
+  mlir::Type result_mlir_type = MapMlirType(ctx_, result_type);
+  mlir::Value mask_value = ctx_.LookupValue(mask, "missing_tile_select_mask");
+  mlir::Value true_mlir_value =
+      ctx_.LookupValue(true_value, "missing_tile_select_true");
+  mlir::Value false_mlir_value =
+      ctx_.LookupValue(false_value, "missing_tile_select_false");
+  if (!mlir::isa<mlir::suvm::TileType>(mask_value.getType())) {
+    ICHECK(!dtype.is_bool()) << "Mask tiles cannot be yielded from scf.if";
+    SunmmioMlirType type(ctx_);
+    auto loc = type.Loc();
+    auto if_op = mlir::scf::IfOp::create(
+        ctx_.builder, loc, mlir::TypeRange{result_mlir_type},
+        type.EnsureI1(mask_value), /*withElseRegion=*/true);
+    {
+      mlir::OpBuilder::InsertionGuard guard(ctx_.builder);
+      ctx_.builder.setInsertionPointToStart(if_op.thenBlock());
+      mlir::scf::YieldOp::create(ctx_.builder, loc, true_mlir_value);
+      ctx_.builder.setInsertionPointToStart(if_op.elseBlock());
+      mlir::scf::YieldOp::create(ctx_.builder, loc, false_mlir_value);
+    }
+    BindRequiredResult(ctx_, result_name, if_op.getResult(0), "scf.if");
+    return SunMMIOValue{dtype, result_name, result_type};
+  }
   if (dtype.is_float8_e4m3fn() || dtype.is_float8_e8m0fnu() ||
       dtype.is_float4_e2m1fn()) {
     // Pack integer lane masks into storage-word masks without converting
@@ -868,12 +892,6 @@ SunMMIOValue SunmmioMlirTileOp::TileSelect(const std::string &result_name,
     auto value = TileBitcast(name(), merged, flat_type, dtype);
     return reshape(value, result_type, result_name);
   }
-  mlir::Type result_mlir_type = MapMlirType(ctx_, result_type);
-  mlir::Value mask_value = ctx_.LookupValue(mask, "missing_tile_select_mask");
-  mlir::Value true_mlir_value =
-      ctx_.LookupValue(true_value, "missing_tile_select_true");
-  mlir::Value false_mlir_value =
-      ctx_.LookupValue(false_value, "missing_tile_select_false");
   mlir::Value select_value =
       mlir::suvm::TileSelectOp::create(ctx_.builder, MapMlirLoc(ctx_),
                                        result_mlir_type, mask_value,

@@ -52,16 +52,16 @@ def test_rounding_boundaries_and_operand_types(tmp_path, mode, monkeypatch):
         ("f32", "f32") if mode == "add_control" else (("bf16", "bf16") if mode in ("both_promoted", "bf16_product") else ("bf16", "f32"))
     )
     result = "bf16" if mode == "bf16_product" else "f32"
-    assert f": !suvm.tile<32x32x{operand_types[0]}>, !suvm.tile<32x32x{operand_types[1]}> -> !suvm.tile<32x32x{result}>" in operation
+    assert f": !suvm.tile<8x32x{operand_types[0]}>, !suvm.tile<8x32x{operand_types[1]}> -> !suvm.tile<8x32x{result}>" in operation
     if mode == "rounded_sum":
         (addition,) = [line for line in src.splitlines() if "suvm.tile.addf" in line]
-        assert addition.endswith("-> !suvm.tile<32x32xbf16>")
+        assert addition.endswith("-> !suvm.tile<8x32xbf16>")
     if mode == "narrow_before":
         # FP32 -> BF16 quantization remains before the mixed product.
-        assert "tile<32x32xf32> -> !suvm.tile<32x32xbf16>" in src
+        assert "tile<8x32xf32> -> !suvm.tile<8x32xbf16>" in src
     if mode == "bf16_product":
         # A BF16 product rounded before promotion is NOT an FP32 product.
-        assert "tile<32x32xbf16> -> !suvm.tile<32x32xf32>" in src
+        assert "tile<8x32xbf16> -> !suvm.tile<8x32xf32>" in src
 
 
 def test_mul_reuses_promotion_needed_by_add(tmp_path):

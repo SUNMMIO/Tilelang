@@ -20,6 +20,20 @@ beta software, minor releases may still contain explicitly documented compatibil
 - SunSim's `SymmetricTensorSpec.per_rank` supports different logical shapes across
   ranks when per-core capacities match and the device layouts map shared
   coordinates to the same offsets.
+- SunMMIO `T.Tiles` accepts an exact per-loop `tile_size` in logical axis order.
+  Omit it for automatic TileView inference. Incompatible sizes fail at compile
+  time. See the [tile tuning guide](docs/sunmmio/sunmmio_tilelang_user_guide.md#35-tile-loop).
+- The experimental SunMMIO option [`tl.sunmmio_delegate_tile_waits`](docs/sunmmio/sunmmio_tilelang_user_guide.md#experimental-tile-synchronization)
+  lets NPU-IR place eligible waits for ordinary tile accesses, including in
+  kernels with device library calls. It is off by default.
+- SunMMIO can reuse one static mesh barrier for proven uniform full-line communication.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#static-full-mesh-barriers).
+- SunMMIO can share a common barrier across compatible multicast transfers.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#shared-multicast-barriers).
+- SunMMIO can overlap independent BF16 transfers with a tensor operation on the opposite banks.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#overlapping-tc-and-paired-transfers).
+- SunMMIO can defer independent asynchronous waits past a local tile loop.
+  [Configuration and ablation](docs/sunmmio/sync_ablation/README.md#deferring-independent-waits-past-tile-loops).
 
 ### Changed
 
@@ -38,6 +52,13 @@ beta software, minor releases may still contain explicitly documented compatibil
   full single-participant gathers.
 - Two-pass BF16 GEMM keeps a hoisted activation gather outside dynamic
   loops and replays local copies from RSRAM.
+- SunMMIO narrow matrix tiles pack rows for broadcasts in either direction.
+  Rank-reduced loops retain their vector axis after a logical axis swap.
+- Automatic tile selection honors projected vector TileViews that require
+  a matrix tile larger than the default budget.
+- SunMMIO tile planning checks ZZ block boundaries for offset accesses.
+- GEMM initialization preserves the accumulator clear when a loop bound reads
+  mutable storage.
 
 ## [0.1.0] - 2026-09-04
 

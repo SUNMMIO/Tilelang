@@ -31,16 +31,17 @@ constexpr const char *tile_level_loop = "tile.loop_parallel";
 // iteration domain before legalization.
 constexpr const char *kTileDomain = "tile.domain";
 constexpr const char *kTileLoopStage = "tile.loop_stage";
-// Requests a backend unroll count for the outermost materialized loop of a
-// T.Tiles scope. The frontend restricts the supported tuning factors.
 constexpr const char *kSunmmioCarrierAccess = "sunmmio.carrier_access";
+// Requests unroll counts on materialized T.Tiles loops.
 constexpr const char *kTileLoopUnroll = "tile.loop_unroll";
+constexpr const char *kTileLoopUnrollAndJam = "tile.loop_unroll_and_jam";
 // A scalar T.Tiles fallback that codegen may group by physical tile.
 constexpr const char *kScalarTileReuse = "tile.scalar_reuse";
 
 // ---- these attrs will be added / normalized by legalize_tiles_loop pass ----
-// tile.tile_size stores the chosen execution tile shape on the scope root.
-// tile.tile_size[k] is the extent of execution axis k.
+// On an initial T.Tiles root, tile.tile_size optionally requests exact extents
+// in logical domain order. Legalization replaces it with the selected extents
+// in execution-axis order, dropping any serial dimensions.
 constexpr const char *tile_tile_size = "tile.tile_size";
 // Explicit execution-axis mapping for a planned T.Tiles scope:
 //   tile.execution_domain_axes[k] gives the logical domain axis bound to
