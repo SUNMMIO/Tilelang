@@ -36,6 +36,8 @@ TIR_DEFINE_DIST_BUILTIN(dist_signal_group_decl, "tl.dist_signal_group_decl",
                         "dist_signal_group_decl", 4, kPure);
 TIR_DEFINE_DIST_BUILTIN(dist_signal_group, "tl.dist_signal_group",
                         "dist_signal_group", 4, kPure);
+TIR_DEFINE_DIST_BUILTIN(dist_no_signal, "tl.dist_no_signal", "dist_no_signal",
+                        0, kPure);
 TIR_DEFINE_DIST_BUILTIN(dist_signal_ref, "tl.dist_signal_ref",
                         "dist_signal_ref", 2, kPure);
 TIR_DEFINE_DIST_BUILTIN(dist_signal_route, "tl.dist_signal_route",
@@ -60,7 +62,7 @@ TIR_DEFINE_DIST_BUILTIN(dist_signal_put, "tl.dist_signal_put",
                         "dist_signal_put", 3, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_signal_put_, "tl.dist_signal_put_",
                         "dist_signal_put_", 4, kOpaque);
-TIR_DEFINE_DIST_BUILTIN(dist_put_, "tl.dist_put_", "dist_put_", 6, kOpaque);
+TIR_DEFINE_DIST_BUILTIN(dist_put_, "tl.dist_put_", "dist_put_", -1, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_wait_signal, "tl.dist_wait_signal",
                         "dist_wait_signal", 1, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_wait_signal_delta, "tl.dist_wait_signal_delta",
@@ -211,11 +213,12 @@ TileOperator DistPutOpNode::Clone() const {
 
 LayoutMap DistPutOpNode::InferLayout(const LayoutInferArgs &T,
                                      InferLevel level) const {
+  const char *name = DistPutName(signal);
   ICHECK(TargetIsSunmmio(T.target))
-      << "T.dist.put is currently supported only on the Sunmmio target";
-  ValidateDistTransfer(src, dst, "T.dist.put");
+      << name << " is currently supported only on the Sunmmio target";
+  ValidateDistTransfer(src, dst, name);
   ICHECK(src->dtype == dst->dtype)
-      << "T.dist.put source and destination dtypes must match";
+      << name << " source and destination dtypes must match";
   return InferMatchingLayouts(T, src, src_range, dst, dst_range, level);
 }
 
@@ -260,9 +263,11 @@ LayoutMap DistPeerPutOpNode::InferLayout(const LayoutInferArgs &T,
                                          InferLevel level) const {
   ICHECK(TargetIsSunmmio(T.target))
       << "Physical T.dist peer put only supports the Sunmmio target";
-  ValidateDistTransfer(src, dst, "T.dist.peer_put");
+  const char *name =
+      IsDistNoSignal(signal) ? "T.dist.put_data" : "T.dist.peer_put";
+  ValidateDistTransfer(src, dst, name);
   ICHECK(src->dtype == dst->dtype)
-      << "T.dist.peer_put source and destination dtypes must match";
+      << name << " source and destination dtypes must match";
   return InferMatchingLayouts(T, src, src_range, dst, dst_range, level);
 }
 
@@ -313,7 +318,9 @@ LayoutMap DistRoutedPeerPutOpNode::InferLayout(const LayoutInferArgs &T,
   ICHECK(TargetIsSunmmio(T.target));
   LayoutMap result;
   for (size_t index = 0; index < src.size(); ++index) {
-    ValidateDistTransfer(src[index], dst[index], "T.dist.routed_peer_put");
+    ValidateDistTransfer(src[index], dst[index],
+                         IsDistNoSignal(signal) ? "T.dist.put_data"
+                                                : "T.dist.routed_peer_put");
     ICHECK(src[index]->dtype == dst[index]->dtype);
     LayoutMap inferred = InferMatchingLayouts(
         T, src[index], src_ranges[index], dst[index], dst_ranges[index], level);

@@ -509,6 +509,148 @@ private:
       varying_;
 };
 
+// Lower bound only: a region may split into more tasks in NPU-IR. The A4E
+// SuComm task pool (sucomm/device.h) has 512 slots, one held by batch_begin.
+class StaticBatchCapacity final : public StmtVisitor {
+public:
+  static void Check(const Stmt &stmt) {
+    StaticBatchCapacity counts;
+    counts(stmt);
+    ICHECK_LE(counts.peak_, kMaxTasks)
+        << "T.dist batch requires at least " << counts.peak_
+        << " transfer/signal tasks, exceeding the SuComm limit of " << kMaxTasks
+        << " per core. Reduce the number of tasks between submissions.";
+  }
+
+private:
+  static constexpr int64_t kMaxTasks = 512 - 1;
+
+  void Append(int64_t tasks) {
+    // Defer the diagnostic until mutually exclusive paths have been merged.
+    pending_ = std::min(pending_ + tasks, kMaxTasks + 1);
+    peak_ = std::max(peak_, pending_);
+  }
+
+  void Submit() {
+    if (prefix_ < 0)
+      prefix_ = pending_;
+    pending_ = 0;
+  }
+
+  void VisitStmt_(const EvaluateNode *op) final {
+    const auto *call = op->value.as<CallNode>();
+    if (!call)
+      return;
+    if (call->op.same_as(dist_put_()))
+      Append(DistPutHasSignal(call) ? 2 : 1);
+    else if (call->op.same_as(dist_signal_put_()))
+      Append(1);
+    else if (call->op.same_as(dist_submit_()))
+      Submit();
+    else if (call->op.same_as(builtin::ret()) ||
+             call->op.same_as(builtin::break_loop()) ||
+             call->op.same_as(builtin::continue_loop()))
+      stopped_ = true;
+  }
+
+  void VisitStmt(const Stmt &stmt) final {
+    if (!stopped_)
+      StmtVisitor::VisitStmt(stmt);
+  }
+
+  void Guarded(const PrimExpr &condition, const Stmt &then_case,
+               const Optional<Stmt> &else_case = std::nullopt) {
+    if (const auto *value = as_const_int(condition)) {
+      if (*value)
+        VisitStmt(then_case);
+      else if (else_case)
+        VisitStmt(else_case.value());
+      return;
+    }
+
+    // Both arms start with the same queue. A missing else leaves it unchanged.
+    StaticBatchCapacity other = *this;
+    VisitStmt(then_case);
+    if (else_case)
+      other.VisitStmt(else_case.value());
+
+    // An arm that already overflowed cannot make the continuation safe
+    // by submitting its queue. Only the other arm can still succeed.
+    if (peak_ > kMaxTasks) {
+      *this = other;
+      return;
+    }
+    if (other.peak_ > kMaxTasks)
+      return;
+
+    // A path without a submit contributes its entire queue to the first
+    // batch. Keep the final queue separate so we never add across a submit.
+    if (prefix_ >= 0 || other.prefix_ >= 0)
+      prefix_ = std::min(prefix_ < 0 ? pending_ : prefix_,
+                         other.prefix_ < 0 ? other.pending_ : other.prefix_);
+    pending_ = std::min(pending_, other.pending_);
+    peak_ = std::min(peak_, other.peak_);
+    stopped_ |= other.stopped_;
+  }
+
+  void VisitStmt_(const IfThenElseNode *op) final {
+    Guarded(op->condition, op->then_case, op->else_case);
+  }
+
+  void VisitStmt_(const BlockRealizeNode *op) final {
+    Guarded(op->predicate, op->block);
+  }
+
+  // Unknown loops may run zero times. Only a possible submit or exit matters.
+  void OptionalLoop(const Stmt &stmt) {
+    StaticBatchCapacity body;
+    body(stmt);
+    if (body.prefix_ >= 0)
+      Submit();
+    stopped_ |= body.stopped_;
+  }
+
+  void VisitStmt_(const WhileNode *op) final { OptionalLoop(op->body); }
+
+  void VisitStmt_(const ForNode *op) final {
+    const auto *extent = as_const_int(op->extent);
+    if (extent && *extent <= 0)
+      return;
+    const auto *step = op->step ? as_const_int(op->step.value()) : nullptr;
+    if (!extent || (op->step && (!step || *step <= 0)) ||
+        (op->kind != ForKind::kSerial && op->kind != ForKind::kUnrolled)) {
+      OptionalLoop(op->body);
+      return;
+    }
+    int64_t trips = (*extent - 1) / (step ? *step : 1) + 1;
+    StaticBatchCapacity body;
+    body(op->body);
+    peak_ = std::max(peak_, body.peak_);
+    if (body.stopped_) {
+      stopped_ = true;
+      return;
+    }
+    if (body.prefix_ < 0) {
+      // Saturate before multiplying, including for nested int64 loops.
+      Append(body.pending_ * std::min(trips, kMaxTasks + 1));
+      return;
+    }
+    Append(body.prefix_);
+    Submit();
+    if (trips > 1) {
+      // The last partial batch carries into the next iteration.
+      Append(body.pending_ + body.prefix_);
+      Submit();
+    }
+    Append(body.pending_);
+  }
+
+  int64_t pending_{0};
+  int64_t prefix_{-1}; // Tasks before the first submit, or no submit yet.
+  int64_t peak_{0};    // Guaranteed maximum, saturated at the first overflow.
+  bool stopped_{false};
+};
+
 std::vector<LoopPhase> SenderLoopPhases(const ForNode *loop, int64_t trips) {
   const auto *seq = loop->body.as<SeqStmtNode>();
   if (!seq && !loop->body.as<IfThenElseNode>())
@@ -974,7 +1116,7 @@ private:
       return;
     }
     if (call->op.same_as(dist_put_())) {
-      ICHECK_EQ(call->args.size(), 6U);
+      CheckDistPutArgs(call);
       queued_sources_.try_emplace(call);
       queue_ = Queue::kNonempty;
       return;
@@ -2074,9 +2216,8 @@ private:
       return tvm::ffi::GetRef<Stmt>(evaluate_node);
     }
     if (call->op.same_as(dist_put_())) {
-      ICHECK_EQ(call->args.size(), 6U)
-          << "tl.dist_put_ must have its stable peer signature before "
-             "LowerDistSync";
+      if (!DistPutHasSignal(call))
+        return tvm::ffi::GetRef<Stmt>(evaluate_node);
       const DistSignalKindInfo &kind =
           RequireDistSignalKindInfo(call->args[3], "signal kind");
       if (kind.update_mode == DistSignalUpdateMode::kIncrement) {
@@ -2340,6 +2481,7 @@ PrimFunc Run(PrimFunc func) {
     return func;
   }
   func.CopyOnWrite()->body = DistCallNormalizer()(func->body);
+  StaticBatchCapacity::Check(func->body);
   DistQueueValidator::Result queue = DistQueueValidator::Validate(func);
   // Inject at the recorded nodes before signal lowering rebuilds the tree.
   if (!queue.returns_needing_wait.empty() ||

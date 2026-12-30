@@ -80,6 +80,8 @@ private:
 
   bool ShouldInferExpected(const CallNode *call) const {
     PrimExpr signal = PeerSignal(call);
+    if (IsDistNoSignal(signal))
+      return false;
     if (const auto *owner = signal.as<VarNode>()) {
       auto plan = signal_kinds_.find(owner);
       ICHECK(plan != signal_kinds_.end());
@@ -1345,6 +1347,20 @@ private:
     return AllocateSignalState({expected, generation}, std::move(body));
   }
 
+  // Keep the same payload prefix for direct and staged cross-row puts.
+  // Only notifications carry state or a signal-specific predicate.
+  PrimExpr AppendPutSignal(Array<PrimExpr> *args, const PrimExpr &signal,
+                           const PrimExpr &dst_row) {
+    if (IsDistNoSignal(signal))
+      return const_true();
+    SignalSelection selection =
+        ResolveSignalSelection(signal, (*args)[2], dst_row);
+    args->push_back(selection.kind);
+    args->push_back(selection.index);
+    args->push_back(selection.generation);
+    return selection.predicate;
+  }
+
   PrimExpr VisitExpr_(const CallNode *call_node) final {
     PrimExpr rewritten = StmtExprMutator::VisitExpr_(call_node);
     const auto *call = rewritten.as<CallNode>();
@@ -1357,10 +1373,8 @@ private:
       ICHECK_EQ(call->args.size(), 5U);
       PrimExpr dst_row =
           floordiv(call->args[4], IntImm(DataType::Int(32), mesh_ncols_));
-      SignalSelection signal =
-          ResolveSignalSelection(call->args[3], call->args[2], dst_row);
-      Array<PrimExpr> args{call->args[0], call->args[1], call->args[2],
-                           signal.kind,   signal.index,  signal.generation};
+      Array<PrimExpr> args{call->args[0], call->args[1], call->args[2]};
+      AppendPutSignal(&args, call->args[3], dst_row);
       return Call(call->dtype, dist_put_(), args, call->annotations,
                   call->span);
     }
@@ -1528,17 +1542,12 @@ private:
     Array<Stmt> sends;
     for (size_t index = 0; index < routes.size(); ++index) {
       const PeerRouteEntry &route = routes[index];
-      SignalSelection signal =
-          ResolveSignalSelection(call->args[1], route.dst_rank, route.peer_row);
-      Array<PrimExpr> args{call->args[3 + index * 2],
-                           call->args[4 + index * 2],
-                           route.dst_rank,
-                           signal.kind,
-                           signal.index,
-                           signal.generation};
+      Array<PrimExpr> args{call->args[3 + index * 2], call->args[4 + index * 2],
+                           route.dst_rank};
+      PrimExpr active = AppendPutSignal(&args, call->args[1], route.peer_row);
       Stmt send = Evaluate(Call(DataType::Handle(), dist_put_(), args));
-      sends.push_back(IfThenElse(
-          And(current_row == route.peer_row, signal.predicate), send));
+      sends.push_back(
+          IfThenElse(And(current_row == route.peer_row, active), send));
     }
     return SeqStmt::Flatten(sends);
   }
@@ -1818,7 +1827,7 @@ private:
     layouts_ = std::move(saved);
   }
 
-  void Validate(const PrimExpr &expr, const char *operand) {
+  void Validate(const PrimExpr &expr, const char *name, const char *operand) {
     BufferRegion region = NormalizeToBufferRegion(expr);
     Optional<Layout> layout;
     for (const auto &[buffer, candidate] : layouts_) {
@@ -1829,11 +1838,11 @@ private:
           break;
       }
     }
-    ICHECK(layout) << "T.dist.put " << operand << " buffer "
+    ICHECK(layout) << name << " " << operand << " buffer "
                    << region->buffer->name << " requires layout metadata";
     const auto *cute = layout.value().as<CuteLayoutNode>();
-    ICHECK(cute) << "T.dist.put " << operand << " buffer "
-                 << region->buffer->name << " requires a Sunmmio CuteLayout";
+    ICHECK(cute) << name << " " << operand << " buffer " << region->buffer->name
+                 << " requires a Sunmmio CuteLayout";
     auto covered = cute->GetCoveredShape();
     bool has_nonunit = false;
     for (const Range &range : region->region) {
@@ -1850,7 +1859,7 @@ private:
       if (!l || !t)
         continue;
       ICHECK(t->value > 0 && l->value % t->value == 0)
-          << "T.dist.put " << operand << " tile extent " << size
+          << name << " " << operand << " tile extent " << size
           << " at dimension " << dim << " of buffer " << region->buffer->name
           << " must divide layout covered extent " << extent
           << "; dist does not support a partial last tile";
@@ -1859,8 +1868,10 @@ private:
 
   void VisitExpr_(const CallNode *op) final {
     if (op->op.same_as(dist_put_())) {
-      Validate(op->args[0], "src");
-      Validate(op->args[1], "dst");
+      const char *name =
+          DistPutHasSignal(op) ? "T.dist.put" : "T.dist.put_data";
+      Validate(op->args[0], name, "src");
+      Validate(op->args[1], name, "dst");
     }
     StmtExprVisitor::VisitExpr_(op);
   }

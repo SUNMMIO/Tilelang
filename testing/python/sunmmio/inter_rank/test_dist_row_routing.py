@@ -13,6 +13,42 @@ from testing.python.sunmmio.inter_rank.tir_test_utils import (
 
 
 @tilelang.jit(target="sunmmio")
+def guarded_data_kernel(guard, cross_row=True, world_size: int = 2):
+    placement = T.placement.replicated()
+
+    @T.prim_func
+    def main(src: T.MeshTensor((256,), placement, T.int32), dst: T.MeshTensor((256,), placement, T.int32), rank: T.dist.RankId):
+        with T.Kernel() as core:
+            mask = T.alloc_shared((256,), T.int32)
+            T.copy(src, mask)
+            peer = (rank + 1) % world_size
+            row = core // T.mesh_ncols()
+            target = (row + 1) % T.mesh_nrows() if cross_row else row
+            if guard == "let":
+                with T.LetStmt(mask[0]) as value:
+                    if value > 0:
+                        T.dist.put_data(src, dst, peer, dst_row=target, submit=True)
+            elif guard == "snapshot":
+                saved = mask[0]
+                mask[0] = 0
+                if saved > 0:
+                    T.dist.put_data(src, dst, peer, dst_row=target, submit=True)
+            elif guard == "load":
+                if mask[0] > 0:
+                    T.dist.put_data(src, dst, peer, dst_row=target, submit=True)
+            elif guard == "row":
+                if row == 0:
+                    T.dist.put_data(src, dst, peer, dst_row=target, submit=True)
+            elif guard == "rank":
+                if rank == 0:
+                    T.dist.put_data(src, dst, peer, dst_row=target, submit=True)
+            elif guard == "column" and core % T.mesh_ncols() == 0:
+                T.dist.put_data(src, dst, peer, dst_row=target, submit=True)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio")
 def row_shift_kernel_factory(world_size: int = 1):
     @T.prim_func
     def main(rank_id: T.dist.RankId):
@@ -551,6 +587,31 @@ def test_row_shift_expands_local_forwarding_and_peer_puts():
     assert device_script.count("T.dist_put_(") == 4
     assert "T.wait_token(" not in device_script
     assert "T.sync_token_id(" not in device_script
+
+
+@pytest.mark.parametrize("guard", ["load", "let", "snapshot", "row"])
+def test_cross_row_data_requires_uniform_participation(guard):
+    func = guarded_data_kernel.get_tir(guard=guard, world_size=2)
+    with pytest.raises(tvm.error.InternalError, match=r"T.dist.put_data.*uniform across rows"):
+        lower_to_device_tir(func)
+
+
+@pytest.mark.parametrize("guard", ["rank", "column"])
+def test_cross_row_data_accepts_column_uniform_participation(guard):
+    result = lower_to_device_tir(guarded_data_kernel.get_tir(guard=guard, world_size=2))
+    names = collect_op_names(result.device_mod)
+    assert "tl.broadcast_" in names and "tl.dist_put_" in names
+
+
+@pytest.mark.parametrize("guard", ["load", "let", "snapshot", "row"])
+def test_direct_peer_data_accepts_private_predicates(guard):
+    result = lower_to_device_tir(
+        guarded_data_kernel.get_tir(guard=guard, cross_row=False, world_size=2), capture_passes="tl.LowerDistCommunication"
+    )
+    names = collect_op_names(result.device_mod)
+    assert names.count("tl.dist_put_") == 1
+    assert "tl.broadcast_" not in names and "tl.dist_signal_put_" not in names
+    assert "tl.dist_expect_" not in collect_op_names(result.pass_snapshot("tl.LowerDistCommunication").mod)
 
 
 def test_fixed_destination_row_rejects_source_row_dependent_offset():

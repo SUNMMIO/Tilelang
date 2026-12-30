@@ -15,6 +15,8 @@ TVM_DLL const Op &dist_signal_decl();
 TVM_DLL const Op &dist_signal();
 TVM_DLL const Op &dist_signal_group_decl();
 TVM_DLL const Op &dist_signal_group();
+// Explicit absence of a notification on a logical or routed data transfer.
+TVM_DLL const Op &dist_no_signal();
 TVM_DLL const Op &dist_signal_ref();
 TVM_DLL const Op &dist_signal_route();
 // Local ROW AllToAllV carries two payload enables instead of a remote signal.
@@ -28,6 +30,7 @@ TVM_DLL const Op &dist_submit();
 TVM_DLL const Op &dist_submit_();
 TVM_DLL const Op &dist_signal_put();
 TVM_DLL const Op &dist_signal_put_();
+// Lowered payload: src, dst, peer, optionally followed by kind, index, value.
 TVM_DLL const Op &dist_put_();
 TVM_DLL const Op &dist_wait_signal();
 TVM_DLL const Op &dist_wait_signal_delta();
@@ -50,6 +53,26 @@ TVM_DLL const Op &dist_peer_route();
 TVM_DLL const Op &dist_peer_route_table();
 TVM_DLL const Op &dist_rank_routed_put();
 TVM_DLL const Op &dist_routed_put();
+
+inline bool IsDistNoSignal(const PrimExpr &expr) {
+  const auto *call = expr.as<tir::CallNode>();
+  return call && call->op.same_as(dist_no_signal());
+}
+
+inline const char *DistPutName(const PrimExpr &signal) {
+  return IsDistNoSignal(signal) ? "T.dist.put_data" : "T.dist.put";
+}
+
+inline void CheckDistPutArgs(const tir::CallNode *call) {
+  ICHECK(call->op.same_as(dist_put_()));
+  ICHECK(call->args.size() == 3U || call->args.size() == 6U)
+      << "tl.dist_put_ expects src, dst, peer and an optional signal triple";
+}
+
+inline bool DistPutHasSignal(const tir::CallNode *call) {
+  CheckDistPutArgs(call);
+  return call->args.size() == 6U;
+}
 
 class DistPutOpNode : public TileOperatorNode {
 public:

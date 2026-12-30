@@ -142,12 +142,39 @@ ROW 域 `all_to_allv` 要求同列每条有向边的计数配对。发送核按�
 正计数搬运整槽，零计数保留目标原值。同 Rank 跨行传输只按计数选择数据收发，整列仍须按相同顺序执行屏障。只有活跃的远端来源进入完成集合。
 [收发掩码与外层分支测试](test_dist_collective_alltoallv.py) · [两轮槽位复用数值测试](../jit/test_row_alltoallv.py)
 
-发送侧用 `T.dist.submit()` 提交队列，或在空队列上用 `T.dist.put(..., submit=True)` 提交单次发送。
-从 `T.dist.put()` 入队到提交前，必须保留发送源数据。若写入可能覆盖尚未提交的发送源，编译器会拒绝该操作。
+### 纯数据写入与批次通知
+
+`T.dist.put(src, dst, peer, signal=ready)` 同时发送数据和通知。`T.dist.put_data(src, dst, peer, *, dst_row=None, submit=False)` 只传输数据，不分配信号，也不增加接收端的预期计数。两者遵循相同的区域、行路由和源缓冲区复用规则。
+同行直达的 `put_data` 可以由每核的局部条件控制，例如只让第 0 行或掩码非零的核发送。跨行转发要执行列内屏障，同一列的各行必须按相同顺序参与。可用 Rank 或列号控制跨行转发。将每核读取绑定到局部变量或保存快照不会消除这一限制。
+[行路由检查](test_dist_row_routing.py) · [循环和批次测试](../codegen/test_dist_batch_opt_validate.py)
+
+在同一发送核向同一远端 Rank 的同行同列核写入多段数据时，可以在同一批次的末尾用一次 `put_signal` 通知接收方。以下示例假设各 Rank 组成环，`src` 和 `dst` 为每核至少 512 个 int32 元素的 DRAM 区域。
+
+```python
+peer = (rank_id + 1) % world_size
+ready = T.dist.signal(kind=T.dist.SignalKind.DRAM_FLAGREG_INC)
+T.dist.put_data(src[:256], dst[:256], peer)
+T.dist.put_data(src[256:512], dst[256:512], peer)
+T.dist.put_signal(ready, peer)
+T.dist.submit()
+T.dist.wait_signal(ready)
+```
+
+`put_signal` 没有 `dst_row` 参数。跨行写入不能直接套用上面的通知方式，可用带 `signal` 的 `put` 将通知路由到对应的接收行。
+提交不保证接收端可以读取数据，纯数据写入需要由调用方安排接收端同步。即使没有信号，远端写入仍需要 SuComm。在 SunSim 中，远端 DRAM 目标须通过 `SymmetricMemory.create` 分配。
+[单批多段写入测试](../codegen/test_dist_basic_opt_validate.py) · [双 Rank 数值与缓存测试](../jit/test_multi_chip.py)
+
+**已知限制**　当前 SuComm 每核有 512 个任务槽，每个打开的批次占用一个管理槽，每段物理传输和每次通知各占一个槽。多个批次共享任务池，非连续写入也可能拆成多段。超限时 gem5 可能返回成功但没有写入数据。请按物理分段核算，避免在单次提交前累积过多任务。
+编译器在 `LowerDistSync` 中按逻辑任务数检查下界。单批确定需要超过 511 个任务时会报错，动态发送次数和额外物理分段仍需调用方核算。
+
+### 提交与发送源保护
+
+发送侧用 `T.dist.submit()` 提交队列。队列为空时，也可以用 `T.dist.put(..., submit=True)` 或 `T.dist.put_data(..., submit=True)` 提交单次发送。
+从 `put` 或 `put_data` 入队到提交前，必须保留发送源数据。若写入可能覆盖尚未提交的发送源，编译器会拒绝该操作。
 在 SuComm Direct 模式下，同一计算核最多有一个发送批次在途。提交非空批次时，SuComm 会等待上一批完成。空提交不改变在途状态。
 若编译器无法确定本次提交是否为空，会合并新旧两批的候选发送源。在写入可能覆盖候选源或源缓冲区即将释放时，编译器插入发送完成等待。
 一次等待会清空全部在途候选源，尚未提交的队列不受影响。核退出前仍会等待未完成的发送。
-接收侧在读取目标缓冲区前使用 `T.dist.wait_signal()`。
+使用信号通知时，接收侧在读取目标缓冲区前调用 `T.dist.wait_signal()`。
 GEMM 的 `write_final_out` 决定可能覆盖的缓冲区。恒真时写 final_out，恒假时写累加器，动态选择时保护两个候选目标。cumsum 和 pack 的原地或显式输出也受同一规则约束。
 [提交与发送源保护测试](test_dist_submit.py) · [GEMM 输出和提交顺序](../codegen/test_dist_batch_opt_validate.py) · [静态信号成员别名](test_dist_manual_expect.py)
 

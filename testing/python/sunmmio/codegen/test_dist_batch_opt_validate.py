@@ -25,6 +25,32 @@ os.environ.setdefault("SUNMMIO_TEST_LOG_IR", "0")
 
 
 @tilelang.jit(target="sunmmio")
+def guarded_put_data_loop(mode: str, world_size: int = 1):
+    placement = T.placement.replicated()
+
+    @T.prim_func
+    def main(src: T.MeshTensor((32,), placement, T.int32), dst: T.MeshTensor((32,), placement, T.int32), rank_id: T.dist.RankId):
+        with T.Kernel():
+            peer = (rank_id + 1) % world_size
+            if mode == "mixed":
+                ready = T.dist.signal()
+            for i in T.serial(4):
+                if i % 2 == 0:
+                    target = (rank_id + i + 1) % world_size if mode == "varying" else peer
+                    T.dist.put_data(src, dst, target)
+                    if mode == "mixed":
+                        T.dist.put_signal(ready, peer)
+                    T.dist.submit()
+                # The endpoint is invalid, but the loop never reaches it.
+                if mode == "unreachable" and i == 4:
+                    T.dist.put_data(src, dst, rank_id + world_size, submit=True)
+            if mode == "mixed":
+                T.dist.wait_signal(ready)
+
+    return main
+
+
+@tilelang.jit(target="sunmmio")
 def batch_kernel(mode="conditional_append", rounds=3, dynamic=False, literal=None, world_size: int = 1):
     shape = (128,)
 
@@ -101,6 +127,12 @@ def batch_kernel(mode="conditional_append", rounds=3, dynamic=False, literal=Non
                     for _inner in T.serial(2):
                         T.dist.submit()
                         T.dist.put_signal(ready, peer)
+                T.dist.submit()
+            if mode == "data_conditional_submit":
+                T.dist.put_data(A[0:32], B[0:32], peer)
+                if condition:
+                    T.dist.submit()
+                T.dist.put(A[32:64], B[32:64], peer, signal=ready)
                 T.dist.submit()
             if mode == "conditional_submit":
                 T.dist.put(A[0:32], B[0:32], peer, signal=ready)
@@ -440,6 +472,17 @@ def generate(factory, tmp_path, **kwargs):
     return result, source
 
 
+@pytest.mark.parametrize("mode", ["fixed", "varying", "mixed", "unreachable"])
+def test_guarded_put_data_loop_keeps_runtime_branch_and_peer(tmp_path, mode):
+    result, source = generate(guarded_put_data_loop, tmp_path, mode=mode)
+    batches, events = _trace_reconstructed_source(result, source, rank_id=0)
+    peers = [1, 3] if mode == "varying" else [1, 1]
+    assert [[item[:2] for item in batch] for batch in batches] == [
+        [("data", peer), ("signal", peer)] if mode == "mixed" else [("data", peer)] for peer in peers
+    ]
+    assert [event for event in events if event[0] == "wait"] == ([("wait", 2)] if mode == "mixed" else [])
+
+
 @pytest.mark.parametrize("mode", ["branch_local", "for_local", "conditional_for_local", "while_local"])
 def test_init_wait_precedes_outermost_communication_scope(tmp_path, mode):
     _, source = generate(batch_kernel, tmp_path, mode=mode, dynamic=True)
@@ -541,6 +584,15 @@ def test_constant_branch_extremes_keep_only_executed_sends(tmp_path, literal):
     _, source = generate(batch_kernel, tmp_path, literal=literal)
     assert source.count("suvm.dist.batch_put") == int(literal)
     assert source.count("suvm.dist.batch_signal") == int(literal)
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_put_data_reconstruction_preserves_notification_count(tmp_path, early):
+    result, source = generate(batch_kernel, tmp_path, mode="data_conditional_submit")
+    batches, _ = _trace_reconstructed_source(result, source, rank_id=0, active=int(early), limit=1)
+    expected = [["data"], ["data", "signal"]] if early else [["data", "data", "signal"]]
+    assert [[item[0] for item in batch] for batch in batches] == expected
+    assert batches[-1][-1][3] == 1
 
 
 @pytest.mark.parametrize("mode", ["conditional_submit", "while_carried"])

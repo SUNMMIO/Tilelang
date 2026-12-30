@@ -54,7 +54,7 @@ def strip_casts(expr):
 
 
 def collect_dist_put_kinds(func_or_mod):
-    return [str(call.args[3].value) for call in collect_calls(func_or_mod, "tl.dist_put_")]
+    return [None if len(call.args) == 3 else str(call.args[3].value) for call in collect_calls(func_or_mod, "tl.dist_put_")]
 
 
 def signal_counts(func):

@@ -499,7 +499,7 @@ private:
   struct DistCapture {
     SunMMIOValue valid;
     SunMMIOValue peer;
-    SunMMIOValue index;
+    std::optional<SunMMIOValue> index;
     std::optional<SunMMIOValue> generation;
     std::optional<tir::BufferRegion> src;
     std::optional<tir::BufferRegion> dst;
