@@ -106,6 +106,11 @@ private:
       }
       auto ping_pong_it = alloc_ping_pong_map_.find(buffer->data);
       if (ping_pong_it != alloc_ping_pong_map_.end()) {
+        ICHECK(buffer.scope() == "shared.asram" ||
+               buffer.scope() == "shared.wsram")
+            << "`" << tl::attr::kSunmmioAllocPingPong
+            << "` only supports ASRAM/WSRAM allocations, but buffer `"
+            << buffer->name << "` has scope `" << buffer.scope() << "`";
         allocate_annotations.Set(tl::attr::kSunmmioAllocPingPong,
                                  (*ping_pong_it).second);
       }
@@ -280,6 +285,24 @@ private:
             << "` to be Map<Var, Integer>, but got " << kv.second.GetTypeKey();
         for (const auto &pair : roles.value()) {
           reduce_register_temp_role_map_.Set(pair.first, pair.second);
+        }
+      } else if (key == tl::attr::kSunmmioAllocPingPong) {
+        ICHECK(is_block)
+            << "`" << tl::attr::kSunmmioAllocPingPong
+            << "` is only supported as a per-buffer block annotation";
+        auto banks = kv.second.try_cast<Map<Var, String>>();
+        ICHECK(banks.has_value())
+            << "Expected `" << tl::attr::kSunmmioAllocPingPong
+            << "` to be Map<Var, String>, but got " << kv.second.GetTypeKey();
+        for (const auto &pair : banks.value()) {
+          ICHECK(pair.second == "ping" || pair.second == "pong")
+              << "Invalid SunMMIO SRAM bank `" << pair.second << "`";
+          auto existing = alloc_ping_pong_map_.find(pair.first);
+          ICHECK(existing == alloc_ping_pong_map_.end() ||
+                 (*existing).second == pair.second)
+              << "Conflicting SunMMIO SRAM banks for allocation `"
+              << pair.first->name_hint << "`";
+          alloc_ping_pong_map_.Set(pair.first, pair.second);
         }
       } else if (!is_block) {
         // the loop annotation is preserved
