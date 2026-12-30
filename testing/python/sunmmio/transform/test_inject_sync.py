@@ -1610,6 +1610,24 @@ def test_independent_control_flow_preserves_incoming_link(control_kind):
     assert broadcast < control < sync < dma
 
 
+@pytest.mark.parametrize("offset", [0, 1024])
+def test_shifted_multicast_read_before_rsram_refill(offset):
+    # Disjoint slices of the same RSRAM allocation. A nonzero source shift
+    # creates a separate SUVM coordinate base and requires an explicit wait.
+    def body(src, dst):
+        return [
+            _broadcast_regions(_region_slice(src, 1, 8, 8), _region_slice(dst, 2, 8, 8), direction=1, src_offset_byte=offset),
+            _dma_regions(_region_slice(dst, 1, 0, 8), _region_slice(src, 2, 0, 8), unit="odma1"),
+        ]
+
+    # VLink uses ODMA0 and the local refill uses ODMA1. Only the shifted source needs a wait before refill.
+    result = _apply(tilelang.transform.ResolveSunmmioUnit()(_make_module(body)))
+    waits = _call_lines(result, "T.sunmmio_sync")
+    assert waits == ["T.sunmmio_sync(16)"]
+    script = result.script()
+    assert (script.index("T.sunmmio_sync(") < script.index("T.dma_copy")) == (offset != 0)
+
+
 def test_broadcast_link_sync_is_placed_before_dependent_consumer():
     mod = _apply(
         _make_module(

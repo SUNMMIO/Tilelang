@@ -164,20 +164,17 @@ PrimFunc RemoveUnusedSunmmioAllocationsFromFunc(PrimFunc func) {
     }
   }
 
-  if (auto ping_pong =
-          func->GetAttr<Map<Var, String>>(tl::attr::kSunmmioAllocPingPong)) {
-    Map<Var, String> filtered;
-    for (const auto &[var, bank] : ping_pong.value()) {
-      if (used_vars.count(var.get())) {
-        filtered.Set(var, bank);
+  for (const char *key :
+       {tl::attr::kSunmmioAllocPingPong, tl::attr::kSunmmioAllocReuseGroup}) {
+    if (auto metadata = func->GetAttr<Map<Var, String>>(key)) {
+      Map<Var, String> filtered;
+      for (const auto &[var, value] : metadata.value()) {
+        if (used_vars.count(var.get())) {
+          filtered.Set(var, value);
+        }
       }
-    }
-    if (filtered.empty()) {
-      func = WithoutAttr(std::move(func),
-                         ffi::String(tl::attr::kSunmmioAllocPingPong));
-    } else {
-      func =
-          WithAttr(std::move(func), tl::attr::kSunmmioAllocPingPong, filtered);
+      func = filtered.empty() ? WithoutAttr(std::move(func), ffi::String(key))
+                              : WithAttr(std::move(func), key, filtered);
     }
   }
   return func;

@@ -18,6 +18,13 @@ beta software, minor releases may still contain explicitly documented compatibil
   support for these operations. Device library linking and execution belong to
   the downstream integration; this change does not add runtime library packaging.
 
+### Fixed
+
+- SunMMIO SRAM reuse recognizes complete batched matrix transfers and
+  full single-participant gathers.
+- Two-pass BF16 GEMM keeps a hoisted activation gather outside dynamic
+  loops and replays local copies from RSRAM.
+
 ## [0.1.0] - 2026-09-04
 
 ### Highlights

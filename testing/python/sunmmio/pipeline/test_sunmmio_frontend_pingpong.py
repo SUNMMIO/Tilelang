@@ -43,7 +43,7 @@ def _mma(source, weight, accumulator, row):
     return tir.BlockRealize([], True, block)
 
 
-def _make_banked_pipeline(bank, *, trips=8, stages=2, post_read=False):
+def _make_banked_pipeline(bank, *, reuse_group=None, trips=8, stages=2, post_read=False):
     source = tir.decl_buffer((8, 16), "bfloat16", name="source")
     weight = tir.decl_buffer((16, 1), "bfloat16", name="weight", scope="shared.wsram")
     accumulator = tir.decl_buffer((8, 1), "float32", name="accumulator", scope="shared.rsram")
@@ -80,6 +80,9 @@ def _make_banked_pipeline(bank, *, trips=8, stages=2, post_read=False):
         body,
         annotations={"num_stages": tir.IntImm("int32", stages)},
     )
+    annotations = {"tl.sunmmio_alloc_ping_pong": {scratch.data: bank}}
+    if reuse_group is not None:
+        annotations["tl.sunmmio_alloc_reuse_group"] = {scratch.data: reuse_group}
     root = tir.Block(
         [],
         [],
@@ -87,7 +90,7 @@ def _make_banked_pipeline(bank, *, trips=8, stages=2, post_read=False):
         "root",
         tir.SeqStmt([loop, _mma(scratch, weight, accumulator, 7)]) if post_read else loop,
         alloc_buffers=[staging, scratch],
-        annotations={"tl.sunmmio_alloc_ping_pong": {scratch.data: bank}},
+        annotations=annotations,
     )
     return tir.PrimFunc(
         params,
@@ -324,3 +327,29 @@ def test_greedy_odd_stage_cycle_restarts_on_anchor(bank, other):
 
     tir.stmt_functor.post_order_visit(injected.body, collect)
     assert reads == writes == [(bank, 0), (other, 0), (bank, 1), (bank, 0)]
+
+
+@pytest.mark.parametrize(
+    "planner, injector",
+    [
+        (tl.transform.SunmmioPipelinePlanning, tl.transform.InjectSunmmioPipeline),
+        (tl.transform.SunmmioPipelinePlanningILP, tl.transform.InjectSunmmioPipelineILP),
+    ],
+)
+def test_reuse_group_follows_both_physical_versions(planner, injector):
+    target = tvm.target.Target(SUNMMIO_TARGET_DESC)
+    mod = _resolve_units(tvm.IRModule.from_expr(_make_banked_pipeline("pong", reuse_group="scratch")), target)
+    with target:
+        injected = injector()(planner()(mod))
+        lowered = tl.transform.LowerOpaqueBlock()(injected)
+    members = {}
+
+    def collect(node):
+        if isinstance(node, tir.Allocate) and "tl.sunmmio_alloc_reuse_group" in node.annotations:
+            members[node.buffer_var.name] = (
+                str(node.annotations["tl.sunmmio_alloc_ping_pong"]),
+                str(node.annotations["tl.sunmmio_alloc_reuse_group"]),
+            )
+
+    tir.stmt_functor.post_order_visit(lowered["main"].body, collect)
+    assert members == {"scratch_ping": ("ping", "scratch"), "scratch_pong": ("pong", "scratch")}

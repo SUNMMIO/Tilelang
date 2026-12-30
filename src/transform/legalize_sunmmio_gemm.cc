@@ -43,9 +43,8 @@
  *      (restore + restage) reading its source directly — source provably
  *      clean (SourceBufferCleanliness). Covers a hoisted single writer and
  *      a non-groupable multi-consumer alike.
- *    - ReissueFromShadow: like ReissueFromSource, but the source is contested,
- * so a private RSRAM stage buffer (co-located with A_dist) snapshots the source
- * and restore/restage read the snapshot.
+ *    - ReissueFromShadow: snapshot a contested source, or gather once into
+ *      RSRAM when moving the collective would change participation.
  *
  *    A non-groupable multi-consumer A operand emits a warning — each
  *    consumer is legalized independently, adding writer traffic.
@@ -337,8 +336,7 @@ class BatchReductionAccumulatorRewriter : public StmtExprMutator {
 //
 // MULTIPLE is absorbing under JOIN — once a buffer's reaching def becomes
 // MULTIPLE on any path, no further analysis can promote it back. This
-// property is what lets us iterate For-loop bodies exactly twice (see the
-// ForNode handling) instead of running to fixed point.
+// property lets us visit loop bodies twice (see VisitLoop).
 struct ReachingDef {
   enum class Kind { NONE, UNIQUE, MULTIPLE };
   Kind kind = Kind::NONE;
@@ -429,7 +427,7 @@ private:
   // reading these are skipped entirely.
   std::unordered_set<const BufferNode *> legalized_a_dists_;
 
-  // For each For body: two passes are equivalent to fixed-point because
+  // Two passes over a loop body are equivalent to fixed-point because
   // (1) the lattice (per-buffer: UNIQUE writer or MULTIPLE) is finite,
   // (2) MULTIPLE is absorbing under JOIN, and (3) body evaluation is
   // monotone — more polluted inputs produce more or equal pollution out.
@@ -440,12 +438,21 @@ private:
   // This argument breaks if a future change adds a non-absorbing lattice
   // value or a non-monotone analysis step. In that case, switch to a true
   // fixed-point loop here.
-  void VisitStmt_(const ForNode *op) final {
+  void VisitLoop(const Stmt &body, bool may_skip) {
     ReachingDefMap entry = state_;
-    VisitStmt(op->body);
-    ReachingDefMap after_iter1 = state_;
-    state_ = JoinMaps(entry, after_iter1);
-    VisitStmt(op->body);
+    VisitStmt(body);
+    state_ = JoinMaps(entry, state_);
+    VisitStmt(body);
+    if (may_skip)
+      state_ = JoinMaps(entry, state_);
+  }
+
+  void VisitStmt_(const ForNode *op) final {
+    VisitLoop(op->body, /*may_skip=*/false);
+  }
+
+  void VisitStmt_(const WhileNode *op) final {
+    VisitLoop(op->body, /*may_skip=*/true);
   }
 
   void VisitStmt_(const IfThenElseNode *op) final {
@@ -642,6 +649,7 @@ struct Action {
   // in Phase 4. Null/empty for other kinds.
   Buffer shadow_buffer;
   Array<Range> shadow_range;
+  bool gathered_shadow = false;
   Layout shadow_layout;
 };
 
@@ -653,12 +661,13 @@ struct Action {
 class ScopePathCollector : public StmtVisitor {
 public:
   struct Scope {
-    enum class Kind { kLoop, kThen, kElse };
+    enum class Kind { kFor, kWhile, kThen, kElse };
     const Object *node;
     Kind kind;
 
-    const ForNode *AsLoop() const {
-      return kind == Kind::kLoop ? static_cast<const ForNode *>(node) : nullptr;
+    bool IsLoop() const { return kind == Kind::kFor || kind == Kind::kWhile; }
+    const ForNode *AsFor() const {
+      return kind == Kind::kFor ? static_cast<const ForNode *>(node) : nullptr;
     }
     bool operator==(const Scope &other) const {
       return node == other.node && kind == other.kind;
@@ -697,11 +706,17 @@ private:
   int conditional_depth_ = 0;
 
   void VisitStmt_(const ForNode *op) final {
-    current_path_.push_back({op, Scope::Kind::kLoop});
+    current_path_.push_back({op, Scope::Kind::kFor});
     loop_stack_.push_back(op);
     RecordBinding(op->loop_var);
     VisitStmt(op->body);
     loop_stack_.pop_back();
+    current_path_.pop_back();
+  }
+
+  void VisitStmt_(const WhileNode *op) final {
+    current_path_.push_back({op, Scope::Kind::kWhile});
+    VisitStmt(op->body);
     current_path_.pop_back();
   }
 
@@ -1598,15 +1613,47 @@ struct ReissueSource {
   bool clean;
   Buffer shadow;
   Array<Range> shadow_range;
+  bool gathered = false;
   Layout layout;
 };
 
-// Decide whether the writer's source is clean, and (if not) build the
-// private RSRAM snapshot buffer the Reissue rewrite will read from. The
-// snapshot's shape is the writer's source-region extents.
-ReissueSource AnalyzeReissueSource(const Stmt &body, const CallNode *writer,
-                                   const std::string &a_dist_name,
-                                   const ScopePathCollector &scopes) {
+// Share the same staging decision across every consumer of a writer.
+// A collective snapshot holds its result. Other snapshots hold the source.
+ReissueSource AnalyzeReissueSource(
+    const Stmt &body, const CallNode *writer, const std::string &a_dist_name,
+    const std::unordered_set<const CallNode *> &consumers,
+    const ScopePathCollector &paths, const SunmmioTileProcessorConfig &cfg) {
+  if (writer->op.same_as(AllgatherOp::Get())) {
+    // A loop outside the writer's scope may execute different numbers of
+    // times on different peers. Snapshot the collective result once for
+    // all consumers, then replay only local copies inside such loops.
+    const auto &origin = paths.paths.at(writer);
+    for (const auto *consumer : consumers) {
+      const auto &path = paths.paths.at(consumer);
+      ICHECK(IsPathPrefix(origin, path));
+      for (size_t i = origin.size(); i < path.size(); ++i) {
+        const auto *loop = path[i].AsFor();
+        if (!path[i].IsLoop() ||
+            (loop && as_const_int(loop->extent) && loop->HasTrivialStep()))
+          continue;
+        auto dst = NormalizeToBufferRegion(writer->args[1]);
+        auto region = MakeCompactRegion(dst->region);
+        ICHECK_EQ(region.size(), 2U)
+            << "Cannot replay a non-matrix all-gather across a dynamic GEMM "
+               "loop. Gather into shared.rsram before the loop.";
+        // The second local DMA shifts its source by one stripe while
+        // retaining the full transfer size. Back it with a trailing ZZ block
+        // row, keeping both the gather and replay regions unchanged.
+        auto storage = region;
+        storage.Set(
+            0, Range::FromMinExtent(0, region[0]->extent + cfg.block_height));
+        auto shadow =
+            MakeCompactBufferLike(dst->buffer, storage, kSunmmioScopeRSRAM,
+                                  a_dist_name + "_gathered");
+        return {false, shadow, region, true, Layout()};
+      }
+    }
+  }
   BufferRegion src = NormalizeToBufferRegion(writer->args[0]);
   ReissueSource r;
   r.clean = SourceBufferCleanliness::Check(body, writer, src->buffer);
@@ -1615,8 +1662,8 @@ ReissueSource AnalyzeReissueSource(const Stmt &body, const CallNode *writer,
         MakeCompactBufferLike(src->buffer, src->region, kSunmmioScopeRSRAM,
                               a_dist_name + "_legalize_stage");
     r.shadow_range = MakeCompactRegion(src->region);
-    auto source_layout = scopes.source_layouts.find(writer);
-    ICHECK(source_layout != scopes.source_layouts.end())
+    auto source_layout = paths.source_layouts.find(writer);
+    ICHECK(source_layout != paths.source_layouts.end())
         << "LegalizeSunmmioGemm: missing source layout for replay snapshot of "
         << src->buffer->name;
     // This is a fresh allocation with region-sized logical extents, not an
@@ -1691,6 +1738,7 @@ Action MakeReissueAction(const GemmReachingDef &g, const CallNode *writer,
   entry.restore_after_loop = restore_after_loop;
   entry.shadow_buffer = src.shadow;
   entry.shadow_range = src.shadow_range;
+  entry.gathered_shadow = src.gathered;
   entry.shadow_layout = src.layout;
   return entry;
 }
@@ -1720,7 +1768,7 @@ bool StmtCallPrecedes(const Stmt &body, const CallNode *first,
 bool SharesEnclosingLoop(const ScopePathCollector::Path &a,
                          const ScopePathCollector::Path &b) {
   for (const auto &scope : a) {
-    if (!scope.AsLoop())
+    if (!scope.IsLoop())
       continue;
     if (std::find(b.begin(), b.end(), scope) != b.end())
       return true;
@@ -1733,10 +1781,11 @@ FindOutermostExclusiveLoop(const ScopePathCollector::Path &gemm_path,
                            const ScopePathCollector::Path &reader_path) {
   for (size_t i = 0; i < gemm_path.size(); ++i) {
     const auto &scope = gemm_path[i];
-    if (const ForNode *loop = scope.AsLoop();
-        loop && std::find(reader_path.begin(), reader_path.end(), scope) ==
-                    reader_path.end()) {
-      return {loop, i};
+    if (scope.IsLoop() && std::find(reader_path.begin(), reader_path.end(),
+                                    scope) == reader_path.end()) {
+      // While loops can execute zero times. A null For keeps the restore
+      // inline.
+      return {scope.AsFor(), i};
     }
   }
   return {nullptr, 0};
@@ -1754,12 +1803,12 @@ bool RestoreCanMoveAfterLoop(const CallNode *writer,
   // uninitialized shadow). This includes inner loops when exiting an outer one.
   arith::Analyzer analyzer;
   for (size_t i = loop_depth; i < gemm_path.size(); ++i) {
-    const ForNode *loop = gemm_path[i].AsLoop();
+    const ForNode *loop = gemm_path[i].AsFor();
     if (!loop || !analyzer.CanProve(loop->extent > 0))
       return false;
   }
 
-  const auto *escaped_loop = gemm_path[loop_depth].AsLoop();
+  const auto *escaped_loop = gemm_path[loop_depth].AsFor();
   for (const PrimExpr &arg : writer->args) {
     if (UsesVar(arg, [&](const VarNode *var) {
           auto it = scopes.binding_loops.find(var);
@@ -1785,12 +1834,13 @@ void ValidateCollectiveReissueScope(const CallNode *writer,
   }
 }
 
-std::vector<Action> BuildPlan(
-    const Stmt &body, const std::vector<GemmReachingDef> &gemms,
-    const std::vector<GemmReachingDef> &all_gemm_readers,
-    const ScopePathCollector &paths,
-    const std::unordered_set<const BufferNode *> &externally_read_storage) {
-  // Dedup: the two-pass For traversal records loop gemms twice. Keep the
+std::vector<Action>
+BuildPlan(const Stmt &body, const std::vector<GemmReachingDef> &gemms,
+          const std::vector<GemmReachingDef> &all_gemm_readers,
+          const ScopePathCollector &paths,
+          const std::unordered_set<const BufferNode *> &externally_read_storage,
+          const SunmmioTileProcessorConfig &cfg) {
+  // Dedup: the two-pass loop traversal records loop gemms twice. Keep the
   // last (pass-2 = converged) reaching def per distinct gemm, in first-seen
   // (program) order.
   std::unordered_map<const CallNode *, GemmReachingDef> rd_of;
@@ -1907,8 +1957,8 @@ std::vector<Action> BuildPlan(
                                          inline_restore, restore_after_loop));
       } else if (co_scoped || IsPathPrefix(wit->second, git->second)) {
         ValidateCollectiveReissueScope(writer, g.gemm, paths);
-        ReissueSource src =
-            AnalyzeReissueSource(body, writer, g.a_dist->name, paths);
+        ReissueSource src = AnalyzeReissueSource(body, writer, g.a_dist->name,
+                                                 consumer_set, paths, cfg);
         plan.push_back(MakeReissueAction(g, writer, src, preserve_writer,
                                          inline_restore, restore_after_loop));
       } else {
@@ -1959,8 +2009,8 @@ std::vector<Action> BuildPlan(
       // Cleanliness is a property of the writer's source — decided once;
       // the snapshot (if any) is shared by all consumer entries so the
       // Block gets exactly one shadow allocation.
-      ReissueSource src =
-          AnalyzeReissueSource(body, writer, g.a_dist->name, paths);
+      ReissueSource src = AnalyzeReissueSource(body, writer, g.a_dist->name,
+                                               consumer_set, paths, cfg);
       for (const CallNode *cgp : consumer_set) {
         ValidateCollectiveReissueScope(writer, cgp, paths);
         auto [inline_restore, restore_after_loop] = restore_placement(cgp);
@@ -2001,7 +2051,13 @@ public:
       if (e.kind == ActionKind::ReissueFromShadow &&
           added_shadows.insert(e.shadow_buffer.get()).second) {
         shadows_by_a_dist_[e.a_dist.get()].push_back(e.shadow_buffer);
-        shadow_layouts_.Set(e.shadow_buffer, e.shadow_layout);
+        Layout layout = e.shadow_layout;
+        if (e.gathered_shadow) {
+          layout = sunmmio::MakeZZ(
+              e.shadow_buffer->shape, {Integer(0), Integer(1)},
+              GetSunmmioLayoutBlockShape(target_, e.shadow_buffer->dtype));
+        }
+        shadow_layouts_.Set(e.shadow_buffer, layout);
       }
       if (e.restore_after_loop != nullptr) {
         auto &restores = loop_restores_[e.restore_after_loop];
@@ -2079,7 +2135,7 @@ private:
         // A transparent Block may contain a singleton writer without a SeqStmt.
         EmitSnapshotCopy(*wit->second, &rewritten);
       }
-      if (wit->second->preserve_writer) {
+      if (wit->second->preserve_writer && !wit->second->gathered_shadow) {
         rewritten.push_back(stmt);
       }
       if (!rewritten.empty()) {
@@ -2130,7 +2186,7 @@ private:
           if (wit->second->kind == ActionKind::ReissueFromShadow) {
             EmitSnapshotCopy(*wit->second, &rewritten);
           }
-          if (wit->second->preserve_writer) {
+          if (wit->second->preserve_writer && !wit->second->gathered_shadow) {
             rewritten.push_back(s);
           }
           continue;
@@ -2242,12 +2298,18 @@ private:
     return ReissueWriter(writer, writer->args, offset);
   }
 
-  // Re-issue the writer with its source (args[0]) replaced by the
-  // ReissueFromShadow stage buffer. Preserves the writer's op type and every
-  // trailing arg — so a Copy writer becomes Copy(shadow → A_dist) and an
-  // AllgatherOp re-runs communication from the snapshotted source.
-  // offset==0 is the stripe-0 restore; offset>0 the stripe-1 restage.
+  // Replaying an already gathered result is a local DMA. A source snapshot
+  // retains the original writer and its communication arguments.
   Call CloneWriterFromShadow(const Action &entry, int offset) const {
+    if (entry.gathered_shadow) {
+      Map<String, ObjectRef> attrs;
+      if (offset)
+        attrs.Set(kAttrSrcOffsetByte, Integer(offset));
+      return Call(DataType::Handle(), Copy::Get(),
+                  {MakeRegionExpr(entry.shadow_buffer, entry.shadow_range, 1),
+                   entry.writer->args[1]},
+                  attrs);
+    }
     Array<PrimExpr> args = entry.writer->args;
     args.Set(0, MakeRegionExpr(entry.shadow_buffer, entry.shadow_range, 1));
     return ReissueWriter(entry.writer, args, offset);
@@ -2255,10 +2317,18 @@ private:
 
   // Snapshot the source alongside its original writer, in the same scope.
   void EmitSnapshotCopy(const Action &entry, Array<Stmt> *out) const {
-    BufferRegion src_br = NormalizeToBufferRegion(entry.writer->args[0]);
-    PrimExpr src_region = MakeRegionExpr(src_br->buffer, src_br->region, 1);
     PrimExpr shadow_write =
         MakeRegionExpr(entry.shadow_buffer, entry.shadow_range, 2);
+    if (entry.gathered_shadow) {
+      auto args = entry.writer->args;
+      args.Set(1, shadow_write);
+      out->push_back(Evaluate(ReissueWriter(entry.writer, args, 0)));
+      if (entry.preserve_writer)
+        out->push_back(Evaluate(CloneWriterFromShadow(entry, 0)));
+      return;
+    }
+    BufferRegion src_br = NormalizeToBufferRegion(entry.writer->args[0]);
+    PrimExpr src_region = MakeRegionExpr(src_br->buffer, src_br->region, 1);
     out->push_back(Evaluate(
         Call(DataType::Handle(), Copy::Get(), {src_region, shadow_write}, {})));
   }
@@ -2343,8 +2413,9 @@ PrimFunc Run(PrimFunc f, bool twice) {
   path_collector.Run(fp->body);
 
   // Phase 3: per-gemm action plan.
-  std::vector<Action> plan = BuildPlan(fp->body, gemms, all_gemm_readers,
-                                       path_collector, externally_read_storage);
+  std::vector<Action> plan =
+      BuildPlan(fp->body, gemms, all_gemm_readers, path_collector,
+                externally_read_storage, cfg);
 
   // Phase 4: drive the rewrite from the plan.
   LegalizeSunmmioGemmRewriter rewriter(target.value(), cfg, plan);

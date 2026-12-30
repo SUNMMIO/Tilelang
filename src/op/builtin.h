@@ -34,6 +34,15 @@ static constexpr const char *kCustomWarpSpecialization =
 static constexpr const char *kLocalVarInit = "tl.local_var_init";
 static constexpr const char *kSunmmioAllocPingPong =
     "tl.sunmmio_alloc_ping_pong";
+// Block: Map<Var, String>. After LowerOpaqueBlock: String on Allocate.
+static constexpr const char *kSunmmioAllocReuseGroup =
+    "tl.sunmmio_alloc_reuse_group";
+// Per-device storage plan. IDs are local to the PrimFunc, never Var names.
+static constexpr const char *kSunmmioReuseGroupId = "tl.sunmmio_reuse_group_id";
+static constexpr const char *kSunmmioReuseBytes = "tl.sunmmio_reuse_bytes";
+static constexpr const char *kSunmmioReuseBacking = "tl.sunmmio_reuse_backing";
+static constexpr const char *kSunmmioReuseGroupCount =
+    "tl.sunmmio_reuse_group_count";
 // A PrimFunc-level attribute carrying a list of handle Vars
 // that must NOT be marked with the restrict qualifier in codegen.
 // Type: Array<tir::Var>

@@ -57,6 +57,11 @@ def ClusterPlanning():
     return _ffi_api.ClusterPlanning()  # type: ignore
 
 
+def ResolveSunmmioReuseGroups():
+    """Plan explicit zero-offset SRAM aliases on device TIR before sync injection."""
+    return _ffi_api.ResolveSunmmioReuseGroups()
+
+
 def InjectSunmmioSync():
     """Inject SunMMIO unit synchronization and collective launch/completion barriers.
 

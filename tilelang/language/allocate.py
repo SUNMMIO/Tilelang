@@ -56,6 +56,8 @@ def alloc_shared(
     dtype: DType,
     scope="shared.dyn",
     bank: Literal["ping", "pong"] | None = None,
+    *,
+    reuse_group: str | None = None,
 ) -> Buffer:
     """Allocate a shared memory buffer for inter-thread communication.
 
@@ -70,10 +72,22 @@ def alloc_shared(
             three stages and a single writer, a ping anchor gives ping,
             pong, ping, then ping again at the start of the next cycle.
             A panel accessed outside its owning loop keeps a single slot.
+        reuse_group (str, optional): Request zero-offset storage sharing for
+            static BF16 panels with the same scope, physical bank and group
+            in this device function. Requires an explicit bank. The caller
+            must refill a panel before using it after a change of ownership.
+            SUVM codegen creates one allocation and a view per member.
 
     Returns:
         T.Buffer: A TVM buffer object allocated in shared memory
     """
+    if reuse_group is not None:
+        if not isinstance(reuse_group, str) or not reuse_group.strip():
+            raise ValueError("reuse_group must be a non-empty string")
+        if bank is None:
+            raise ValueError("reuse_group requires an explicit SunMMIO bank")
+        if str(tl_dtype(dtype)) != "bfloat16":
+            raise ValueError("reuse_group currently supports only bfloat16 panels")
     if bank is not None and bank not in ("ping", "pong"):
         raise ValueError(f"invalid SunMMIO SRAM bank: {bank}")
     if dtype == "bool":
@@ -87,6 +101,8 @@ def alloc_shared(
     buffer = T.alloc_buffer(_resolve_allocation_shape(shape), dtype, scope=scope)
     if bank is not None:
         block_attr({"tl.sunmmio_alloc_ping_pong": {buffer.data: bank}})
+    if reuse_group is not None:
+        block_attr({"tl.sunmmio_alloc_reuse_group": {buffer.data: reuse_group}})
     return buffer
 
 

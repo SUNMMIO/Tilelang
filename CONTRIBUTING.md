@@ -54,7 +54,7 @@ CMAKE_ARGS="-DTILELANG_UPDATE_SUBMODULES=OFF -DUSE_SUNMMIO=OFF" \
 Authorized SUNMMIO build:
 
 ```bash
-CMAKE_ARGS="-DUSE_SUNMMIO=ON" \
+CMAKE_ARGS="-DUSE_SUNMMIO=ON -DNPUIR_USE_LLVM_INSTALL_DIR=/path/to/llvm-install" \
   python -m pip install --no-build-isolation --editable . -v
 ```
 

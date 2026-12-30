@@ -258,18 +258,16 @@ private:
   }
 
   void RewriteBlockAnnotations(Block *block_ptr) {
-    if ((*block_ptr)->annotations.count(attr::kSunmmioAllocPingPong)) {
-      auto map = (*block_ptr)
-                     ->annotations.Get(attr::kSunmmioAllocPingPong)
-                     ->as<Map<Var, String>>()
-                     .value();
-      Map<Var, String> new_map;
-      for (const auto &[var, bank] : map) {
-        new_map.Set(var_remap_.count(var) ? var_remap_[var] : var, bank);
+    for (const char *key :
+         {attr::kSunmmioAllocPingPong, attr::kSunmmioAllocReuseGroup}) {
+      if (auto annotation = (*block_ptr)->annotations.Get(key)) {
+        auto map = Downcast<Map<Var, String>>(annotation.value());
+        Map<Var, String> new_map;
+        for (const auto &[var, value] : map) {
+          new_map.Set(var_remap_.count(var) ? var_remap_[var] : var, value);
+        }
+        (*block_ptr).CopyOnWrite()->annotations.Set(key, new_map);
       }
-      (*block_ptr)
-          .CopyOnWrite()
-          ->annotations.Set(attr::kSunmmioAllocPingPong, new_map);
     }
 
     if ((*block_ptr)->annotations.count(attr::kLayoutMap)) {
