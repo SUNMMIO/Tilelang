@@ -25,6 +25,7 @@ struct ReduceTileViewHints {
   Optional<TileView> src_tileview;
   Optional<TileView> dst_tileview;
   bool allow_tiled_reduction{true};
+  bool match_producer{false};
 };
 
 struct ReduceTileViewPlan {

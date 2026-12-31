@@ -1041,6 +1041,11 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
               push_candidate(loop);
             }
           }
+          // A fused reduction can consume a wider carrier than the
+          // producer (for example 8 rows under a 2-row execution shell).
+          // A standalone interior coordinate still belongs to its own
+          // annotated axis. Try that loop last, preserving shell precedence.
+          push_candidate(primary_loop);
         }
 
         for (const ForNode *interior_loop : candidate_interior_loops) {
@@ -1057,6 +1062,18 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
           } else if (indices[dim].same_as(interior_loop->loop_var)) {
             match = TiledIndexMatch{0, false,
                                     PrimExpr(IntImm(indices[dim].dtype(), 0))};
+          }
+          if (match && !primary_owns_axis && interior_loop == primary_loop) {
+            // Only a fixed, fully contained partition can be interpreted
+            // independently of the shell stride. MatchTiledIndex already
+            // proved alignment against the actual interior extent.
+            const auto *part = match->partition_index.as<IntImmNode>();
+            if (part == nullptr || part->value < 0 ||
+                matched_tile_extent <= 0 ||
+                static_cast<size_t>(dim) >= memtensor_shape.size() ||
+                part->value >= memtensor_shape[dim] / matched_tile_extent) {
+              continue;
+            }
           }
           if (match) {
             // MatchTiledIndex consumes the original affine index tree directly;
@@ -1624,7 +1641,8 @@ bool CodeGenTileLangSunMMIO::TryLowerTilesScope(const tir::ForNode *op) {
 
   auto mask_index_dtype_for_value_dtype = [](DataType value_dtype) {
     DataType dtype = CanonicalizeSuvmDType(value_dtype).with_lanes(1);
-    if (dtype.is_bfloat16() || (dtype.is_int() && dtype.bits() == 16)) {
+    if (dtype.is_bfloat16() ||
+        ((dtype.is_int() || dtype.is_uint()) && dtype.bits() == 16)) {
       return DataType::Int(16);
     }
     if ((dtype.is_float() && dtype.bits() == 32) ||

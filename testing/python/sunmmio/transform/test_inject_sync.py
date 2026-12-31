@@ -1628,6 +1628,25 @@ def test_shifted_multicast_read_before_rsram_refill(offset):
     assert (script.index("T.sunmmio_sync(") < script.index("T.dma_copy")) == (offset != 0)
 
 
+@pytest.mark.parametrize("direction,link", [(0, 8), (1, 16)])
+@pytest.mark.parametrize("use_else", [True, False])
+def test_branch_with_tile_boundary_drains_incoming_link_once(direction, link, use_else):
+    def body(src, dst):
+        i = tvm.tir.Var("i", "int32")
+        tile = tvm.tir.For(i, 0, 32, tvm.tir.ForKind.SERIAL, tvm.tir.Evaluate(i), annotations={"tile.domain": [32]})
+        noop = tvm.tir.Evaluate(tvm.tir.IntImm("int32", 0))
+        arms = (noop, tile) if use_else else (tile, noop)
+        branch = tvm.tir.IfThenElse(tvm.tir.Var("cond", "bool"), *arms)
+        return [_broadcast(src, dst, direction=direction), branch, _dma(dst, src, unit="odma1")]
+
+    lines = _apply(_make_module(body)).script().splitlines()
+    launch = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
+    waits = [i for i, line in enumerate(lines) if f"T.sunmmio_sync({link})" in line]
+    branch = next(i for i, line in enumerate(lines) if line.strip().startswith("if "))
+    assert len(waits) == 1
+    assert launch < waits[0] < branch
+
+
 def test_broadcast_link_sync_is_placed_before_dependent_consumer():
     mod = _apply(
         _make_module(

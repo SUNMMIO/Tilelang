@@ -14,6 +14,7 @@
 #include "../../transform/common/attr.h"
 #include "../../transform/common/sunmmio_scalar_tile_reuse.h"
 #include "../../transform/dist_transform_utils.h"
+#include "../sunmmio_buffer_alias.h"
 #include "../sunmmio_utils.h"
 #include "arith/ir_visitor_with_analyzer.h"
 #include "npuir/Dialect/SUVM/IR/Ops.h"
@@ -326,8 +327,8 @@ private:
     auto it = buffer_data_to_buffer.find(data);
     if (it == buffer_data_to_buffer.end()) {
       buffer_data_to_buffer.emplace(data, buffer);
-      // return;
-    } else if (!it->second.same_as(buffer)) {
+    } else if (!it->second.same_as(buffer) &&
+               buffer.scope() != tl::kSunmmioScopeRSRAM) {
       LOG(WARNING) << "Found duplicate DeclBuffer for data var " << data;
     }
   }
@@ -1508,18 +1509,47 @@ void CodeGenTileLangSunMMIO::RegisterBuffer(const tir::Buffer &buffer,
     scoped_buffers_.push_back(buffer.get());
     return;
   }
-  if (!handle_hint.empty()) {
-    binding.handle = handle_hint;
-    auto storage_it = var_table_.find(buffer->data.get());
-    if (storage_it != var_table_.end() &&
-        storage_it->second.type.kind == SunMMIOType::Kind::kMemTensor) {
-      binding.buffer_type = storage_it->second.type;
-    }
+  const SunMMIOValue *storage = nullptr;
+  if (handle_hint.empty()) {
+    storage = &LookupVar(buffer->data.get());
+    binding.handle = storage->value;
   } else {
-    const SunMMIOValue &storage = LookupVar(buffer->data.get());
-    binding.handle = storage.value;
-    if (storage.type.kind == SunMMIOType::Kind::kMemTensor) {
-      binding.buffer_type = storage.type;
+    binding.handle = handle_hint;
+    auto it = var_table_.find(buffer->data.get());
+    if (it != var_table_.end())
+      storage = &it->second;
+  }
+  if (storage && storage->type.kind == SunMMIOType::Kind::kMemTensor) {
+    // The Var identifies storage. Each DeclBuffer has its own coordinates.
+    // Reusing a flat memtensor for a matrix silently loses the column index
+    // during T.Tiles lowering. Keep the Var and other Buffer bindings intact.
+    const auto root = buffer_data_to_buffer_.find(buffer->data.get());
+    if (binding.scope == tl::kSunmmioScopeRSRAM &&
+        root != buffer_data_to_buffer_.end() && !root->second.same_as(buffer) &&
+        (!SameTypeShape(storage->type, binding.buffer_type) ||
+         root->second->dtype != buffer->dtype ||
+         !StructuralEqual()(root->second->elem_offset, buffer->elem_offset) ||
+         !StructuralEqual()(root->second->strides, buffer->strides))) {
+      const auto &source = root->second;
+      auto source_layout = builder_->LookupLayout(source);
+      auto declared_layout = builder_->LookupLayout(buffer);
+      ICHECK(source_layout.defined() && declared_layout.defined() &&
+             storage->type.memory_scope == binding.scope &&
+             storage->type.byte_offset == 0 &&
+             !tl::sunmmio::IsMXDType(buffer->dtype) &&
+             tl::CanAdaptSunmmioAliasLayout(source, source_layout.value(),
+                                            buffer) &&
+             tl::IsSameLayout(declared_layout.value(),
+                              tl::sunmmio::MakeRowMajor(buffer->shape)))
+          << "RSRAM DeclBuffer must be a full dense view or a dense vector "
+             "prefix of the same dtype at offset zero: "
+          << source->name << " -> " << buffer->name;
+      auto view = builder_->ReinterpretAtOrigin(NewValueName(), *storage,
+                                                binding.buffer_type);
+      binding.handle = view.value;
+      binding.buffer_type = view.type;
+    } else {
+      binding.buffer_type = storage->type;
     }
   }
   buffer_registry_[buffer.get()] = std::move(binding);
@@ -1541,7 +1571,14 @@ CodeGenTileLangSunMMIO::LookupBuffer(const tir::Buffer &buffer) const {
         << "SunMMIO LookupBuffer: fallback buffer for name=" << buffer->name
         << " is not registered; fallback_name=" << data_it->second->name
         << ", fallback_ptr=" << data_it->second.get();
-    return fallback_it->second;
+    const auto &fallback = fallback_it->second;
+    if (fallback.scope == tl::kSunmmioScopeRSRAM) {
+      ICHECK(SameTypeShape(fallback.buffer_type, MapBufferType(buffer)) &&
+             fallback.buffer->dtype == buffer->dtype)
+          << "Declare rank-changing RSRAM views with T.decl_buffer: "
+          << buffer->name;
+    }
+    return fallback;
   }
   return it->second;
 }
@@ -2165,6 +2202,14 @@ void CodeGenTileLangSunMMIO::VisitStmt_(const tir::BufferRealizeNode *op) {
 }
 
 void CodeGenTileLangSunMMIO::VisitStmt_(const tir::AssertStmtNode *op) {
+  // A symbolic mesh step can become a positive constant after lowering.
+  // Only a literal true assertion can be elided without runtime support.
+  if (is_one(op->condition) && op->message.as<tir::StringImmNode>()) {
+    MarkVisitedExprTree(op->condition);
+    MarkVisitedExprTree(op->message);
+    VisitStmtTracked(op->body);
+    return;
+  }
   if (!is_dist_kernel_) {
     UnsupportedStmt(
         op, "NPU-IR SUVM kernel input does not support runtime assertions");
@@ -2928,7 +2973,8 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
   };
   const auto config = tl::GetSunmmioTileProcessorConfig(target_);
   auto emit_row_field_copy = [&](const SunMMIOValue &src,
-                                 const SunMMIOValue &dst, DataType dtype) {
+                                 const SunMMIOValue &dst, DataType dtype,
+                                 bool pack_block_scales = false) {
     std::vector<int64_t> shape = ExtractStaticShape(src.type);
     ICHECK(shape == ExtractStaticShape(dst.type))
         << "MX field source/destination logical shapes must match";
@@ -2979,10 +3025,32 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
       std::vector<SunMMIOValue> indices{row, EmitConstIndex(full_tiles)};
       SunMMIOValue src_view =
           get_tile_view(src, dtype, indices, tiled_dims, access_shape);
-      SunMMIOValue dst_view =
-          get_tile_view(dst, dtype, indices, tiled_dims, access_shape);
       SunMMIOValue source = load_tile(src_view, dtype, access_shape);
-      SunMMIOValue previous = load_tile(dst_view, dtype, access_shape);
+      // Full blockwise packing owns the entire scale prefix. Keep its
+      // reserved bytes deterministic even when the SRAM allocation previously
+      // held payload. E8M0 has no numerical zero, so create raw zero bits.
+      std::vector<int64_t> dst_shape = access_shape;
+      if (pack_block_scales) {
+        ICHECK_EQ(full_tiles, 0);
+        ICHECK_EQ(dtype.bits(), 8);
+        dst_shape[1] = ExtractPhysicalExtents(dst.type)[1];
+      }
+      SunMMIOValue dst_view =
+          get_tile_view(dst, dtype, indices, tiled_dims, dst_shape);
+      SunMMIOType destination_type = MakeTileType(dtype, dst_shape);
+      SunMMIOValue previous;
+      if (pack_block_scales) {
+        DataType word = DataType::Int(32);
+        SunMMIOValue zero =
+            builder_->ConstantInt(NewValueName(), 0, MapType(word), word);
+        SunMMIOValue bits =
+            builder_->TileFill(NewValueName(), zero,
+                               MakeTileType(word, {1, dst_shape[1] / 4}), word);
+        previous = builder_->TileBitcast(NewValueName(), bits, destination_type,
+                                         dtype);
+      } else {
+        previous = load_tile(dst_view, dtype, access_shape);
+      }
       SunMMIOValue merged;
       int64_t valid_bits = tail_elems * dtype.bits();
       if (valid_bits % 32 == 0) {
@@ -2991,8 +3059,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
         SunMMIOValue slice =
             builder_->TileSlice(NewValueName(), source, zero_offsets,
                                 MakeTileType(dtype, {1, tail_elems}), dtype);
-        merged = builder_->TileInsertSlice(NewValueName(), previous, slice,
-                                           zero_offsets, access_type, dtype);
+        merged =
+            builder_->TileInsertSlice(NewValueName(), previous, slice,
+                                      zero_offsets, destination_type, dtype);
       } else {
         // Low-bit slice lowering requires whole i32 lanes. Preserve the
         // trailing padding bytes by merging the partial lane as raw bits.
@@ -3150,7 +3219,9 @@ SunMMIOValue CodeGenTileLangSunMMIO::EmitMXPackOrUnpack(const tir::CallNode *op,
                   "tl.mx_pack/unpack";
     break;
   }
-  emit_row_field_copy(scale_src, scale_dst, scale_buffer->dtype);
+  emit_row_field_copy(scale_src, scale_dst, scale_buffer->dtype,
+                      is_pack && analysis->kind !=
+                                     tl::sunmmio::MXLayoutKind::kRowMajor);
 
   return SunMMIOValue{op->dtype, "", MapType(op->dtype)};
 }

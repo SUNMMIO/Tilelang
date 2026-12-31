@@ -74,7 +74,11 @@ def _full_region_arg(buffer: BufferLikeType, access_type: str):
 
 
 def mx_pack(data: BufferLikeType, scale: BufferLikeType, mx: BufferLikeType) -> tir.PrimExpr:
-    """Copy prepared data/scale buffers into an MX container buffer."""
+    """Copy data and scale fields into a full MX container.
+
+    On SunMMIO, blockwise packing writes zero bytes into the unused part
+    of each scale prefix. Partial updates via mx_view retain other bytes.
+    """
     data_region = _full_region_arg(data, "r")
     scale_region = _full_region_arg(scale, "r")
     mx_region = _full_region_arg(mx, "w")

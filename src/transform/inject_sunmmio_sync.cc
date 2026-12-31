@@ -1958,6 +1958,11 @@ private:
   }
 
   SunmmioSyncUnits DrainPending() {
+    // Body summaries start empty. An unconditional drain still consumes
+    // incoming multicast epochs when replayed with a real entry state.
+    // Make the enclosing scope close those links on all incoming paths.
+    if (active_summary_)
+      active_summary_->forced_units |= kLinkUnits;
     SunmmioSyncUnits units = PendingUnits();
     CompleteUnits(units);
     return units;

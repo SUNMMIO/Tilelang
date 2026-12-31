@@ -471,6 +471,17 @@ Optional<Layout> DeriveLayoutLike(const Layout &src, Array<PrimExpr> dst_shape,
     }
   }
 
+  // An explicit, tight row-major layout already tells us the axis order.
+  // Sorting equal strides loses it when an axis has extent one. For example,
+  // sharding (1024, 1) with strides (1, 1) must still give (1, 1), since a
+  // store recognizer can require the minor stride even for a single column.
+  // Keep padded and blocked layouts on the general mode derivation path.
+  if (num_blocked == 0 && src_rank == dst_rank && src_rank > 0 &&
+      IsSameLayout(src, sunmmio::MakeRowMajor(src_cute->GetLogicalShape()),
+                   analyzer)) {
+    return sunmmio::MakeRowMajor(dst_shape);
+  }
+
   // Reverse lookup: dst_dim → index into blocked_src_dims.
   std::unordered_map<int, int> dst_to_blocked_idx;
   for (size_t i = 0; i < target_axes.size(); ++i) {

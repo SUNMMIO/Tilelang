@@ -149,7 +149,7 @@ def reduce_kernel_builder(shape, reduce_axis, dtype="float16"):
     return tvm.IRModule({"main": main})
 
 
-def reduce_kernel_with_blockwise_layout_builder(shape, reduce_axis, dtype="float32"):
+def reduce_kernel_with_blockwise_layout_builder(shape, reduce_axis, dtype="float32", *, producer=None, separate=False, unrelated=False):
     out_shape = list(shape[:reduce_axis]) + list(shape[reduce_axis + 1 :])
     if not out_shape:
         out_shape = [1]
@@ -167,6 +167,17 @@ def reduce_kernel_with_blockwise_layout_builder(shape, reduce_axis, dtype="float
             )
 
             T.copy(A, A_shared)
+            if producer is not None:
+                if unrelated:
+                    auxiliary = T.alloc_shared(shape, dtype, scope="shared.rsram")
+                    for i, j in T.Tiles(shape, parallel=True, tile_size=producer):
+                        auxiliary[i, j] = A_shared[i, j] * A_shared[i, j]
+                else:
+                    for i, j in T.Tiles(shape, parallel=True, tile_size=producer):
+                        value = A_shared[i, j]
+                        A_shared[i, j] = value * value
+                if separate:
+                    T.clear(Out_shared)
             T.reduce_sum(A_shared, Out_shared, dim=reduce_axis)
             T.copy(Out_shared, Out)
 
@@ -475,6 +486,36 @@ def test_tilelang_reduce_sunmmio_uses_register_sized_zz_source_tile(dtype):
     assert checker.has_in_tile_reduce, "Expected vector_core_in_tile_reduce intrinsic but not found"
     assert tile_size == [8, 32]
     assert execution_domain_axes == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ("shape", "dtype", "producer", "separate", "unrelated", "height"),
+    [
+        ((32, 1024), "float32", (32, 32), False, False, 32),
+        ((256, 256), "float32", (32, 32), False, False, 32),
+        ((32, 256), "bfloat16", (32, 32), False, False, 32),
+        ((32, 96), "float32", (32, 32), False, False, 32),
+        ((32, 128), "float32", None, False, False, 8),
+        ((32, 128), "float32", (8, 32), False, False, 8),
+        ((32, 128), "float32", (32, 32), True, False, 8),
+        ((32, 128), "float32", (32, 32), False, True, 8),
+        ((32, 127), "float32", (32, 32), False, False, 8),
+        ((48, 256), "float32", (32, 32), False, False, 8),
+    ],
+)
+def test_reduce_matches_adjacent_producer(shape, dtype, producer, separate, unrelated, height):
+    target = tvm.target.Target(SUNMMIO_TARGET_DESC)
+    for enabled in (False, True):
+        mod = reduce_kernel_with_blockwise_layout_builder(shape, 1, dtype=dtype, producer=producer, separate=separate, unrelated=unrelated)
+        config = {"tl.sunmmio_match_reduction_tiles": enabled}
+        with tvm.target.Target(target), tvm.transform.PassContext(config=config):
+            mod = apply_sunmmio_passes(mod, target)
+        assert_reduce_lowering_is_ssa(mod)
+        checker = ReduceIRChecker()
+        checker.visit_stmt(mod["main"].body)
+        assert checker.has_in_tile_reduce
+        tile = [int(x) for x in checker.scope_root.annotations["tile.tile_size"]]
+        assert tile == [height if enabled else 8, 32]
 
 
 def test_tilelang_reduce_sunmmio_bounds_source_tile_by_destination_layout():

@@ -70,6 +70,10 @@ struct LowerArgs {
   // buffer): allocates it in the enclosing block and records its layout. May be
   // unset; check before calling.
   RegisterScratchBufferCallback RegisterScratchBuffer;
+  // The immediately preceding T.Tiles writes this reduction's full region
+  // with the target block shape. This is a preference, never a layout
+  // constraint.
+  bool match_reduction_producer{false};
 };
 
 struct LayoutInferArgs {

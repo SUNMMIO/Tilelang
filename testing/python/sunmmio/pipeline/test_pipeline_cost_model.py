@@ -124,3 +124,29 @@ def test_ilp_transpose_keeps_both_operands_rank_two(profile, reload_src, tmp_pat
     for i in range(graph["N"] - 1):
         assert graph["delta"][f"{i},{i + 1}"] == 0
         assert graph["delta"][f"{i + 1},{i}"] == 1
+
+
+@pytest.mark.parametrize("profile", ["heuristic", "gem5_a4e_2026"])
+@pytest.mark.parametrize("mode", ["greedy", "ilp"])
+def test_pipelined_natural_exponential(mode, profile, tmp_path, monkeypatch):
+    """A vector producer with a real load below exp must keep its dependency."""
+    rep = T.placement.replicated()
+
+    @T.prim_func
+    def main(x: T.MeshTensor((8192,), rep, T.float32), y: T.MeshTensor((8192,), rep, T.float32)):
+        with T.Kernel():
+            src = T.alloc_shared((2048,), T.float32, scope="shared.rsram")
+            dst = T.alloc_shared((2048,), T.float32, scope="shared.rsram")
+            for i in T.Pipelined(4, num_stages=2):
+                T.copy(x[i * 2048], src)
+                for j in T.Tiles((2048,), parallel=True, tile_size=(512,)):
+                    dst[j] = T.exp(-src[j])
+                T.copy(dst, y[i * 2048])
+
+    graph = _lower_and_read_graph(main, mode, profile, tmp_path, monkeypatch)
+    commands = graph["commands"]
+    assert len(commands) >= 3
+    if mode == "greedy":
+        assert any("dst" in cmd["writes"] and "src" in cmd["reads"] for cmd in commands)
+    else:
+        assert any("store(dst@" in cmd["name"] for cmd in commands.values())

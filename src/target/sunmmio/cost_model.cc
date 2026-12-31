@@ -59,7 +59,10 @@ struct VectorCoreCost {
     kMinMaxFlops = 1,
     kCastFlops = 1,
     kAbsFlops = 1,
-    kExp2Flops = 3,
+    // Scoring units, not measured cycles. The tile emitter lowers exp
+    // directly and exp2 to exp(x * ln(2)). Preserve the existing exp2 price.
+    kExpFlops = 2,
+    kExp2Flops = kExpFlops + kMulFlops,
     kBitwiseAndFlops = 1,
     kCompareFlops = 1,
     kFirstLoadFlops = 5,
@@ -197,7 +200,10 @@ private:
   }
 
   void VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(Op::Get("tir.exp2"))) {
+    if (op->op.same_as(Op::Get("tir.exp"))) {
+      flops_ += VectorCoreCost::kExpFlops;
+      StmtExprVisitor::VisitExpr(op->args[0]);
+    } else if (op->op.same_as(Op::Get("tir.exp2"))) {
       flops_ += VectorCoreCost::kExp2Flops;
       StmtExprVisitor::VisitExpr(op->args[0]);
     } else if (op->op.same_as(Op::Get("tir.fabs"))) {

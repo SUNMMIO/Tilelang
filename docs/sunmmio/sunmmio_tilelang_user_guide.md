@@ -794,6 +794,19 @@ installed, omit the `-m` filter to include the numerical check.
 python -m pytest -q testing/python/sunmmio/pipeline/test_sunmmio_mlp_reuse.py -m "not sunmmio_closed_runtime"
 ```
 
+**Dense RSRAM views with `T.decl_buffer`**
+
+A different shape can share an RSRAM allocation when both views use dense row-major order, the same element type, the full element count and zero offset. The view retains the allocation and its synchronization dependencies. No data is moved.
+
+```python
+raw = T.alloc_buffer((2048,), T.bfloat16, scope="shared.rsram")
+matrix = T.decl_buffer((32, 64), T.bfloat16, data=raw.data)
+```
+
+Here `matrix[i, j]` uses the element `raw[64 * i + j]`. A 32-column slice has a row stride of 64. Start with automatic `T.Tiles` selection. On this BF16 view, `tile_size=(1, 32)` also works for the slice. A forced compact 32×32 load cannot represent this stride and is rejected. A different element type, padding, an MX field or a nonzero offset requires a different access strategy.
+
+A one-dimensional view can also use a shorter prefix of a dense vector. It must start at element zero, keep the element type and fit within the vector's logical length. Alignment padding does not increase that length.
+
 **`T.clear`**
 
 ```python
@@ -885,6 +898,12 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 
 When the loop body contains accumulation, reduction, or cross-iteration dependencies, do not set `parallel` to `True`.
 `unroll` does not request fast math and does not guarantee that the final backend will unroll the loop. Downstream optimization may preserve, change, or ignore the hint, so the optimized LLVM IR and final ELF can remain unchanged. Treat it as a kernel tuning parameter and validate correctness, code size, register/stack use, and cycles for the selected workload.
+
+#### Matching row reductions to producer tiles
+
+Set `pass_configs={"tl.sunmmio_match_reduction_tiles": True}` to let a row reduction reuse the row grouping of an immediately preceding `T.Tiles` loop with an explicit full-block `tile_size`. This option defaults to `False`. The producer must write the entire two-dimensional input region unconditionally. The reduction must clear its accumulator and reduce the last axis.
+
+The planner checks both layouts, alignment and tail constraints. It preserves manual TileViews, the reduction width and the order of accumulation. Compare both settings with the same input and loop hints. A larger group of independent rows can reduce temporary accesses or increase register pressure. Retune the loop hints separately for each setting.
 
 #### Experimental communication barriers
 

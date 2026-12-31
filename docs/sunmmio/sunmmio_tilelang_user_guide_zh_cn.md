@@ -781,6 +781,19 @@ all-gather。无法确认当前数据归属时，读取会报错。硬件单元�
 python -m pytest -q testing/python/sunmmio/pipeline/test_sunmmio_mlp_reuse.py -m "not sunmmio_closed_runtime"
 ```
 
+**使用 `T.decl_buffer` 改变连续 RSRAM 的视图形状**
+
+两个视图可以共用同一份 RSRAM 分配。形状改变时，要求两者均为紧凑行主序、数据类型和元素总数相同、起始偏移为零。视图沿用原分配及同步依赖，不产生搬运。
+
+```python
+raw = T.alloc_buffer((2048,), T.bfloat16, scope="shared.rsram")
+matrix = T.decl_buffer((32, 64), T.bfloat16, data=raw.data)
+```
+
+此时 `matrix[i, j]` 读取 `raw[64 * i + j]`。截取 32 列后，相邻行的起点仍相差 64 个元素。建议先让 `T.Tiles` 自动推断分块。这个 BF16 例子还可显式使用 `tile_size=(1, 32)`。强制按连续的 32×32 块读取无法表达该行跨度，编译器会拒绝。类型变化、有填充的布局、MX 字段和非零偏移不适用这种形状变换。
+
+一维视图也可以使用连续向量的较短前缀。前缀必须从第零个元素开始，保持原有数据类型，且不能超过向量的逻辑长度。对齐所需的填充不计入可用长度。
+
 **`T.clear`**
 
 ```python
@@ -872,6 +885,12 @@ for i, j in T.Tiles(domain, parallel=False, unroll=None, unroll_and_jam=None, ti
 
 当循环体中存在累加、归约或跨迭代依赖时，不要把 `parallel` 设为 `True`。
 `unroll` 不会启用 fast-math，也不保证最终后端一定展开循环。后续优化可以保留、修改或忽略该提示，因此优化后的 LLVM IR 和最终 ELF 可能完全不变。应把它作为 kernel 调优参数，并针对目标 workload 检查正确性、代码尺寸、寄存器/栈使用量和 cycle 数。
+
+#### 让行归约匹配上游循环的分块
+
+通过 `pass_configs={"tl.sunmmio_match_reduction_tiles": True}`，可以让行归约尝试沿用紧邻的上一个 `T.Tiles` 循环的行分组。该选项默认关闭。上游循环需要显式指定完整物理块的 `tile_size`，并无条件写满二维输入区域。归约沿最后一维进行，且需要清空累加器。
+
+规划器会检查输入和输出布局、对齐及尾块条件，保留手动指定的 TileView、归约宽度和累加顺序。一次处理更多行可能减少临时读写，也可能增加寄存器压力。建议先固定输入和循环提示对比开关效果，再分别调优两种配置下的循环提示。
 
 #### 实验性通信屏障优化
 

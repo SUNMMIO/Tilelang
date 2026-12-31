@@ -154,6 +154,9 @@ def test_mx_pack_unpack_lowering_codegen_and_supported_device_validation(
     assert_source_contains(src, expected_tokens)
     validate_suvm_mlir_with_npuir_opt(src, tmp_path, mlir_filename=mlir_filename, opt_args=LLVM_OPT_ARGS)
     _assert_pack_unpack_mlir(src, mx_token, expect_scale_slice=layout_kind != "row_major")
+    if op_name == "pack" and layout_kind != "row_major":
+        assert "suvm.tile.fill" in src
+        assert "suvm.tile.bitcast" in src
 
 
 # ---------------------------------------------------------------------------

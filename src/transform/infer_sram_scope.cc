@@ -16,6 +16,9 @@
 #include <memory>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "../layout/utils.h"
 #include "../op/builtin.h"
@@ -173,10 +176,10 @@ private:
   class LocalBufferUseCollector : public StmtExprVisitor {
   public:
     /** @brief Collect buffers referenced directly in the current block body. */
-    static std::unordered_set<const VarNode *> Collect(const Stmt &stmt) {
+    static std::vector<const VarNode *> Collect(const Stmt &stmt) {
       LocalBufferUseCollector collector;
       collector.VisitStmt(stmt);
-      return collector.used_buffer_vars_;
+      return std::move(collector.used_buffer_vars_);
     }
 
   private:
@@ -186,27 +189,35 @@ private:
     }
 
     void VisitStmt_(const BufferStoreNode *op) final {
-      used_buffer_vars_.insert(op->buffer->data.get());
+      Remember(op->buffer->data.get());
       StmtExprVisitor::VisitStmt_(op);
     }
 
     void VisitExpr_(const BufferLoadNode *op) final {
-      used_buffer_vars_.insert(op->buffer->data.get());
+      Remember(op->buffer->data.get());
       StmtExprVisitor::VisitExpr_(op);
     }
 
-    void VisitExpr_(const VarNode *op) final { used_buffer_vars_.insert(op); }
+    void VisitExpr_(const VarNode *op) final { Remember(op); }
 
     void VisitExpr_(const CallNode *op) final {
       if (op->op.same_as(RegionOp::Get())) {
         BufferRegion region =
             NormalizeToBufferRegion(tvm::ffi::GetRef<Call>(op));
-        used_buffer_vars_.insert(region->buffer->data.get());
+        Remember(region->buffer->data.get());
       }
       StmtExprVisitor::VisitExpr_(op);
     }
 
-    std::unordered_set<const VarNode *> used_buffer_vars_;
+    // Allocation order determines the SUVM bank layout. Pointer hashes may
+    // test membership, but must not choose the order of staging buffers.
+    void Remember(const VarNode *var) {
+      if (seen_.insert(var).second)
+        used_buffer_vars_.push_back(var);
+    }
+
+    std::unordered_set<const VarNode *> seen_;
+    std::vector<const VarNode *> used_buffer_vars_;
   };
 
   bool InInfoCollectionPhase() const { return phase_ == Phase::kCollectInfo; }
@@ -241,7 +252,7 @@ private:
     for (const Buffer &buffer : block->alloc_buffers) {
       if ((buffer.scope() == "shared") || (buffer.scope() == "shared.dyn")) {
         buffers_to_infer.insert(buffer);
-        original_alloc_buffers_.insert(buffer);
+        original_alloc_data_.insert(buffer->data);
       } else if (IsLocalVarScope(buffer.scope())) {
         // local.var is a scalar pseudo-buffer lowered as SSA in SunMMIO
         // codegen, not an ASRAM/WSRAM/RSRAM allocation.
@@ -335,15 +346,16 @@ private:
 
     std::unordered_map<const VarNode *, Buffer> remapped_buffers_by_var;
     for (const auto &it : buffer_remap_) {
-      // Views of a final output share the original allocation.
-      if (original_alloc_buffers_.count(it.first) ||
+      // A declared view is a second set of coordinates on the same storage.
+      // Only synthesized staging buffers need a new allocation here.
+      if (original_alloc_data_.count(it.first->data) ||
           final_outputs_.count(it.first->data)) {
         continue;
       }
       remapped_buffers_by_var[it.second->data.get()] = it.second;
     }
 
-    std::unordered_set<const VarNode *> used_buffer_vars =
+    const auto used_buffer_vars =
         LocalBufferUseCollector::Collect((*block_ptr)->body);
     for (const VarNode *buf_var : used_buffer_vars) {
       auto it = remapped_buffers_by_var.find(buf_var);
@@ -527,6 +539,18 @@ private:
     seq.push_back(Evaluate(
         Call(call->dtype, call->op, new_gemm_args, call->annotations)));
     return SeqStmt::Flatten(seq);
+  }
+
+  Stmt VisitStmt_(const DeclBufferNode *op) final {
+    if (!InConflictResolutionPhase() || !var_remap_.count(op->buffer->data))
+      return IRMutatorWithAnalyzer::VisitStmt_(op);
+    // BufferLoad already consumes remaps while resolving GEMM conflicts.
+    // Bind the declaration before its first use, keeping the view's strides
+    // and offset intact for alias validation.
+    Buffer view = op->buffer;
+    view.CopyOnWrite()->data = var_remap_.at(op->buffer->data);
+    buffer_remap_.Set(op->buffer, view);
+    return DeclBuffer(view, VisitStmt(op->body), op->span);
   }
 
   Stmt VisitStmt_(const BlockRealizeNode *op) final {
@@ -882,8 +906,7 @@ private:
       gather_destinations_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> conflicting_operands_;
   std::set<Buffer> buffers_to_infer;
-  std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
-      original_alloc_buffers_;
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> original_alloc_data_;
 
   Phase phase_ = Phase::kCollectInfo;
   Target target_;

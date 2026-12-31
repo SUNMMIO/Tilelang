@@ -1429,6 +1429,24 @@ CopyNode::PlanSunmmioSingletonCopy(const Layout &src_layout,
   const Buffer &rsram = src_is_dram ? dst : src;
   const Layout &dram_layout = src_is_dram ? src_layout : dst_layout;
   const Layout &rsram_layout = src_is_dram ? dst_layout : src_layout;
+  // A full vector and its single-column view have the same live byte
+  // sequence even when one allocation has extra trailing coverage. Preserve
+  // the declared tile extent. The DMA legalizer owns any aligned widening.
+  auto contiguous_vector = [](const Buffer &buffer, const Layout &layout) {
+    const auto *cute = layout.as<CuteLayoutNode>();
+    const size_t rank = buffer->shape.size();
+    if (!cute || (rank != 1 && rank != 2) ||
+        cute->GetDimLevels().size() != rank ||
+        cute->GetModeShape().size() != rank ||
+        !is_one(cute->GetModeStride()[0]))
+      return false;
+    return rank == 1 ||
+           (is_one(buffer->shape[1]) && is_one(cute->GetModeShape()[1]));
+  };
+  if (src_dims->size() == 1 && contiguous_vector(dram, dram_layout) &&
+      contiguous_vector(rsram, rsram_layout))
+    return Plan::kDirect;
+
   if (!IsCompactCopyLayout(dram, dram_layout, analyzer)) {
     return Plan::kNone;
   }

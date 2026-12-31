@@ -7,6 +7,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 from tilelang import tvm
+from testing.python.sunmmio.common.codegen_validation import codegen_sunmmio_suvm_mlir, validate_suvm_mlir_with_npuir_opt
 from testing.python.sunmmio.inter_rank.lowering import lower_to_device_tir
 from testing.python.sunmmio.inter_rank.tir_test_utils import (
     base_mod,
@@ -767,3 +768,14 @@ def test_expected_range_fill_requires_equivalent_tracked_buffer(view):
     else:
         with pytest.raises(tvm.error.InternalError, match="T.dist cannot prove.*expected"):
             lower_to_device_tir(func)
+
+
+def test_equivalent_signal_prefix_views_keep_one_allocation(tmp_path):
+    func = alias_fill_delta_kernel_factory.get_tir("equivalent", world_size=2)
+    device = lower_to_device_tir(func).device_mod
+    src = codegen_sunmmio_suvm_mlir(device)
+    # Both 32-element views must refer directly to the 64-element allocation.
+    views = [line.split("suvm.reinterpret_cast ")[1] for line in src.splitlines() if "suvm.reinterpret_cast " in line]
+    assert len(views) == 2 and views[0].split()[0] == views[1].split()[0]
+    assert all("64xi32" in line and "32xi32" in line for line in views)
+    validate_suvm_mlir_with_npuir_opt(src, tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline"))
