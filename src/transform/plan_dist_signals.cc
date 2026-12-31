@@ -12,6 +12,8 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <unordered_map>
@@ -31,12 +33,25 @@ using namespace dist_transform;
 
 namespace {
 
-// Temporary admission rule until pipeline planning models distributed effects.
-// Keep it independent of resource collection: submit/wait-only loops also
-// need rejection, even when the function has no signal declarations.
-void ValidateNoDistOpsInPipelinedLoops(const PrimFunc &func) {
+// Check placement independently of signal resource collection. Even a loop
+// containing only submit/wait operations must respect the pipeline boundary.
+void ValidateDistPlacement(const PrimFunc &func) {
   class Validator : public StmtExprVisitor {
   private:
+    // Dynamic signal indices are sampled and checked once per statement.
+    // A probe in a while condition or lazy operand could run zero or many
+    // times, so it must be the entire RHS of a LetStmt or Evaluate.
+    void VisitStmt(const Stmt &stmt) final {
+      const auto *parent = probe_site_;
+      probe_site_ = nullptr;
+      if (const auto *let = stmt.as<LetStmtNode>())
+        probe_site_ = let->value.as<CallNode>();
+      else if (const auto *eval = stmt.as<EvaluateNode>())
+        probe_site_ = eval->value.as<CallNode>();
+      StmtExprVisitor::VisitStmt(stmt);
+      probe_site_ = parent;
+    }
+
     void VisitStmt_(const ForNode *op) final {
       auto stages = op->annotations.Get("num_stages");
       bool pipelined = false;
@@ -52,6 +67,18 @@ void ValidateNoDistOpsInPipelinedLoops(const PrimFunc &func) {
     }
 
     void VisitExpr_(const CallNode *call) final {
+      if (call->op.same_as(dist_test_signal())) {
+        ICHECK(call == probe_site_)
+            << "Assign T.dist.test_signal to a separate variable before use; "
+               "inline probes are not supported";
+        ICHECK_EQ(call->args.size(), 2U);
+        auto dtype = call->args[1].dtype();
+        ICHECK(call->dtype == DataType::Bool() && dtype.lanes() == 1 &&
+               (dtype.is_int() || dtype.is_uint()) &&
+               (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32))
+            << "T.dist.test_signal requires a boolean result and a scalar "
+               "8-, 16- or 32-bit integer expected_delta";
+      }
       ICHECK(pipeline_depth_ == 0 ||
              (!IsHighDistOp(call) && !IsLeafDistOp(call)))
           << "T.dist operations are not supported inside "
@@ -61,6 +88,7 @@ void ValidateNoDistOpsInPipelinedLoops(const PrimFunc &func) {
       StmtExprVisitor::VisitExpr_(call);
     }
 
+    const CallNode *probe_site_{nullptr};
     int pipeline_depth_{0};
   };
   Validator()(func->body);
@@ -261,9 +289,11 @@ private:
     } else if (call->op.same_as(dist_wait_signal())) {
       ICHECK_EQ(call->args.size(), 1U);
       RegisterSignalWait(call->args[0], "T.dist.wait_signal");
-    } else if (call->op.same_as(dist_wait_signal_delta())) {
+    } else if (call->op.same_as(dist_wait_signal_delta()) ||
+               call->op.same_as(dist_test_signal())) {
       ICHECK_EQ(call->args.size(), 2U);
-      RegisterSignalExpectedWait(call->args[0], call->args[1]);
+      RegisterSignalExpectedWait(call->args[0], call->args[1],
+                                 call->op.same_as(dist_test_signal()));
     } else if (call->op.same_as(dist_rank_routed_put())) {
       ICHECK_EQ(call->args.size(), 6U);
       RegisterUse(call->args[4], NormalizeToBufferRegion(call->args[1]),
@@ -444,7 +474,13 @@ private:
   }
 
   void RegisterSignalExpectedWait(const PrimExpr &signal,
-                                  const PrimExpr &expected_delta) {
+                                  const PrimExpr &expected_delta, bool probe) {
+    auto mark_manual = [probe](auto &record) {
+      ICHECK(!probe || record.requested_expect == "manual")
+          << "T.dist.test_signal requires expect='manual'";
+      record.has_manual_expect = true;
+      record.used = true;
+    };
     ICHECK(expected_delta.dtype().is_int() || expected_delta.dtype().is_uint())
         << "T.dist.wait_signal expected_delta must have integer dtype";
     if (const auto *ref = signal.as<CallNode>()) {
@@ -461,16 +497,14 @@ private:
         ICHECK_GE(index->value, 0);
         ICHECK_LT(index->value, record.count);
       }
-      record.has_manual_expect = true;
-      record.used = true;
+      mark_manual(record);
       return;
     }
     const auto *var = signal.as<VarNode>();
     ICHECK(var) << "T.dist.wait_signal expected a signal handle";
     auto active = active_.find(var);
     ICHECK(active != active_.end());
-    records_[active->second].has_manual_expect = true;
-    records_[active->second].used = true;
+    mark_manual(records_[active->second]);
   }
 
   void RegisterGroupExpectedWait(const PrimExpr &group,
@@ -578,6 +612,13 @@ private:
   bool found_{false};
 };
 
+bool IsTopologySend(const CallNode *call) {
+  return call->op.same_as(DistPutOp::Get()) ||
+         call->op.same_as(dist_signal_put()) ||
+         call->op.same_as(dist_rank_routed_put()) ||
+         call->op.same_as(dist_routed_put());
+}
+
 class DistLoopDependencyDetector : public StmtExprVisitor {
 public:
   DistLoopDependencyDetector(const VarNode *loop_var, bool static_bounds,
@@ -596,10 +637,8 @@ private:
                               Substitute(op->condition, let_bindings_))) {
       PostOrderVisit(ffi::GetRef<Stmt>(op), [&](const ObjectRef &n) {
         auto *c = n.as<CallNode>();
-        found_ |= c && (c->op.same_as(dist_signal_put()) ||
-                        (c->op.same_as(DistPutOp::Get()) && !fixed_peer_(c)) ||
-                        c->op.same_as(dist_routed_put()) ||
-                        c->op.same_as(dist_rank_routed_put()));
+        found_ |= c && IsTopologySend(c) &&
+                  !(c->op.same_as(DistPutOp::Get()) && fixed_peer_(c));
       });
     }
     if (!found_)
@@ -848,29 +887,76 @@ private:
     return {{owner, member}, active, allows_sender_dynamic};
   }
 
+  // Z3 creates fresh names and range constraints for each query involving a
+  // buffer read. Bound their lifetime to one statically enumerated send, while
+  // preserving the thread bounds and assumptions in the enclosing analyzer.
+  struct SendScope {
+    explicit SendScope(arith::Analyzer *&slot)
+        : slot(slot), outer(slot), local(outer->Clone()) {
+      slot = local.get();
+    }
+    ~SendScope() { slot = outer; }
+    arith::Analyzer *&slot;
+    arith::Analyzer *outer;
+    std::unique_ptr<arith::Analyzer> local;
+  };
+
+  struct SendGuard {
+    PrimExpr predicate;
+    bool per_source;
+  };
+
+  bool DependsOnBufferLoad(const PrimExpr &expr) const {
+    if (RouteExprBufferLoadDetector().Detect(expr))
+      return true;
+    return UsesVar(expr, [&](const VarNode *v) {
+      auto it = snapshot_reads_buffer_.find(v);
+      return it != snapshot_reads_buffer_.end() && it->second;
+    });
+  }
+
+  bool IsUniformAcrossRows(const PrimExpr &predicate, const Var &core) {
+    // Each row may observe a different value even when a query or load has
+    // no explicit core argument.
+    if (UsesVar(predicate, [&](const VarNode *v) {
+          return snapshot_reads_buffer_.count(v) != 0;
+        }))
+      return false;
+    return IsRowInvariantPredicate(predicate, core);
+  }
+
+  SendGuard PrepareGuard(const PrimExpr &guard, const Var &current_core) {
+    // Only reuse the proof when source substitution is a no-op. This says
+    // nothing about whether different senders read the same runtime value.
+    if (UsesVar(guard, [&](const VarNode *v) {
+          return v == current_core.get() || v == rank_id_.get();
+        }))
+      return {guard, true};
+    return {ParticipatingSource(guard, {}).value_or(const_false()), false};
+  }
+
   void RecordSend(const PrimExpr &signal, const PrimExpr &dst_rank_expr,
                   const PrimExpr &dst_row_expr, const Var &current_core,
-                  int64_t src_rank, int64_t src_row,
-                  const PrimExpr &extra_predicate = const_true(),
+                  int64_t src_rank, int64_t src_row, const SendGuard &guard,
                   bool signal_only = false, OrdinaryPutPlan *plan = nullptr,
                   OrdinaryPutPlan::Table *rows = nullptr) {
     Map<Var, PrimExpr> substitution =
         MakeSourceSubstitution(current_core, src_row, src_rank);
-    PrimExpr source_predicate = Substitute(predicate_, let_bindings_);
-    auto participation = ParticipatingSource(
-        And(source_predicate, Substitute(extra_predicate, let_bindings_)),
-        substitution);
-    if (!participation)
+    PrimExpr predicate = guard.predicate;
+    if (is_zero(predicate))
       return;
-    source_predicate = ResolveExpr(predicate_, substitution);
-    PrimExpr route_predicate = participation.value();
+    if (guard.per_source) {
+      auto participation = ParticipatingSource(predicate, substitution);
+      if (!participation)
+        return;
+      predicate = participation.value();
+    }
 
     PrimExpr dst_rank = ResolveExpr(dst_rank_expr, substitution);
     PrimExpr dst_row = ResolveExpr(dst_row_expr, substitution);
     const bool data_only = IsDistNoSignal(signal);
     const char *name = data_only ? "T.dist.put_data" : "T.dist signal topology";
-    ICHECK(!RouteExprBufferLoadDetector().Detect(dst_rank) &&
-           !RouteExprBufferLoadDetector().Detect(dst_row))
+    ICHECK(!DependsOnBufferLoad(dst_rank) && !DependsOnBufferLoad(dst_row))
         << name << " destination cannot depend on BufferLoad";
     ValidateResolvedEndpoint(dst_rank, dst_row, name);
     int64_t dst_rank_value = RequireIntImm(
@@ -901,7 +987,7 @@ private:
         auto at_rank = Substitute(Substitute(control, let_bindings_),
                                   {{rank_id_, I32(src_rank)}});
         ICHECK(!unproven_loop_depth_ &&
-               IsRowInvariantPredicate(at_rank, current_core))
+               IsUniformAcrossRows(at_rank, current_core))
             << "local cross-row barrier requires loop bounds and active "
                "condition uniform across rows; use a row-uniform condition or "
                "separate slots";
@@ -910,32 +996,30 @@ private:
     }
     if (data_only) {
       if (dst_row_value != src_row) {
-        // The staging multicast has a column-wide barrier. Expand snapshots
+        // The staging multicast has a column-wide barrier. Expand aliases
         // before checking participation, but keep the row symbolic.
         auto at_rank = Substitute(Substitute(predicate_, let_bindings_),
                                   {{rank_id_, I32(src_rank)}});
-        ICHECK(IsRowInvariantPredicate(at_rank, current_core))
+        ICHECK(IsUniformAcrossRows(at_rank, current_core))
             << "Cross-row T.dist.put_data requires a condition uniform across "
                "rows in each column";
       }
       return;
     }
     ResolvedSignal resolved = ResolveSignal(signal, substitution);
+    // The enclosing guard was already checked. Only a nontrivial signal
+    // mask can exclude additional senders.
+    if (!is_one(resolved.active)) {
+      predicate = analyzer_->Simplify(And(predicate, resolved.active));
+    }
     if (!resolved.allows_sender_dynamic) {
-      ICHECK(!RouteExprBufferLoadDetector().Detect(source_predicate))
+      ICHECK(!DependsOnBufferLoad(ResolveExpr(predicate_, substitution)) &&
+             !DependsOnBufferLoad(predicate))
           << "T.dist signal update condition depends on sender-local "
              "BufferLoad; the receiver cannot derive its expected value";
     }
-    PrimExpr predicate =
-        analyzer_->Simplify(And(route_predicate, resolved.active));
-    if (!resolved.allows_sender_dynamic) {
-      ICHECK(!RouteExprBufferLoadDetector().Detect(predicate))
-          << "T.dist signal update condition depends on sender-local "
-             "BufferLoad; the receiver cannot derive its expected value";
-    }
-    if (analyzer_->CanProve(Not(predicate))) {
+    if (!is_one(resolved.active) && analyzer_->CanProve(Not(predicate)))
       return;
-    }
 
     ICHECK(unproven_loop_depth_ == 0 ||
            !auto_signals_.count(resolved.key.owner))
@@ -950,8 +1034,10 @@ private:
     // Two columns have different physical receiver resources, even when
     // they use the same logical kind and member. Test participation at the
     // actual column before recording either endpoint.
+    bool varies_by_column =
+        ExprVarUseDetector(current_core.get()).Detect(predicate);
     for (int col = 0; col < mesh_ncols_; ++col) {
-      if (!is_one(predicate) &&
+      if (varies_by_column &&
           !ParticipatingSource(
               predicate, {{current_core, I32(src_row * mesh_ncols_ + col)}}))
         continue;
@@ -961,17 +1047,19 @@ private:
     }
   }
 
-  void AnalyzePut(const CallNode *call) {
+  void AnalyzePut(const CallNode *call, const PrimExpr &predicate) {
     ICHECK_EQ(call->args.size(), 6U);
     Var current_core = Downcast<Var>(call->args[5]);
     auto &plan = put_plans[call];
+    auto guard = PrepareGuard(predicate, current_core);
+    // Keep empty row cases for inactive iterations of a cross-row put.
     bool needs_table =
         !StructuralEqual()(call->args[3], CurrentRow(current_core));
     for (int64_t src_rank = 0; src_rank < world_size_; ++src_rank) {
       OrdinaryPutPlan::Table rows;
       for (int64_t src_row = 0; src_row < mesh_nrows_; ++src_row) {
         RecordSend(call->args[4], call->args[2], call->args[3], current_core,
-                   src_rank, src_row, const_true(), false, &plan,
+                   src_rank, src_row, guard, false, &plan,
                    needs_table ? &rows : nullptr);
       }
       if (needs_table)
@@ -980,18 +1068,20 @@ private:
     }
   }
 
-  void AnalyzeSignalPut(const CallNode *call) {
+  void AnalyzeSignalPut(const CallNode *call, const PrimExpr &predicate) {
     ICHECK_EQ(call->args.size(), 3U);
     Var current_core = Downcast<Var>(call->args[2]);
+    auto guard = PrepareGuard(predicate, current_core);
     for (int64_t src_rank = 0; src_rank < world_size_; ++src_rank) {
       for (int64_t src_row = 0; src_row < mesh_nrows_; ++src_row) {
         RecordSend(call->args[0], call->args[1], I32(src_row), current_core,
-                   src_rank, src_row, const_true(), true);
+                   src_rank, src_row, guard, true);
       }
     }
   }
 
-  void AnalyzeRoutedPut(const CallNode *call, bool has_src_rank) {
+  void AnalyzeRoutedPut(const CallNode *call, const PrimExpr &guard,
+                        bool has_src_rank) {
     ICHECK_EQ(call->args.size(), has_src_rank ? 6U : 5U);
     size_t signal_arg = has_src_rank ? 4U : 3U;
     size_t core_arg = has_src_rank ? 5U : 4U;
@@ -1003,20 +1093,21 @@ private:
           analyzer_->CanProve(ResolveExpr(call->args[3], rank_binding) !=
                               I32(src_rank)))
         continue;
-      auto rank_guard =
-          Substitute(Substitute(predicate_, let_bindings_), rank_binding);
+      auto rank_guard = Substitute(guard, rank_binding);
       if (analyzer_->CanProve(Not(rank_guard)))
         continue;
-      ICHECK(IsRowInvariantPredicate(rank_guard, current_core))
+      ICHECK(IsUniformAcrossRows(rank_guard, current_core))
           << "T.dist.routed_put must be guarded by a condition that is uniform "
              "across rows. Move source-row selection into the route table";
+      PrimExpr active = guard;
+      if (has_src_rank) {
+        active = And(guard,
+                     I32(src_rank) == Substitute(call->args[3], let_bindings_));
+      }
       for (const NormalRouteEntry &route : routes) {
-        PrimExpr active = const_true();
-        if (has_src_rank) {
-          active = I32(src_rank) == call->args[3];
-        }
         RecordSend(call->args[signal_arg], route.dst_rank, route.dst_row,
-                   current_core, src_rank, route.origin_src_row, active);
+                   current_core, src_rank, route.origin_src_row,
+                   {active, true});
       }
     }
   }
@@ -1101,9 +1192,18 @@ private:
   }
 
   Stmt VisitStmt_(const LetStmtNode *op) final {
+    // Separate loads or queries can return different values. Keep each SSA
+    // snapshot for proofs, tracking its origin for routing legality checks.
+    PrimExpr value = Substitute(op->value, let_bindings_);
+    if (!op->var.dtype().is_handle() &&
+        SideEffect(value) > CallEffectKind::kPure) {
+      snapshot_reads_buffer_.emplace(op->var.get(), DependsOnBufferLoad(value));
+      VisitStmt(op->body);
+      snapshot_reads_buffer_.erase(op->var.get());
+      return tvm::ffi::GetRef<Stmt>(op);
+    }
     Map<Var, PrimExpr> old_bindings = let_bindings_;
-    let_bindings_.Set(
-        op->var, analyzer_->Simplify(Substitute(op->value, let_bindings_)));
+    let_bindings_.Set(op->var, analyzer_->Simplify(value));
     VisitStmt(op->body);
     let_bindings_ = std::move(old_bindings);
     return tvm::ffi::GetRef<Stmt>(op);
@@ -1111,17 +1211,19 @@ private:
 
   Stmt VisitStmt_(const EvaluateNode *op) final {
     const auto *call = op->value.as<CallNode>();
-    if (!call) {
+    if (!call || !IsTopologySend(call))
       return tvm::ffi::GetRef<Stmt>(op);
-    }
+
+    auto guard = Substitute(predicate_, let_bindings_);
+    std::optional<SendScope> scope;
+    if (RouteExprBufferLoadDetector().Detect(guard))
+      scope.emplace(analyzer_);
     if (call->op.same_as(DistPutOp::Get())) {
-      AnalyzePut(call);
+      AnalyzePut(call, guard);
     } else if (call->op.same_as(dist_signal_put())) {
-      AnalyzeSignalPut(call);
-    } else if (call->op.same_as(dist_rank_routed_put())) {
-      AnalyzeRoutedPut(call, true);
-    } else if (call->op.same_as(dist_routed_put())) {
-      AnalyzeRoutedPut(call, false);
+      AnalyzeSignalPut(call, guard);
+    } else {
+      AnalyzeRoutedPut(call, guard, call->op.same_as(dist_rank_routed_put()));
     }
     return tvm::ffi::GetRef<Stmt>(op);
   }
@@ -1130,6 +1232,7 @@ private:
   std::unordered_map<const VarNode *, size_t> group_indices_;
   std::unordered_map<const VarNode *, int64_t> group_counts_;
   std::unordered_set<const VarNode *> auto_signals_;
+  std::unordered_map<const VarNode *, bool> snapshot_reads_buffer_;
   std::unordered_set<const VarNode *> uniform_loop_vars_;
   int unproven_loop_depth_{0};
   std::unordered_map<SignalTopologyKey, SignalTopologyInfo,
@@ -1902,7 +2005,8 @@ private:
       ValidatePut(call);
     } else if (call->op.same_as(dist_wait_signal())) {
       ValidateWaitSignal(call);
-    } else if (call->op.same_as(dist_wait_signal_delta())) {
+    } else if (call->op.same_as(dist_wait_signal_delta()) ||
+               call->op.same_as(dist_test_signal())) {
       ICHECK_EQ(call->args.size(), 2U);
       ICHECK(call->args[0].dtype().is_handle());
       ICHECK(call->args[1].dtype().is_int() || call->args[1].dtype().is_uint());
@@ -1936,7 +2040,7 @@ private:
             /*allow_dram=*/false);
       }
     } else if (call->op.same_as(dist_completion_has_pending()) ||
-               call->op.same_as(dist_wait_any()) ||
+               IsDistWaitAny(call) ||
                call->op.same_as(dist_wait_completion_all())) {
       ICHECK_EQ(call->args.size(), 1U);
       ICHECK(call->args[0].dtype().is_handle());
@@ -2031,11 +2135,11 @@ private:
 
   private:
     void VisitExpr_(const CallNode *call) final {
-      if (call->op.same_as(dist_wait_any()) ||
+      if (IsDistWaitAny(call) ||
           call->op.same_as(dist_completion_has_pending())) {
         ICHECK_EQ(call->args.size(), 1U);
         const auto *completion = call->args[0].as<VarNode>();
-        ICHECK(completion) << "T.dist wait_any/has_pending requires a "
+        ICHECK(completion) << "T.dist completion progress requires a "
                               "completion handle";
         progress_uses_.insert(completion);
       }
@@ -2052,44 +2156,42 @@ private:
 
     bool Drains(const Stmt &body) {
       VisitStmt(body);
-      return !has_control_flow_ && wait_count_ == 1;
+      return simple_ && wait_count_ == 1;
     }
 
   private:
+    void ObserveWait(const CallNode *call) {
+      if (!IsDistWaitAny(call))
+        return;
+      // Only a blocking wait is guaranteed to consume exactly one member.
+      ++wait_count_;
+      simple_ &= call->op.same_as(dist_wait_any()) && call->args.size() == 1 &&
+                 call->args[0].as<VarNode>() == completion_;
+    }
+
     void VisitStmt_(const LetStmtNode *op) final {
-      if (const auto *call = op->value.as<CallNode>()) {
-        if (call->op.same_as(dist_wait_any())) {
-          ++wait_count_;
-          if (call->args.size() != 1U ||
-              call->args[0].as<VarNode>() != completion_) {
-            has_control_flow_ = true;
-          }
-        }
-      }
+      if (const auto *call = op->value.as<CallNode>())
+        ObserveWait(call);
       StmtVisitor::VisitStmt_(op);
     }
 
     void VisitStmt_(const EvaluateNode *op) final {
       if (const auto *call = op->value.as<CallNode>()) {
-        if (call->op.same_as(dist_wait_any())) {
-          ++wait_count_;
-          has_control_flow_ |= call->args.size() != 1 ||
-                               call->args[0].as<VarNode>() != completion_;
-        }
-        has_control_flow_ |= call->op.same_as(dist_wait_completion_all()) ||
-                             call->op.same_as(tir::builtin::break_loop()) ||
-                             call->op.same_as(tir::builtin::continue_loop()) ||
-                             call->op.same_as(tir::builtin::ret());
+        ObserveWait(call);
+        simple_ &= !call->op.same_as(dist_wait_completion_all()) &&
+                   !call->op.same_as(tir::builtin::break_loop()) &&
+                   !call->op.same_as(tir::builtin::continue_loop()) &&
+                   !call->op.same_as(tir::builtin::ret());
       }
     }
 
-    void VisitStmt_(const IfThenElseNode *) final { has_control_flow_ = true; }
-    void VisitStmt_(const ForNode *) final { has_control_flow_ = true; }
-    void VisitStmt_(const WhileNode *) final { has_control_flow_ = true; }
+    void VisitStmt_(const IfThenElseNode *) final { simple_ = false; }
+    void VisitStmt_(const ForNode *) final { simple_ = false; }
+    void VisitStmt_(const WhileNode *) final { simple_ = false; }
 
     const VarNode *completion_;
     int wait_count_{0};
-    bool has_control_flow_{false};
+    bool simple_{true};
   };
 
   void VisitStmt_(const LetStmtNode *op) final {
@@ -2208,7 +2310,7 @@ private:
 };
 
 PrimFunc Run(PrimFunc func) {
-  ValidateNoDistOpsInPipelinedLoops(func);
+  ValidateDistPlacement(func);
   DistOpDetector detector(/*high_level=*/true);
   if (!detector.Detect(func->body)) {
     return func;

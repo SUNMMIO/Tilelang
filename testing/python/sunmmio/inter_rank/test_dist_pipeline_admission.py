@@ -29,6 +29,8 @@ def pipeline_dist_kernel_factory(op="put", stages=2, nested="none", world_size: 
             T.dist.wait_all(signals)
         if op == "wait_delta":
             T.dist.wait_signal(signals[0], expected_delta=1)
+        if op == "test_signal":
+            T.dist.test_signal(signals[0], expected_delta=1)
         if op == "wait_signals":
             T.dist.wait_signals(signals, expected_deltas=deltas)
         if op == "completion":
@@ -37,6 +39,8 @@ def pipeline_dist_kernel_factory(op="put", stages=2, nested="none", world_size: 
         if op == "wait_any":
             index = T.dist.wait_any(completed)
             dst[index] = 0
+        if op == "try_wait_any":
+            T.dist.try_wait_any(completed)
         if op == "has_pending":
             while T.dist.has_pending(completed):
                 T.dist.wait_any(completed)
@@ -62,7 +66,7 @@ def pipeline_dist_kernel_factory(op="put", stages=2, nested="none", world_size: 
             signal = T.dist.signal()
             signals = T.dist.signals(
                 world_size,
-                expect="manual" if op in ("wait_delta", "wait_signals", "completion") else None,
+                expect="manual" if op in ("wait_delta", "test_signal", "wait_signals", "completion") else None,
             )
             completion_signals = T.dist.signals(world_size, expect="manual")
             completed = T.dist.completion(completion_signals, expected_deltas=deltas)
@@ -136,9 +140,11 @@ def _plan_signals(func):
         "wait_signal",
         "wait_all",
         "wait_delta",
+        "test_signal",
         "wait_signals",
         "completion",
         "wait_any",
+        "try_wait_any",
         "has_pending",
         "wait_completion",
         "all_gather",

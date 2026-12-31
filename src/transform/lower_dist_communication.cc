@@ -492,12 +492,12 @@ private:
     }
 
     static bool IsWait(const CallNode *call) {
-      return call && (call->op.same_as(dist_wait_signal()) ||
-                      call->op.same_as(dist_wait_signal_delta()) ||
-                      call->op.same_as(dist_wait_all()) ||
-                      call->op.same_as(dist_wait_signals()) ||
-                      call->op.same_as(dist_wait_any()) ||
-                      call->op.same_as(dist_wait_completion_all()));
+      return call &&
+             (call->op.same_as(dist_wait_signal()) ||
+              call->op.same_as(dist_wait_signal_delta()) ||
+              call->op.same_as(dist_wait_all()) ||
+              call->op.same_as(dist_wait_signals()) || IsDistWaitAny(call) ||
+              call->op.same_as(dist_wait_completion_all()));
     }
 
   private:
@@ -1382,6 +1382,15 @@ private:
       ICHECK(false) << "T.dist.routed_peer_put must appear as an Evaluate "
                        "statement";
     }
+    if (call->op.same_as(dist_test_signal())) {
+      ICHECK_EQ(call->args.size(), 2U);
+      SignalWaitSelection signal = ResolveSignalWait(call->args[0]);
+      // Keep the original signed delta for LowerDistSync's range proof.
+      // Unlike wait_signal, a probe never emits a dist_expect_ update.
+      return Call(DataType::Bool(), dist_test_signal_(),
+                  {signal.kind, signal.index, signal.expected, call->args[1]},
+                  call->annotations, call->span);
+    }
     if (call->op.same_as(dist_wait_signal())) {
       ICHECK_EQ(call->args.size(), 1U);
       SignalWaitSelection signal = ResolveSignalWait(call->args[0]);
@@ -1403,11 +1412,12 @@ private:
       completion.used = true;
       return BufferLoad(completion.pending_count, {0}) > 0;
     }
-    if (call->op.same_as(dist_wait_any())) {
+    if (IsDistWaitAny(call)) {
       ICHECK_EQ(call->args.size(), 1U);
       CompletionInfo &completion = LookupCompletion(call->args[0]);
       completion.used = true;
-      return MakeWaitAny(completion, call->span);
+      return MakeWaitAny(completion, call->span,
+                         call->op.same_as(dist_try_wait_any()));
     }
     return rewritten;
   }
@@ -1771,13 +1781,15 @@ private:
     return deltas;
   }
 
-  PrimExpr MakeWaitAny(CompletionInfo &completion, Span span) {
+  PrimExpr MakeWaitAny(CompletionInfo &completion, Span span,
+                       bool nonblocking = false) {
     // LowerDistSync materializes the decrement later. Pass the counter by
     // address so loop optimizations see a possible write to has_pending's
     // input.
     auto count_addr = Call(DataType::Handle(), builtin::address_of(),
                            {BufferLoad(completion.pending_count, {0})});
-    return Call(DataType::Int(32), dist_wait_any_(),
+    return Call(DataType::Int(32),
+                nonblocking ? dist_try_wait_any_() : dist_wait_any_(),
                 {completion.kind, completion.base_index,
                  IntImm(DataType::Int(32), completion.count),
                  FullRegion(completion.expect, /*access_mask=*/1),

@@ -883,6 +883,113 @@ def test_comm_static_put_requires_line_uniform_control_flow(scope):
                 validate(mod)
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "row_broadcast",
+        "explicit_full_size",
+        "signal_storage",
+        "plain_copy",
+        "per_core_source",
+        "wrong_row",
+        "partial",
+        "partial_region",
+        "conditional",
+        "early_exit",
+        "second_broadcast",
+        "scalar_overwrite",
+        "copy_overwrite",
+        "backedge_overwrite",
+        "escaped_pointer",
+        "read_before_broadcast",
+        "different_field",
+        "different_bound",
+        "column_put",
+        "divergent",
+        "dynamic",
+    ],
+)
+def test_comm_put_broadcast_control_flow(case):
+    @T.prim_func
+    def main(Jobs: T.Tensor((1, 256), T.int32)):
+        with T.Kernel(16, threads=128) as cid:
+            ctrl = T.alloc_shared((1, 256), T.int32, scope="shared.rsram")
+            src = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            dst = T.alloc_shared((32, 32), "bfloat16", scope="shared.rsram")
+            if case == "plain_copy":
+                T.copy(Jobs, ctrl)
+            elif case == "per_core_source":
+                T.comm.broadcast(Jobs, ctrl, cid, direction="h")
+            elif case == "wrong_row":
+                T.comm.broadcast(Jobs, ctrl, 4, direction="h")
+            elif case == "partial":
+                T.comm.broadcast(Jobs, ctrl, cid // 4 * 4, direction="h", size=1)
+            elif case == "explicit_full_size":
+                T.comm.broadcast(Jobs, ctrl, cid // 4 * 4, direction="h", size=256)
+            elif case == "read_before_broadcast":
+                with T.LetStmt(ctrl[0, 0]) as old:
+                    T.comm.broadcast(Jobs, ctrl, cid // 4 * 4, direction="h")
+                    if old > 0:
+                        T.comm.put(src, dst, 0, 1)
+            elif case == "partial_region":
+                T.comm.broadcast(Jobs[0, 0:128], ctrl[0, 0:128], cid // 4 * 4, direction="h")
+            elif case == "conditional":
+                if cid % 4 == 0:
+                    T.comm.broadcast(Jobs, ctrl, cid // 4 * 4, direction="h")
+            else:
+                T.comm.broadcast(Jobs, ctrl, cid // 4 * 4, direction="h")
+            if case == "scalar_overwrite":
+                ctrl[0, 0] = cid
+            elif case == "copy_overwrite":
+                T.copy(Jobs, ctrl)
+            elif case == "second_broadcast":
+                T.comm.broadcast(Jobs, ctrl, cid, direction="h")
+            elif case == "escaped_pointer":
+                T.evaluate(T.call_extern("int32", "write_control", ctrl.data))
+            elif case == "early_exit" and cid == 1:
+                T.evaluate(tvm.tir.ret(1))
+
+            if case == "dynamic":
+                if ctrl[0, 0] > 0:
+                    T.comm.put(src, dst, cid, (cid // 2) * 2 + 1 - cid % 2)
+            elif case == "divergent":
+                if cid % 4 == 0:
+                    T.comm.put(src, dst, 0, 1)
+            elif case == "column_put":
+                if ctrl[0, 0] > 0:
+                    T.comm.put(src, dst, 0, 4)
+            elif case == "different_field":
+                if ctrl[0, cid % 4] > 0:
+                    T.comm.put(src, dst, 0, 1)
+            elif case == "different_bound":
+                for _ in T.serial(ctrl[0, cid % 4]):
+                    T.comm.put(src, dst, 0, 1)
+            else:
+                for step in T.serial(ctrl[0, 4]):
+                    if step < ctrl[0, cid // 4]:
+                        T.comm.put(src, dst, 0, 1)
+                    if case == "backedge_overwrite":
+                        ctrl[0, 0] = cid
+
+    if case == "signal_storage":
+        # LowerDistCommunication wraps the broadcast in these two scopes.
+        state = tvm.tir.decl_buffer((12,), "int32", scope="shared.rsram")
+        body = tvm.tir.DeclBuffer(state, main.body)
+        main = main.with_body(tvm.tir.Allocate(state.data, state.dtype, state.shape, True, body))
+    target = determine_target("Sunmmio", return_object=True)
+    with tvm.target.Target(target):
+        mod = tvm.tir.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        validate = tilelang.transform.ValidateDynamicCommPutRoutes()
+        if case in ("row_broadcast", "explicit_full_size", "signal_storage"):
+            validate(mod)
+        elif case == "dynamic":
+            with pytest.raises(Exception, match="Dynamic T.comm.put execution predicate must depend only on cid"):
+                validate(mod)
+        else:
+            with pytest.raises(Exception, match="Static T.comm.put .* must be uniform across each communication line"):
+                validate(mod)
+
+
 def test_comm_dynamic_runtime_peer_is_rejected():
     @T.prim_func
     def main(peer: T.int32):

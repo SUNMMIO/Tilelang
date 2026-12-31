@@ -90,6 +90,7 @@ struct SunmmioMlirContext {
   SyncUnitMask PreparedMcastOdmas() const;
   void AddPreparedMcast(mlir::Value config, PendingMcastEpoch epoch);
   void SubmitPreparedMcasts(mlir::Location loc);
+  SyncUnitMask CompletedMcastLinks() const;
   void CloseCompletedMcastEpochs(SyncUnitMask links, mlir::Location loc);
   void CloseCompletedMcastsBeforeBoundary(
       mlir::Location loc, bool close_drained_links = false,

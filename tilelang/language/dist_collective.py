@@ -488,8 +488,20 @@ def wait_any(completion: DistCompletion):
     """
 
     _check_completion(completion)
-    _current_dist_builder().check_wait_any_placement()
+    _current_dist_builder().check_dist_query_placement("T.dist.wait_any")
     return tir.call_intrin("int32", tir.op.Op.get("tl.dist_wait_any"), completion.handle)
+
+
+def try_wait_any(completion: DistCompletion):
+    """Scan pending members once and consume the first ready member.
+
+    Return its logical index, or -1 without consuming anything if no member
+    is ready or pending. Save the result before checking it in an if statement.
+    """
+
+    _check_completion(completion)
+    _current_dist_builder().check_dist_query_placement("T.dist.try_wait_any")
+    return tir.call_intrin("int32", tir.op.Op.get("tl.dist_try_wait_any"), completion.handle)
 
 
 def _wait_completion_all(completion: DistCompletion):
@@ -512,5 +524,6 @@ __all__ = [
     "all_to_all",
     "all_to_allv",
     "has_pending",
+    "try_wait_any",
     "wait_any",
 ]

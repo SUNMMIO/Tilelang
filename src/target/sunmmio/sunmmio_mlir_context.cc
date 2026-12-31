@@ -237,15 +237,21 @@ void SunmmioMlirContext::CloseCompletedMcastEpochs(SyncUnitMask links,
   close(mlir::suvm::SyncUnits::vlink, &pending_vlink_epoch);
 }
 
-void SunmmioMlirContext::CloseCompletedMcastsBeforeBoundary(
-    mlir::Location loc, bool close_drained_links, SyncUnitMask deferred_units) {
-  SubmitPreparedMcasts(loc);
+SunmmioMlirContext::SyncUnitMask
+SunmmioMlirContext::CompletedMcastLinks() const {
   SyncUnitMask completed = kNoSyncUnits;
   for (const auto *epoch : {&pending_hlink_epoch, &pending_vlink_epoch}) {
     if (epoch->has_value() && epoch->value().link_complete) {
       completed |= epoch->value().link;
     }
   }
+  return completed;
+}
+
+void SunmmioMlirContext::CloseCompletedMcastsBeforeBoundary(
+    mlir::Location loc, bool close_drained_links, SyncUnitMask deferred_units) {
+  SubmitPreparedMcasts(loc);
+  SyncUnitMask completed = CompletedMcastLinks();
   if (completed == kNoSyncUnits) {
     return;
   }

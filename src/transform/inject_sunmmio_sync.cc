@@ -1816,7 +1816,7 @@ private:
       }
 
       void VisitExpr_(const CallNode *op) final {
-        if (op->op.same_as(dist_wait_any_())) {
+        if (dist_transform::IsDistWaitAnyLeaf(op)) {
           CollectWaitAnyLoads(op, &accesses, layouts_, config_);
           return;
         }
@@ -2430,7 +2430,7 @@ private:
       return PrependSync(StmtMutator::VisitStmt_(op), completed);
     }
 
-    if (call && call->op.same_as(dist_wait_any_())) {
+    if (call && dist_transform::IsDistWaitAnyLeaf(call)) {
       std::vector<UnitAccess> reads;
       CollectWaitAnyLoads(call, &reads, layouts_, config_);
       SunmmioSyncUnits required = ProcessAccesses(reads);
@@ -2580,7 +2580,7 @@ private:
   Stmt VisitStmt_(const LetStmtNode *op) final {
     std::vector<UnitAccess> accesses;
     const auto *call = op->value.as<CallNode>();
-    if (call && call->op.same_as(dist_wait_any_())) {
+    if (call && dist_transform::IsDistWaitAnyLeaf(call)) {
       CollectWaitAnyLoads(call, &accesses, layouts_, config_);
     } else {
       CollectTileLoads(op->value, &accesses);

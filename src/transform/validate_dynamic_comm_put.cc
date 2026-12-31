@@ -7,6 +7,7 @@
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/attrs.h>
 #include <tvm/tir/analysis.h>
+#include <tvm/tir/builtin.h>
 #include <tvm/tir/stmt_functor.h>
 #include <tvm/tir/transform.h>
 
@@ -27,6 +28,165 @@ using namespace tir::transform;
 
 namespace {
 
+// A control buffer must be allocated locally, filled unconditionally by one
+// full broadcast, and used only for scalar reads afterwards. Conservatively
+// discard the whole buffer on an alias, a second writer or an opaque use.
+// Checking the whole function also catches overwrites on loop backedges.
+class BroadcastControls : public StmtExprVisitor {
+public:
+  explicit BroadcastControls(const Stmt &body) : body_(body) {}
+
+  // Most kernels have no memory-dependent static put. Scan at most once,
+  // and only if the existing pure-expression check needs this proof.
+  void Analyze() {
+    if (body_.defined()) {
+      VisitStmt(body_);
+      if (has_early_exit_)
+        buffers_.clear();
+      body_ = Stmt();
+    }
+  }
+
+  const BroadcastOpNode *Lookup(const Buffer &buffer) const {
+    auto it = buffers_.find(buffer->data.get());
+    return it == buffers_.end() || !it->second.allocated.same_as(buffer)
+               ? nullptr
+               : it->second.writer.get();
+  }
+
+private:
+  struct Control {
+    Buffer allocated;
+    BroadcastOp writer;
+  };
+
+  void VisitStmt(const Stmt &stmt) final {
+    bool saved = unconditional_;
+    if (const auto *block = stmt.as<BlockRealizeNode>()) {
+      unconditional_ &= is_one(block->predicate);
+    } else if (const auto *alloc = stmt.as<AllocateNode>()) {
+      // LowerDistCommunication wraps the body in signal-state allocations.
+      unconditional_ &= is_one(alloc->condition);
+    } else if (!stmt.as<BlockNode>() && !stmt.as<SeqStmtNode>() &&
+               !stmt.as<LetStmtNode>() && !stmt.as<AttrStmtNode>() &&
+               !stmt.as<DeclBufferNode>() && !stmt.as<EvaluateNode>()) {
+      unconditional_ = false;
+    }
+    StmtExprVisitor::VisitStmt(stmt);
+    unconditional_ = saved;
+  }
+
+  void VisitStmt_(const BlockNode *op) final {
+    if (op->init.defined())
+      unconditional_ = false;
+    for (const Buffer &buffer : op->alloc_buffers) {
+      const auto dtype = buffer->dtype;
+      if (buffer.scope() == kSunmmioScopeRSRAM &&
+          (dtype.is_int() ||
+           (dtype.is_uint() && !dtype.is_predicate_dtype()))) {
+        buffers_.emplace(buffer->data.get(), Control{buffer, {}});
+      }
+    }
+    for (const auto &match : op->match_buffers) {
+      buffers_.erase(match->source->buffer->data.get());
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const DeclBufferNode *op) final {
+    buffers_.erase(op->buffer->data.get());
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const EvaluateNode *op) final {
+    const auto *call = op->value.as<CallNode>();
+    if (unconditional_ && call && call->op.same_as(BroadcastOp::Get())) {
+      BroadcastOp broadcast(call->args, call->annotations);
+      auto it = buffers_.find(broadcast->dst->data.get());
+      if (it != buffers_.end() && !it->second.writer.defined() &&
+          it->second.allocated.same_as(broadcast->dst) &&
+          IsFullBroadcast(broadcast)) {
+        it->second.writer = broadcast;
+        // The destination is the only non-scalar use we permit.
+        for (size_t i = 0; i < call->args.size(); ++i) {
+          if (i != 1)
+            VisitArgument(call->args[i]);
+        }
+        return;
+      }
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  static bool IsFullBroadcast(const BroadcastOp &broadcast) {
+    if (broadcast->direction != 0 ||
+        broadcast->src_range.size() != broadcast->dst_range.size() ||
+        broadcast->dst_range.size() != broadcast->dst->shape.size()) {
+      return false;
+    }
+    int64_t remaining = broadcast->size->value;
+    for (size_t i = 0; i < broadcast->dst_range.size(); ++i) {
+      const Range &dst = broadcast->dst_range[i];
+      const auto *extent = dst->extent.as<IntImmNode>();
+      if (!extent || extent->value <= 0 || !is_zero(dst->min) ||
+          !StructuralEqual()(dst->extent, broadcast->dst->shape[i]) ||
+          !StructuralEqual()(dst->extent, broadcast->src_range[i]->extent)) {
+        return false;
+      }
+      // -1 means the whole source. Check an explicit count without
+      // multiplying user-provided dimensions into a potentially large size.
+      if (remaining != -1) {
+        if (remaining <= 0 || remaining % extent->value != 0)
+          return false;
+        remaining /= extent->value;
+      }
+    }
+    return remaining == -1 || remaining == 1;
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    buffers_.erase(op->buffer->data.get());
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitExpr_(const VarNode *op) final {
+    if (op->dtype.is_handle())
+      buffers_.erase(op);
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    if (!Lookup(op->buffer) || !op->dtype.is_scalar()) {
+      buffers_.erase(op->buffer->data.get());
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitArgument(const PrimExpr &arg) {
+    // A tile operand can be a BufferLoad even when it denotes a write.
+    if (const auto *load = arg.as<BufferLoadNode>()) {
+      buffers_.erase(load->buffer->data.get());
+    }
+    VisitExpr(arg);
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(builtin::ret()) ||
+        op->op.same_as(builtin::thread_return()) ||
+        op->op.same_as(builtin::break_loop()) ||
+        op->op.same_as(builtin::continue_loop())) {
+      // Lexical order alone cannot prove participation across early exits.
+      has_early_exit_ = true;
+    }
+    for (const PrimExpr &arg : op->args)
+      VisitArgument(arg);
+  }
+
+  Stmt body_;
+  bool has_early_exit_ = false;
+  bool unconditional_ = true;
+  std::unordered_map<const VarNode *, Control> buffers_;
+};
+
 class ValidateCommPutMutator : public StmtExprMutator {
 public:
   static PrimFunc Run(PrimFunc func) {
@@ -34,7 +194,7 @@ public:
     if (!target.defined() || !TargetIsSunmmio(target.value())) {
       return func;
     }
-    ValidateCommPutMutator validator(target.value());
+    ValidateCommPutMutator validator(target.value(), func->body);
     Stmt body = validator.VisitStmt(func->body);
     if (!body.same_as(func->body)) {
       func.CopyOnWrite()->body = std::move(body);
@@ -43,7 +203,7 @@ public:
   }
 
 private:
-  explicit ValidateCommPutMutator(Target target) {
+  ValidateCommPutMutator(Target target, const Stmt &body) : controls_(body) {
     auto mesh = GetSunmmioMeshConfig(target);
     mesh_nrows_ = mesh.nrow;
     mesh_ncols_ = mesh.ncol;
@@ -329,15 +489,69 @@ private:
         << "T.comm.put requires every core in its communication line";
   }
 
+  // Build proof-only expressions. Never substitute a load in executable TIR:
+  // the actual broadcast and the wait before its first read must survive.
+  class RowUniformLoads : public ExprMutator {
+  public:
+    RowUniformLoads(ValidateCommPutMutator *validator, int64_t row)
+        : validator_(validator), row_(row) {}
+
+  private:
+    PrimExpr VisitExpr_(const BufferLoadNode *op) final {
+      const auto *broadcast = validator_->controls_.Lookup(op->buffer);
+      if (!broadcast || op->predicate.defined() ||
+          op->indices.size() != op->buffer->shape.size() ||
+          !SameField(op, validator_->ResolveLets(broadcast->src_core))) {
+        return tvm::ffi::GetRef<PrimExpr>(op);
+      }
+      return Var("row_uniform", op->dtype);
+    }
+
+    bool SameField(const BufferLoadNode *op, const PrimExpr &source) {
+      const int64_t first = row_ * validator_->mesh_ncols_;
+      auto constant = [&](const PrimExpr &expr, int64_t low, int64_t high) {
+        if (SideEffect(expr) > CallEffectKind::kPure)
+          return false;
+        int64_t value = -1;
+        for (int64_t i = 0; i < validator_->mesh_ncols_; ++i) {
+          PrimExpr local = validator_->AtCore(expr, first + i);
+          const auto *imm = local.as<IntImmNode>();
+          if (!imm || imm->value < low || imm->value >= high ||
+              (i && imm->value != value)) {
+            return false;
+          }
+          value = imm->value;
+        }
+        return true;
+      };
+      if (!constant(source, first, first + validator_->mesh_ncols_)) {
+        return false;
+      }
+      for (size_t i = 0; i < op->indices.size(); ++i) {
+        const auto *size = op->buffer->shape[i].as<IntImmNode>();
+        if (!size || !constant(op->indices[i], 0, size->value))
+          return false;
+      }
+      return true;
+    }
+
+    ValidateCommPutMutator *validator_;
+    int64_t row_;
+  };
+
   void ValidateStaticLine(int direction, int64_t line) {
     CheckLineWithinExtent(direction, line);
     int64_t first = CoreOnLine(direction, line, 0);
-    auto check_uniform = [&](const PrimExpr &expr, const char *description) {
+    auto check_uniform = [&](PrimExpr expr, const char *description) {
       auto report = [&] {
         return std::string("Static T.comm.put ") + description +
                " must be uniform across each communication line; mismatch on " +
                (direction == 0 ? "row " : "column ") + std::to_string(line);
       };
+      if (direction == 0 && SideEffect(expr) == CallEffectKind::kReadState) {
+        controls_.Analyze();
+        expr = RowUniformLoads(this, line)(expr);
+      }
       ICHECK(SideEffect(expr) <= CallEffectKind::kPure) << report();
       PrimExpr reference = AtCore(expr, first);
       for (int64_t position = 1; position < GetLineSize(direction);
@@ -354,6 +568,7 @@ private:
     }
   }
 
+  BroadcastControls controls_;
   arith::Analyzer analyzer_;
   Var current_core_;
   int64_t core_extent_ = -1;

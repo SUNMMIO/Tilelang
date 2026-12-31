@@ -36,6 +36,11 @@ def guarded_data_kernel(guard, cross_row=True, world_size: int = 2):
             elif guard == "load":
                 if mask[0] > 0:
                     T.dist.put_data(src, dst, peer, dst_row=target, submit=True)
+            elif guard == "query":
+                signal = T.dist.signals(1, kind=T.dist.SignalKind.SRAM_FLAGREG_INC, expect="manual")
+                ready = T.dist.test_signal(signal[0], expected_delta=1)
+                if ready:
+                    T.dist.put_data(src, dst, peer, dst_row=target, submit=True)
             elif guard == "row":
                 if row == 0:
                     T.dist.put_data(src, dst, peer, dst_row=target, submit=True)
@@ -589,7 +594,7 @@ def test_row_shift_expands_local_forwarding_and_peer_puts():
     assert "T.sync_token_id(" not in device_script
 
 
-@pytest.mark.parametrize("guard", ["load", "let", "snapshot", "row"])
+@pytest.mark.parametrize("guard", ["load", "let", "snapshot", "query", "row"])
 def test_cross_row_data_requires_uniform_participation(guard):
     func = guarded_data_kernel.get_tir(guard=guard, world_size=2)
     with pytest.raises(tvm.error.InternalError, match=r"T.dist.put_data.*uniform across rows"):
@@ -603,7 +608,7 @@ def test_cross_row_data_accepts_column_uniform_participation(guard):
     assert "tl.broadcast_" in names and "tl.dist_put_" in names
 
 
-@pytest.mark.parametrize("guard", ["load", "let", "snapshot", "row"])
+@pytest.mark.parametrize("guard", ["load", "let", "snapshot", "query", "row"])
 def test_direct_peer_data_accepts_private_predicates(guard):
     result = lower_to_device_tir(
         guarded_data_kernel.get_tir(guard=guard, cross_row=False, world_size=2), capture_passes="tl.LowerDistCommunication"

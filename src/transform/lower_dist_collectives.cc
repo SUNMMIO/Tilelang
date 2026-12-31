@@ -92,10 +92,11 @@ class NormalizeWaitAny : public StmtExprMutator {
     return result;
   }
   PrimExpr VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(dist_wait_any())) {
+    if (IsDistWaitAny(op)) {
       ICHECK(!lazy_ && !preceding_read_)
-          << "T.dist.wait_any must be consumed in a statement "
-             "branch; use if/else";
+          << (op->op.same_as(dist_try_wait_any()) ? "T.dist.try_wait_any"
+                                                  : "T.dist.wait_any")
+          << " must be consumed in a statement branch; use if/else";
       Var member("dist_member", op->dtype);
       pending_.emplace_back(member, ffi::GetRef<PrimExpr>(op));
       return member;
@@ -132,12 +133,12 @@ class NormalizeWaitAny : public StmtExprMutator {
     return While(cond, VisitStmt(op->body), op->span);
   }
   Stmt VisitStmt_(const LetStmtNode *op) final {
-    if (auto *c = op->value.as<CallNode>(); c && c->op.same_as(dist_wait_any()))
+    if (auto *c = op->value.as<CallNode>(); c && IsDistWaitAny(c))
       return LetStmt(op->var, op->value, VisitStmt(op->body), op->span);
     return StmtExprMutator::VisitStmt_(op);
   }
   Stmt VisitStmt_(const EvaluateNode *op) final {
-    if (auto *c = op->value.as<CallNode>(); c && c->op.same_as(dist_wait_any()))
+    if (auto *c = op->value.as<CallNode>(); c && IsDistWaitAny(c))
       return ffi::GetRef<Stmt>(op);
     return StmtExprMutator::VisitStmt_(op);
   }
@@ -153,7 +154,7 @@ public:
 
 private:
   void VisitExpr_(const CallNode *call) final {
-    has_wait_any |= call->op.same_as(dist_wait_any());
+    has_wait_any |= IsDistWaitAny(call);
     if (call->op.same_as(DistAllgatherOp::Get()) ||
         call->op.same_as(DistAlltoallOp::Get()) ||
         call->op.same_as(DistAllreduceOp::Get()) ||
@@ -624,21 +625,23 @@ private:
             !condition->args[0].same_as(completion_))
           return;
         int waits = 0;
-        bool exits = false;
+        bool simple = true;
         PostOrderVisit(op->body, [&](const ObjectRef &node) {
           if (const auto *call = node.as<CallNode>()) {
             waits += call->op.same_as(dist_wait_any()) &&
                      call->args[0].same_as(completion_);
-            exits |= call->op.same_as(builtin::ret()) ||
-                     call->op.same_as(builtin::break_loop()) ||
-                     call->op.same_as(builtin::continue_loop());
+            // A probe may miss or consume the last member before a wait.
+            simple &= !call->op.same_as(dist_try_wait_any()) &&
+                      !call->op.same_as(builtin::ret()) &&
+                      !call->op.same_as(builtin::break_loop()) &&
+                      !call->op.same_as(builtin::continue_loop());
           }
-          exits |= node.as<IfThenElseNode>() || node.as<ForNode>() ||
-                   node.as<WhileNode>();
+          simple &= !node.as<IfThenElseNode>() && !node.as<ForNode>() &&
+                    !node.as<WhileNode>();
           if (const auto *block = node.as<BlockRealizeNode>())
-            exits |= !is_one(block->predicate);
+            simple &= is_one(block->predicate);
         });
-        received |= waits == 1 && !exits;
+        received |= waits == 1 && simple;
       }
       Var completion_;
     } waits(op->var);

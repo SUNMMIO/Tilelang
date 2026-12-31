@@ -133,6 +133,17 @@ inline size_t DistSignalKindIndex(DistSignalKind kind) {
   return static_cast<size_t>(kind);
 }
 
+// Both operations can consume a member. Only wait_any guarantees progress.
+inline bool IsDistWaitAny(const CallNode *call) {
+  return call->op.same_as(dist_wait_any()) ||
+         call->op.same_as(dist_try_wait_any());
+}
+
+inline bool IsDistWaitAnyLeaf(const CallNode *call) {
+  return call->op.same_as(dist_wait_any_()) ||
+         call->op.same_as(dist_try_wait_any_());
+}
+
 inline bool IsHighDistOp(const CallNode *call) {
   return call->op.same_as(dist_signal_decl()) ||
          call->op.same_as(dist_signal()) ||
@@ -146,6 +157,7 @@ inline bool IsHighDistOp(const CallNode *call) {
          call->op.same_as(dist_batch_begin()) ||
          call->op.same_as(dist_submit()) ||
          call->op.same_as(dist_signal_put()) ||
+         call->op.same_as(dist_test_signal()) ||
          call->op.same_as(dist_wait_signal()) ||
          call->op.same_as(dist_wait_signal_delta()) ||
          call->op.same_as(DistPutOp::Get()) ||
@@ -155,8 +167,7 @@ inline bool IsHighDistOp(const CallNode *call) {
          call->op.same_as(dist_wait_send()) ||
          call->op.same_as(dist_completion()) ||
          call->op.same_as(dist_completion_has_pending()) ||
-         call->op.same_as(dist_wait_any()) ||
-         call->op.same_as(dist_wait_completion_all()) ||
+         IsDistWaitAny(call) || call->op.same_as(dist_wait_completion_all()) ||
          call->op.same_as(dist_expect()) ||
          call->op.same_as(dist_rank_routed_put()) ||
          call->op.same_as(dist_routed_put()) ||
@@ -168,8 +179,8 @@ inline bool IsLeafDistOp(const CallNode *call) {
          call->op.same_as(dist_signal_put_()) ||
          call->op.same_as(dist_batch_begin_()) ||
          call->op.same_as(dist_submit_()) ||
-         call->op.same_as(dist_wait_signal_()) ||
-         call->op.same_as(dist_wait_any_()) ||
+         call->op.same_as(dist_test_signal_()) ||
+         call->op.same_as(dist_wait_signal_()) || IsDistWaitAnyLeaf(call) ||
          call->op.same_as(dist_completion_init_()) ||
          call->op.same_as(dist_wait_send()) || call->op.same_as(dist_expect_());
 }

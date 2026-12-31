@@ -204,6 +204,7 @@ class Builder(BaseBuilder):
         self._dist_world_size = _current_world_size(allow_none=True)
         self._dist_rank_id_var: Var | None = None
         self._dist_signal_decl_count = 0
+        self._while_condition_depth = 0
         self._kernel_body_code: CodeType | None = None
         self._dsl_body_codes: set[CodeType] = set()
 
@@ -455,7 +456,13 @@ class Builder(BaseBuilder):
 
     def ctx_while(self, cond):
         self.check_continue_break()
-        cond_v = cond()
+        # Reject queries that would be hoisted out of the loop. A temporary
+        # frame here would also close ordinary macro bindings before tir.While.
+        self._while_condition_depth += 1
+        try:
+            cond_v = cond()
+        finally:
+            self._while_condition_depth -= 1
         cond_v_unwrap = unwrap_cond(cond_v)
         if not isinstance(cond_v_unwrap, PrimExpr):
             if cond_v_unwrap:
@@ -702,19 +709,18 @@ class Builder(BaseBuilder):
                 pending.extend(value for value in nested.co_consts if isinstance(value, CodeType))
         return body
 
-    def check_wait_any_placement(self):
-        if self.find_frame_idx((BoolOpFrame, LazyOperandFrame)) is not None:
-            raise ValueError("T.dist.wait_any must be consumed in a statement branch; use if/else")
+    def check_dist_query_placement(self, op_name: str):
+        if self._while_condition_depth or self.find_frame_idx((BoolOpFrame, LazyOperandFrame)) is not None:
+            raise ValueError(f"{op_name} must be consumed in a statement branch; bind its result in a separate statement before use")
         # A macro can emit a Let or Evaluate before Python calls the function
         # receiving its result. Only transformed callers have operand guards.
         # Check the whole expansion chain, including callbacks into DSL code.
-        caller = sys._getframe(2)  # caller of T.dist.wait_any
+        caller = sys._getframe(2)  # caller of the public query
         # These builder routines invoke transformed thunks; runtime lazy
         # operands have already been rejected by the frame check above.
         bridges = (
             Macro.__call__.__code__,
             Builder.lazy_operand.__code__,
-            Builder.ctx_while.__code__,
             Builder.ifexp.__code__,
             BaseBuilder.ifexp.__code__,
             Builder.boolop.__code__,
@@ -728,8 +734,8 @@ class Builder(BaseBuilder):
                 break
             caller = caller.f_back
         raise ValueError(
-            "T.dist.wait_any called through an ordinary Python helper requires a verified statement branch; "
-            "use @T.macro on the helper and consume the member in an explicit if/else"
+            f"{op_name} called through an ordinary Python helper requires a verified statement branch; "
+            "use @T.macro on the helper and bind the result in a separate statement"
         )
 
     def boolop(self, op, left, right=None):

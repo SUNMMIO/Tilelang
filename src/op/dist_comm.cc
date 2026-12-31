@@ -63,6 +63,10 @@ TIR_DEFINE_DIST_BUILTIN(dist_signal_put, "tl.dist_signal_put",
 TIR_DEFINE_DIST_BUILTIN(dist_signal_put_, "tl.dist_signal_put_",
                         "dist_signal_put_", 4, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_put_, "tl.dist_put_", "dist_put_", -1, kOpaque);
+TIR_DEFINE_DIST_BUILTIN(dist_test_signal, "tl.dist_test_signal",
+                        "dist_test_signal", 2, kOpaque);
+TIR_DEFINE_DIST_BUILTIN(dist_test_signal_, "tl.dist_test_signal_",
+                        "dist_test_signal_", 4, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_wait_signal, "tl.dist_wait_signal",
                         "dist_wait_signal", 1, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_wait_signal_delta, "tl.dist_wait_signal_delta",
@@ -78,6 +82,10 @@ TIR_DEFINE_DIST_BUILTIN(dist_wait_any, "tl.dist_wait_any", "dist_wait_any", 1,
                         kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_wait_any_, "tl.dist_wait_any_", "dist_wait_any_",
                         6, kOpaque);
+TIR_DEFINE_DIST_BUILTIN(dist_try_wait_any, "tl.dist_try_wait_any",
+                        "dist_try_wait_any", 1, kOpaque);
+TIR_DEFINE_DIST_BUILTIN(dist_try_wait_any_, "tl.dist_try_wait_any_",
+                        "dist_try_wait_any_", 6, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_wait_completion_all, "tl.dist_wait_completion_all",
                         "dist_wait_completion_all", 1, kOpaque);
 TIR_DEFINE_DIST_BUILTIN(dist_completion_init_, "tl.dist_completion_init_",

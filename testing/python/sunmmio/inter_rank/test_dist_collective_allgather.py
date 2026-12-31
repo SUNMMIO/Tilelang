@@ -496,8 +496,10 @@ def loop_offset_allgather_kernel_factory(axis=None, error=None, wait_mode="all",
                     )
                 if wait_mode == "all":
                     T.dist.wait_all(done)
-                elif wait_mode == "any":
+                elif wait_mode in ("any", "mixed"):
                     while T.dist.has_pending(done):
+                        if wait_mode == "mixed":
+                            T.dist.try_wait_any(done)
                         T.dist.wait_any(done)
                 elif wait_mode == "conditional":  # noqa: SIM102 - retain a runtime TIR branch
                     if runtime > 0:
@@ -559,7 +561,7 @@ def test_allgather_loop_offsets_reject_unsupported_addresses(error, message):
         lower_collectives(func)
 
 
-@pytest.mark.parametrize("wait_mode", ["no_wait", "conditional"])
+@pytest.mark.parametrize("wait_mode", ["no_wait", "conditional", "mixed"])
 def test_allgather_loop_offsets_require_iteration_completion(wait_mode):
     func = loop_offset_allgather_kernel_factory.get_tir(wait_mode=wait_mode, world_size=2)
     with pytest.raises(tvm.error.InternalError, match="same iteration"):

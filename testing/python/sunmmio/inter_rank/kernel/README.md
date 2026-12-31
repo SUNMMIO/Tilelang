@@ -1,6 +1,6 @@
 # Rank 间通信 Kernel
 
-本目录包含六类通信与计算组合 kernel，覆盖 2 Rank 和 4 Rank 下的数据交换、计算重叠和缓冲复用。
+本目录包含六类通信与计算组合 kernel 和两个独立的通信示例，覆盖 2 Rank 和 4 Rank 下的数据交换、计算重叠和缓冲复用。
 每个用例通过生产 lowering 生成 device TIR 和 SUVM MLIR，再由 `npuir-opt` 验证 A4E 编译约束。
 这些用例由 SunMMIO 的 pytest 套件收集，验证范围是编译和生成的 IR。
 
@@ -14,6 +14,8 @@
 | [04 MoE-ReduceScatter](test_dist_kernel_04_moe_reduce_scatter_opt_validate.py) | 2 |
 | [05 FlashDecode](test_dist_kernel_05_flash_decode_allgather_opt_validate.py) | 2 |
 | [06 EP MoE Dispatch/Combine](test_dist_kernel_06_moe_dispatch_combine_opt_validate.py) | 6 |
+| [07 非阻塞查询与跨轮复用](test_dist_kernel_07_try_wait_any_opt_validate.py) | 2 |
+| [08 单槽只读查询与按需等待](test_dist_kernel_08_test_signal_opt_validate.py) | 2 |
 
 在仓库根目录使用已构建 SunMMIO 后端和 `npuir-opt` 的 Python 环境运行全部用例。
 
@@ -43,7 +45,7 @@ SUNMMIO_TEST_PRINT=1 python -m pytest -c testing/pytest.ini -q -s \
 `SUNMMIO_TEST_LOG_IR=1` 保存 `.kernel.log`、`.tir.log`、`.mlir.log`；
 默认目录是 `testing/python/sunmmio/codegen/_debug/<测试文件名>/`，
 可通过 `SUNMMIO_TEST_LOG_DIR=<目录>` 覆盖根目录。这些日志与上面的 pytest 快照同时保留。
-六个文件也支持通过 Python 模块运行。例如下面的命令会额外保存 IR 日志。
+01～06 也支持通过 Python 模块运行。例如下面的命令会额外保存 IR 日志。独立示例 07、08 的运行方式见各自小节。
 
 ```bash
 SUNMMIO_TEST_LOG_IR=1 python -m \
@@ -159,3 +161,46 @@ device TIR 和 MLIR。需要布局完整 metadata 时增加 `show_meta=True`；�
 路由索引、路由权重和发送计数使用 1024 字节对齐的行主序布局。当前每个核负责 32 个路由条目，
 每行实际占用 256 个 32 位元素。调用方需按分片后的行距准备数据，专家数量和路由容量保持原值。
 编译测试还会执行 SUVM 到 LLVM 的 lowering，以检查 DRAM 拷贝和 ODMA 同步。
+
+## 07. 用 try_wait_any 回收就绪成员
+
+[独立通信 Kernel](test_dist_kernel_07_try_wait_any_opt_validate.py) 让每个 Rank 向下一个 Rank 发送数据，从上一个 Rank 接收。每个核使用三个槽，每槽一行 256 个 `int32`。第一、三轮使用槽 2 和槽 0，第二轮全部为空，三轮共用同一组计数器。
+
+| 观察点 | 第一、三轮的预期结果 |
+| --- | --- |
+| 屏障前先查询，所有 Rank 都还未发包 | 返回 `-1`，状态不变 |
+| 只发槽 2，用 `wait_signal(expected_delta=0)` 确认该槽已达到当前累计目标 | `try_wait_any` 返回 2 并消费它 |
+| 第二个屏障前再查一次，此时槽 0 尚未发送 | 返回 `-1`，槽 2 不会再次被选中 |
+| 发送槽 0，在 `has_pending` 成立时调用 `wait_any` | 返回 0 |
+| 再次查询空集合 | 返回 `-1` |
+
+每轮的 `Trace` 行首依次保存上面五项和收到的两份数据的首元素。第二轮跳过阻塞等待，七个位置都保留 `-1`。屏障和单槽等待用于固定测试时序，普通查询无需这两步。
+
+从仓库根目录运行下列命令可核对 CPU 参考结果，并生成设备 TIR、SUVM MLIR 和 ELF。将 `--world-size` 改为 2 可测试双 Rank。省略 `--elf` 时只需编译到 SUVM 并通过 A4E 校验。命令不启动模拟器。
+
+```bash
+python -m testing.python.sunmmio.inter_rank.kernel.test_dist_kernel_07_try_wait_any_opt_validate \
+    --world-size 4 --output build/try-wait-any-r4 --elf
+```
+
+## 08. 用 test_signal 查询指定槽
+
+[独立通信 Kernel](test_dist_kernel_08_test_signal_opt_validate.py) 中，每个 Rank 向下一个 Rank 发送两个包，从上一个 Rank 接收两个包。每核在 RSRAM 中为每个槽留出 32 个 `int32`，每槽一个手动管理的 INC 信号。发送端先将槽 1 入队，再将槽 0 入队，一次提交。
+
+接收端按槽 0、1 的顺序扫描两遍。每次只检查尚未消费的槽。[`test_signal`](../README.md#查询一个指定的信号) 未命中时继续扫描，命中后用同一增量调用 `wait_signal`，读取包的首元素并标记已消费。两遍后仍未收到的包由最后的阻塞等待收齐。轮末屏障保证所有 Rank 都已读完，下一轮可以覆盖原槽。每轮重置消费标记，累计等待目标跨轮保留。
+
+下表给出一组注入 SUVM 控制流的观测值。两个槽每轮各等一份通知。
+
+| 轮次与目标 | 第一遍扫描 | 第二遍扫描 | 最后还要等谁 |
+| --- | --- | --- | --- |
+| 第一轮，目标 1 | 槽 0 读到 0，槽 1 读到 1 并消费 | 只查槽 0，读到 1 并消费 | 无 |
+| 第二轮，目标 2 | 两槽都读到 1，仍是上一轮的计数 | 槽 0 仍为 1，槽 1 读到 2 并消费 | 槽 0 的目标 2 |
+
+另一个用例让两个槽在每轮首次查询时都已到齐，检查第二遍不会重复消费。测试对每个 Rank 解释生成的 SUVM，核对发送描述符、查询顺序和等待目标。轨迹中的信号值由测试提供，未执行实际数据传输或设备计时。
+
+从仓库根目录运行下列命令可生成设备 TIR、SUVM MLIR 和 ELF。将 `--world-size` 改为 2 可验证双 Rank。省略 `--elf` 仍执行 A4E 校验和两组轨迹检查。
+
+```bash
+python -m testing.python.sunmmio.inter_rank.kernel.test_dist_kernel_08_test_signal_opt_validate \
+    --world-size 4 --output build/test-signal-r4 --elf
+```

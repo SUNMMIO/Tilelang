@@ -1320,14 +1320,17 @@ public:
   }
 
   void Register(const CallNode *call, const BufferLoad &target,
-                const PrimExpr &delta) {
+                const PrimExpr &delta, bool checked_value) {
     if (!enabled_)
       return; // Isolated internal materialization tests have no signal plan.
     auto annotation = call->annotations.Get(kDistExpectedSignalKindAttr);
     ICHECK(annotation) << "Missing expected signal kind in LowerDistSync";
     const auto &kind = RequireDistSignalKindInfo(
         Downcast<PrimExpr>(annotation.value()), "expected signal kind");
-    bool flag = kind.update_mode != DistSignalUpdateMode::kMemory;
+    // A checked VALUE update traps before narrowing. Keep the signed-delta
+    // proof, but do not enumerate the loop just to bound its iteration count.
+    bool flag =
+        kind.update_mode != DistSignalUpdateMode::kMemory && !checked_value;
     if (is_zero(delta))
       return;
     if (!flag &&
@@ -1342,6 +1345,17 @@ public:
       for (const PrimExpr &index : target->indices)
         Collect(index);
     }
+  }
+
+  // A read-only probe needs the same signed-delta proof as a wait, but
+  // it must never contribute to flag growth or consume a memory guard.
+  void RegisterProbe(const CallNode *call) {
+    const PrimExpr &delta = call->args[3];
+    if (delta.dtype().is_uint() ||
+        (SideEffect(delta) == CallEffectKind::kPure && Eval(delta).lo >= 0))
+      return;
+    probes_.insert(call);
+    Collect(delta);
   }
 
   void RegisterGuard(const CallNode *call, const BufferLoad &target,
@@ -1381,7 +1395,7 @@ public:
   }
 
   void Check() {
-    if (updates_.empty())
+    if (updates_.empty() && probes_.empty())
       return;
     // Build a dependency slice once. Conditions are included only when they
     // control a relevant write/update, unlike a scan of all integer payload.
@@ -1502,7 +1516,7 @@ private:
       add(NormalizeToBufferRegion(call->args[1])->buffer->data.get());
       add(NormalizeToBufferRegion(call->args[2])->buffer->data.get());
       add(Downcast<BufferLoad>(call->args[3])->buffer->data.get());
-    } else if (call->op.same_as(dist_wait_any_())) {
+    } else if (IsDistWaitAnyLeaf(call)) {
       add(NormalizeToBufferRegion(call->args[4])->buffer->data.get());
       add(Downcast<BufferLoad>(call->args[5])->buffer->data.get());
     } else if (!IsLeafDistOp(call)) {
@@ -1531,7 +1545,7 @@ private:
       auto count = NormalizeToBufferRegion(call->args[0])->region[0]->extent;
       Reset(buffer->data.get(),
             Bounds{0, RequireIntImm(count, "completion count")});
-    } else if (call->op.same_as(dist_wait_any_())) {
+    } else if (IsDistWaitAnyLeaf(call)) {
       auto buffer = Downcast<BufferLoad>(call->args[5])->buffer;
       Reset(buffer->data.get(),
             Bounds{0, RequireIntImm(call->args[2], "completion count")});
@@ -1559,7 +1573,8 @@ private:
       if (found)
         Collect(op->condition);
     } else if (const auto *op = stmt.as<LetStmtNode>()) {
-      found = Mark(op->body) || needed_vars_.count(op->var.get());
+      found = Mark(op->body) || needed_vars_.count(op->var.get()) ||
+              probes_.count(op->value.as<CallNode>());
       if (needed_vars_.count(op->var.get()))
         Collect(op->value);
     } else if (const auto *op = stmt.as<AttrStmtNode>())
@@ -1580,7 +1595,7 @@ private:
       found = memory_.count(op->buffer->data.get());
     else if (const auto *op = stmt.as<EvaluateNode>()) {
       if (const auto *call = op->value.as<CallNode>())
-        found = updates_.count(call) || Writes(call);
+        found = updates_.count(call) || probes_.count(call) || Writes(call);
     } else
       found = memory_proof_;
     if (found)
@@ -1909,6 +1924,8 @@ private:
       else if (const auto *call = node.as<CallNode>()) {
         if (Writes(call))
           invariant = false;
+        if (probes_.count(call))
+          inspect(call->args[3]);
         auto it = updates_.find(call);
         if (it != updates_.end())
           for (const Update &u : it->second) {
@@ -2035,11 +2052,12 @@ private:
       };
     }
     if (const auto *op = stmt.as<WhileNode>()) {
-      bool grows = false;
+      bool grows = false, checks_probe = false;
       std::unordered_set<const VarNode *> writes;
       PostOrderVisit(op->body, [&](const ObjectRef &node) {
         if (const auto *call = node.as<CallNode>()) {
           grows |= updates_.count(call) != 0;
+          checks_probe |= probes_.count(call) != 0;
           for (const auto *data : LocalWrites(call))
             writes.insert(data);
         }
@@ -2067,16 +2085,24 @@ private:
           }
         };
       }
-      // A completion consumer does not increase expected. Unknown iterations
-      // invalidate its auxiliary writes instead of simulating pending progress.
-      return [this, writes] {
+      // A read-only probe or completion consumer does not grow expected.
+      // For unknown iteration counts, check signed deltas once with arbitrary
+      // loop-carried values. No fact about an iteration survives the loop.
+      auto check = checks_probe ? Build(op->body) : Effect{};
+      return [this, writes, check] {
         for (const auto *data : writes)
           Reset(data);
+        if (check) {
+          check();
+          for (const auto *data : writes)
+            Reset(data);
+        }
       };
     }
     if (const auto *op = stmt.as<LetStmtNode>()) {
       auto body = Build(op->body);
       return [this, op, body] {
+        CheckProbe(op->value.as<CallNode>());
         auto saved = bindings_;
         if (needed_vars_.count(op->var.get()))
           bindings_[op->var.get()] =
@@ -2139,6 +2165,7 @@ private:
     ICHECK(call);
     return [this, call] {
       Work();
+      CheckProbe(call);
       auto it = updates_.find(call);
       if (it != updates_.end())
         for (const Update &u : it->second)
@@ -2147,11 +2174,19 @@ private:
     };
   }
 
+  void CheckProbe(const CallNode *call) {
+    if (probes_.count(call)) {
+      ICHECK_GE(Eval(call->args[3]).lo, 0)
+          << "T.dist.test_signal cannot prove expected_delta is non-negative";
+    }
+  }
+
   Stmt source_;
   bool enabled_, memory_proof_, nonnegative_{true}, definite_{true};
   size_t work_{0};
   arith::Analyzer analyzer_;
   State memory_;
+  std::unordered_set<const CallNode *> probes_;
   std::unordered_map<const CallNode *, std::vector<Update>> updates_;
   std::unordered_map<const VarNode *, PrimExpr> lets_, bindings_;
   std::unordered_set<const VarNode *> needed_vars_, counters_, remote_;
@@ -2166,7 +2201,9 @@ public:
       const PrimFunc &func,
       std::unordered_set<const EvaluateNode *> empty_submits)
       : empty_submits_(std::move(empty_submits)), bounds_(func),
-        memory_bounds_(func, /*memory_proof=*/true) {}
+        memory_bounds_(func, /*memory_proof=*/true),
+        checked_value_(func->GetAttr<Bool>("tl.dist.checked_flagreg_value")
+                           .value_or(Bool(false))) {}
 
   static PrimFunc
   Run(PrimFunc func,
@@ -2199,6 +2236,20 @@ public:
   }
 
 private:
+  // VALUE has one writer per endpoint. Check its software generation before
+  // emitting an 8-bit assignment. INC has no corresponding sender counter.
+  Stmt AdvanceGeneration(const DistSignalKindInfo &kind,
+                         const BufferLoad &generation) const {
+    auto dtype = generation.dtype();
+    PrimExpr next = Cast(dtype, generation + make_const(dtype, 1));
+    Stmt advance = BufferStore(generation->buffer, next, generation->indices);
+    if (!checked_value_ || kind.update_mode != DistSignalUpdateMode::kValue)
+      return advance;
+    Stmt guard = Evaluate(Call(DataType::Handle(), dist_check_expected(),
+                               {generation < make_const(dtype, 255)}));
+    return SeqStmt::Flatten(Array<Stmt>{guard, advance});
+  }
+
   Stmt VisitStmt_(const EvaluateNode *evaluate_node) final {
     const auto *call = evaluate_node->value.as<CallNode>();
     if (!call) {
@@ -2224,9 +2275,7 @@ private:
         return tvm::ffi::GetRef<Stmt>(evaluate_node);
       }
       BufferLoad generation = RequireLocalState(call->args[5], "generation");
-      PrimExpr next = Cast(generation->dtype,
-                           generation + make_const(generation->dtype, 1));
-      Stmt advance = BufferStore(generation->buffer, next, generation->indices);
+      Stmt advance = AdvanceGeneration(kind, generation);
       Array<PrimExpr> args = call->args;
       if (generation.dtype() != kind.state_dtype) {
         args.Set(5, Cast(kind.state_dtype, generation));
@@ -2243,9 +2292,7 @@ private:
         return tvm::ffi::GetRef<Stmt>(evaluate_node);
       }
       BufferLoad generation = RequireLocalState(call->args[3], "generation");
-      PrimExpr next = Cast(generation->dtype,
-                           generation + make_const(generation->dtype, 1));
-      Stmt advance = BufferStore(generation->buffer, next, generation->indices);
+      Stmt advance = AdvanceGeneration(kind, generation);
       Array<PrimExpr> args = call->args;
       if (generation.dtype() != kind.state_dtype) {
         args.Set(3, Cast(kind.state_dtype, generation));
@@ -2253,6 +2300,10 @@ private:
       Stmt send = Evaluate(
           Call(call->dtype, call->op, args, call->annotations, call->span));
       return SeqStmt::Flatten(Array<Stmt>{advance, send});
+    }
+    if (call->op.same_as(dist_test_signal_())) {
+      bounds_.RegisterProbe(call);
+      return tvm::ffi::GetRef<Stmt>(evaluate_node);
     }
     if (call->op.same_as(dist_wait_signal_())) {
       const auto &kind =
@@ -2267,9 +2318,6 @@ private:
     if (call->op.same_as(dist_expect_())) {
       ICHECK_EQ(call->args.size(), 2U);
       BufferLoad expected = RequireLocalState(call->args[0], "expected");
-      // Preserve the original growth site before runtime storage casts. The
-      // function's final mathematical flag bounds are checked after emission.
-      bounds_.Register(call, expected, call->args[1]);
       return UpdateExpected(call, expected, call->args[1], const_true(),
                             [&](const PrimExpr &next) {
                               return BufferStore(expected->buffer, next,
@@ -2279,7 +2327,7 @@ private:
     if (call->op.same_as(dist_completion_init_())) {
       return InitializeCompletion(call);
     }
-    if (call->op.same_as(dist_wait_any_())) {
+    if (IsDistWaitAnyLeaf(call)) {
       Var index("dist_wait_any_index", DataType::Int(32));
       return LetStmt(index, evaluate_node->value,
                      ConsumeWaitAny(call, index, Evaluate(0)));
@@ -2289,7 +2337,9 @@ private:
 
   Stmt VisitStmt_(const LetStmtNode *let_node) final {
     const auto *call = let_node->value.as<CallNode>();
-    if (!call || !call->op.same_as(dist_wait_any_())) {
+    if (call && call->op.same_as(dist_test_signal_()))
+      bounds_.RegisterProbe(call);
+    if (!call || !IsDistWaitAnyLeaf(call)) {
       return StmtExprMutator::VisitStmt_(let_node);
     }
     ICHECK_EQ(call->args.size(), 6U);
@@ -2304,20 +2354,38 @@ private:
     BufferLoad pending_count =
         RequireLocalState(call->args[5], "pending count");
     PrimExpr pending_index = pending->region[0]->min + index;
-    return SeqStmt::Flatten(Array<Stmt>{
+    Stmt consume = SeqStmt::Flatten(Array<Stmt>{
         BufferStore(pending->buffer, make_zero(pending->buffer->dtype),
                     {pending_index}),
         BufferStore(pending_count->buffer,
                     pending_count - make_const(pending_count->dtype, 1),
                     pending_count->indices),
-        body,
     });
+    // A miss leaves the completion intact. The caller still runs with -1.
+    if (call->op.same_as(dist_try_wait_any_()))
+      consume = IfThenElse(index >= 0, consume);
+    return SeqStmt::Flatten(consume, body);
   }
 
   template <typename Store>
   Stmt UpdateExpected(const CallNode *call, const BufferLoad &current,
                       const PrimExpr &delta, const PrimExpr &advance,
                       Store store) {
+    bool checked_value = false;
+    if (checked_value_) {
+      auto attr = call->annotations.Get(kDistExpectedSignalKindAttr);
+      ICHECK(attr) << "Missing expected signal kind in LowerDistSync";
+      checked_value =
+          RequireDistSignalKindInfo(Downcast<PrimExpr>(attr.value()),
+                                    "expected signal kind")
+              .update_mode == DistSignalUpdateMode::kValue;
+    }
+    if (!is_zero(advance))
+      bounds_.Register(call, current,
+                       is_one(advance)
+                           ? delta
+                           : Select(advance, delta, make_zero(delta.dtype())),
+                       checked_value);
     DataType dtype = current.dtype();
     auto next = [&](const PrimExpr &value) {
       PrimExpr typed_delta = CastDistStorage(dtype, value);
@@ -2326,26 +2394,30 @@ private:
                                              : Select(advance, typed_delta,
                                                       make_zero(dtype))));
     };
-    if (dtype != DataType::UInt(32) || is_zero(delta) || is_zero(advance))
+    if ((!checked_value && dtype != DataType::UInt(32)) || is_zero(delta) ||
+        is_zero(advance))
       return store(next(delta));
 
-    constexpr const char *message =
-        "T.dist MEMORY cumulative expected exceeds 4294967295";
+    const uint32_t limit = checked_value ? 255 : UINT32_MAX;
     auto literal = FiniteWidthInteger::Literal(delta);
     if (literal && is_one(advance))
-      ICHECK(*literal <= UINT32_MAX) << message;
+      ICHECK(*literal <= limit)
+          << (checked_value
+                  ? "T.dist FLAGREG cumulative expected exceeds 255"
+                  : "T.dist MEMORY cumulative expected exceeds 4294967295");
 
     // Check the original delta against the remaining headroom. A widened sum
     // could still overflow if the delta is an arbitrary uint64 value.
-    PrimExpr remaining = make_const(dtype, UINT32_MAX) - current;
+    PrimExpr remaining = make_const(dtype, limit) - current;
     auto checked_store = [&](const PrimExpr &value) {
       PrimExpr fits = Cast(DataType::UInt(64), value) <=
                       Cast(DataType::UInt(64), remaining);
       Stmt guard = Evaluate(
           Call(DataType::Handle(), dist_check_expected(), {!advance || fits}));
-      memory_bounds_.RegisterGuard(
-          call, current, Select(advance, delta, make_zero(delta.dtype())),
-          guard);
+      if (!checked_value)
+        memory_bounds_.RegisterGuard(
+            call, current, Select(advance, delta, make_zero(delta.dtype())),
+            guard);
       return SeqStmt::Flatten(Array<Stmt>{guard, store(next(value))});
     };
     if (literal || delta.as<VarNode>())
@@ -2393,10 +2465,6 @@ private:
       PrimExpr pending_index =
           pending->region[0]->min + IntImm(DataType::Int(32), index);
       BufferLoad current(signal_expect->buffer, {signal_index});
-      if (!is_zero(advance_expected))
-        bounds_.Register(
-            call, current,
-            Select(advance_expected, delta, make_zero(delta.dtype())));
       statements.push_back(UpdateExpected(
           call, current, delta, advance_expected, [&](const PrimExpr &next) {
             return SeqStmt({
@@ -2430,6 +2498,7 @@ private:
   std::unordered_set<const EvaluateNode *> empty_submits_;
   ExpectedFinalBounds bounds_;
   ExpectedFinalBounds memory_bounds_;
+  const bool checked_value_;
 };
 
 // Explicit unrolling can reuse a whole Evaluate subtree. Queue analysis,
@@ -2447,7 +2516,7 @@ class DistCallNormalizer final : public StmtExprMutator {
 
   PrimExpr VisitExpr_(const CallNode *op) final {
     PrimExpr expr = StmtExprMutator::VisitExpr_(op);
-    if (op->op.same_as(dist_wait_any_())) {
+    if (IsDistWaitAnyLeaf(op)) {
       // Restore the counter load for state analysis and ConsumeWaitAny.
       // Rebuilding the call also gives each unrolled occurrence its own
       // identity.
