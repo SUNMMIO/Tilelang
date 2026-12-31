@@ -502,9 +502,15 @@ void SunmmioLayoutInferencePass::SeedImmutableLayouts(const PrimFunc &f) {
     if (buffers.size() < 2 || buffers[0].scope() != kSunmmioScopeRSRAM)
       continue;
     const Buffer &root = buffers[0];
+    // A one-dimensional slice keeps its coordinate system. Leave it to
+    // ordinary alias propagation and the consuming operation's range checks.
+    // A matrix reshape instead needs a common byte order for every view.
     bool reshape = false;
-    for (const auto &buf : buffers)
+    for (const auto &buf : buffers) {
+      if (root->shape.size() == 1 && buf->shape.size() == 1)
+        continue;
       reshape |= !StructuralEqual()(root->shape, buf->shape);
+    }
     if (!reshape)
       continue;
     auto backing = sunmmio::MakeRowMajor(root->shape);

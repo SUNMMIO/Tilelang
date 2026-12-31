@@ -252,7 +252,7 @@ private:
     for (const Buffer &buffer : block->alloc_buffers) {
       if ((buffer.scope() == "shared") || (buffer.scope() == "shared.dyn")) {
         buffers_to_infer.insert(buffer);
-        original_alloc_buffers_.insert(buffer);
+        original_alloc_data_.insert(buffer->data);
       } else if (IsLocalVarScope(buffer.scope())) {
         // local.var is a scalar pseudo-buffer lowered as SSA in SunMMIO
         // codegen, not an ASRAM/WSRAM/RSRAM allocation.
@@ -346,8 +346,9 @@ private:
 
     std::unordered_map<const VarNode *, Buffer> remapped_buffers_by_var;
     for (const auto &it : buffer_remap_) {
-      // Views of a final output share the original allocation.
-      if (original_alloc_buffers_.count(it.first) ||
+      // A declared view is a second set of coordinates on the same storage.
+      // Only synthesized staging buffers need a new allocation here.
+      if (original_alloc_data_.count(it.first->data) ||
           final_outputs_.count(it.first->data)) {
         continue;
       }
@@ -538,6 +539,18 @@ private:
     seq.push_back(Evaluate(
         Call(call->dtype, call->op, new_gemm_args, call->annotations)));
     return SeqStmt::Flatten(seq);
+  }
+
+  Stmt VisitStmt_(const DeclBufferNode *op) final {
+    if (!InConflictResolutionPhase() || !var_remap_.count(op->buffer->data))
+      return IRMutatorWithAnalyzer::VisitStmt_(op);
+    // BufferLoad already consumes remaps while resolving GEMM conflicts.
+    // Bind the declaration before its first use, keeping the view's strides
+    // and offset intact for alias validation.
+    Buffer view = op->buffer;
+    view.CopyOnWrite()->data = var_remap_.at(op->buffer->data);
+    buffer_remap_.Set(op->buffer, view);
+    return DeclBuffer(view, VisitStmt(op->body), op->span);
   }
 
   Stmt VisitStmt_(const BlockRealizeNode *op) final {
@@ -893,8 +906,7 @@ private:
       gather_destinations_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> conflicting_operands_;
   std::set<Buffer> buffers_to_infer;
-  std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
-      original_alloc_buffers_;
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> original_alloc_data_;
 
   Phase phase_ = Phase::kCollectInfo;
   Target target_;

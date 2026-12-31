@@ -805,6 +805,8 @@ matrix = T.decl_buffer((32, 64), T.bfloat16, data=raw.data)
 
 Here `matrix[i, j]` uses the element `raw[64 * i + j]`. A 32-column slice has a row stride of 64. Start with automatic `T.Tiles` selection. On this BF16 view, `tile_size=(1, 32)` also works for the slice. A forced compact 32×32 load cannot represent this stride and is rejected. A different element type, padding, an MX field or a nonzero offset requires a different access strategy.
 
+A one-dimensional view can also use a shorter prefix of a dense vector. It must start at element zero, keep the element type and fit within the vector's logical length. Alignment padding does not increase that length.
+
 **`T.clear`**
 
 ```python

@@ -1541,8 +1541,8 @@ void CodeGenTileLangSunMMIO::RegisterBuffer(const tir::Buffer &buffer,
                                             buffer) &&
              tl::IsSameLayout(declared_layout.value(),
                               tl::sunmmio::MakeRowMajor(buffer->shape)))
-          << "RSRAM DeclBuffer must be a full dense view of the same dtype "
-             "at offset zero: "
+          << "RSRAM DeclBuffer must be a full dense view or a dense vector "
+             "prefix of the same dtype at offset zero: "
           << source->name << " -> " << buffer->name;
       auto view = builder_->ReinterpretAtOrigin(NewValueName(), *storage,
                                                 binding.buffer_type);

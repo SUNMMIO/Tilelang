@@ -52,6 +52,42 @@ def test_local_alias_requires_full_dense_storage(tmp_path, kwargs):
 
 
 @target("Sunmmio")
+def read_vector_prefix(length=256, offset=0):
+    rep = T.placement.replicated()
+
+    @T.prim_func
+    def main(
+        source: T.MeshTensor((512,), rep, T.bfloat16),
+        output: T.MeshTensor((256,), rep, T.float32),
+    ):
+        with T.Kernel(T.mesh_ncores()):
+            raw = T.alloc_shared((512,), T.bfloat16)
+            result = T.alloc_buffer((256,), T.float32, scope="shared.rsram")
+            T.copy(source, raw)
+            prefix = T.decl_buffer((length,), T.bfloat16, data=raw.data, elem_offset=offset)
+            for i in T.Tiles((256,)):
+                result[i] = T.Cast(T.float32, prefix[i])
+            T.copy(result, output)
+
+    return main
+
+
+@pytest.mark.parametrize("length,offset", [(256, 0), (768, 0), (256, 16)])
+def test_inferred_rsram_vector_prefix(tmp_path, length, offset):
+    def lower():
+        return validate_sunmmio_codegen_with_npuir_opt(
+            read_vector_prefix(length, offset), tmp_path, opt_args=("--verify-each", "--suvm-to-llvm-pipeline")
+        )
+
+    if length == 256 and offset == 0:
+        ir = lower()
+        assert "suvm.reinterpret_cast" in ir
+    else:
+        with pytest.raises(tvm.error.InternalError, match="RSRAM DeclBuffer"):
+            lower()
+
+
+@target("Sunmmio")
 def write_matrix():
     rep = T.placement.replicated()
 

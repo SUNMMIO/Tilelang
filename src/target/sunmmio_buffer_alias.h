@@ -10,7 +10,8 @@ namespace tvm {
 namespace tl {
 
 // A declared buffer and its backing buffer share a data variable. Adapt the
-// inherited layout only for a full, contiguous alias at the same origin.
+// inherited layout only for a dense view at the same origin. A reshape must
+// cover the entire source. A vector prefix can keep its original stride.
 inline bool CanAdaptSunmmioAliasLayout(const tir::Buffer &source,
                                        const Layout &layout,
                                        const tir::Buffer &view) {
@@ -52,6 +53,12 @@ inline bool CanAdaptSunmmioAliasLayout(const tir::Buffer &source,
   PrimExpr source_size = tir::make_const(i64, 1);
   for (const PrimExpr &extent : source_shape)
     source_size = source_size * tir::Cast(i64, extent);
+  if (source.scope() == kSunmmioScopeRSRAM && source->shape.size() == 1 &&
+      source_shape.size() == 1 && view->shape.size() == 1) {
+    // A padded physical allocation does not extend the logical vector.
+    return analyzer.CanProve(view_size <= source_size) &&
+           analyzer.CanProve(view_size <= tir::Cast(i64, source->shape[0]));
+  }
   return analyzer.CanProveEqual(source_size, view_size);
 }
 
